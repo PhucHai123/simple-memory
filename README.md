@@ -1,6 +1,6 @@
 # simple-memory (`sm`)
 
-![One card lifted out of a card-file drawer, drawn as a blueprint](assets/banner.jpg)
+![One card lifted out of a card-file drawer, drawn as a blueprint, with the line "Agents forget. The drawer doesn't."](assets/banner.jpg)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)](rust/rust-toolchain.toml)
