@@ -12,3 +12,7 @@ node_modules/
 npm/.stage/
 npm/simple-memory/vendor/
 npm/platforms/*/bin/
+
+# Task logs stay local: this repo is public and they hold machine paths and session ids.
+# `sm import tasklog` still reads the files on disk.
+docs/tasklog/
