@@ -346,9 +346,10 @@ fn footer_lines(lk: &Lookup, ns: &Namespace, limit: &LimitText) -> Vec<String> {
                 .join(" ")
         ));
     }
-    let nxt = next_cmds(lk);
-    if !nxt.is_empty() {
-        lines.push(format!("next: {}", nxt.join("; ")));
+    // text offers `sm show` only: agents followed the `sm related` offer 1 time in 358; JSON
+    // keeps both
+    if let Some(show) = next_cmds(lk).first() {
+        lines.push(format!("next: {show}"));
     }
     lines
 }

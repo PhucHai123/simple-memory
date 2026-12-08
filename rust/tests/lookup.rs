@@ -539,7 +539,7 @@ fn query_footer_names_missing_terms_more_matches_shared_refs_and_next() {
             "missing: yak=1 -> sm query \"yak\" --repo a --bias decided; zebra=0".to_string(),
             "more: 1 beyond --limit 2 -> sm query \"R6 yak zebra\" --repo a --bias decided --limit 3; other repos b=2 c=1 -> sm query \"R6 yak zebra\" --all --bias decided".to_string(),
             "refs: abc1234=2 db.pool=2".to_string(),
-            format!("next: sm show {first} {second}; sm related {first}"),
+            format!("next: sm show {first} {second}"),
         ]
     );
 }
@@ -590,7 +590,7 @@ fn query_brief_prints_one_line_per_hit_then_the_footer() {
             format!("[{first}] #1 a decision decided {day} ~13 tok: Kiwi plan for the rollout"),
             format!("[{second}] #2 a fact derived {day} ~13 tok: Kiwi steps of the rollout"),
             "refs: abc1234=2 db.pool=2".to_string(),
-            format!("next: sm show {first} {second}; sm related {first}"),
+            format!("next: sm show {first} {second}"),
         ]
     );
 }
@@ -878,7 +878,7 @@ fn query_with_no_word_matches_by_ref_and_prints_no_terms() {
         &lines[1..],
         [
             "  Plus signs".to_string(),
-            format!("next: sm show {item}; sm related {item}")
+            format!("next: sm show {item}")
         ]
     );
     // from repo b the ref match in repo a is the only match, so the footer points there

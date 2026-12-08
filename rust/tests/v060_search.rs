@@ -1810,7 +1810,7 @@ fn a_pool_full_of_filler_hits_counts_only_the_hits_the_list_shows() {
         [
             "missing: rule=0; limit=0".to_string(),
             format!("more: other repos beta=1 -> sm query \"{q}\" --all"),
-            "next: sm show m_refund; sm related m_refund".to_string(),
+            "next: sm show m_refund".to_string(),
         ]
     );
     let more = |args: &[&str]| -> Value {
@@ -1824,7 +1824,7 @@ fn a_pool_full_of_filler_hits_counts_only_the_hits_the_list_shows() {
     // --all lists the two refund notes and announces nothing more
     assert_eq!(
         footer(&["--all", "--format", "brief", "--", q])[1..],
-        ["next: sm show m_refund m_brefund; sm related m_refund"]
+        ["next: sm show m_refund m_brefund"]
     );
     assert_eq!(
         more(&["--all", "--format", "json", "--", q]),
