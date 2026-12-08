@@ -576,7 +576,7 @@ fn cli_scope_bias_soft_reorders_preserves_footer_and_errors_on_unknown() {
     assert_eq!(header_lines.len(), 3, "{text_out}");
     assert!(
         header_lines[0].contains("[m_a_glx] #1")
-            && header_lines[0].contains("why=phrase,terms:2/2,bias:fact,bias:scope:acme/GLX"),
+            && header_lines[0].contains("why=phrase,terms:2/2,bias:scope:acme/GLX"),
         "{}",
         header_lines[0]
     );

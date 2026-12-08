@@ -2049,7 +2049,7 @@ fn cli_query_header_drops_the_ref_that_repeats_the_source() {
     assert_eq!(code, 0);
     let header = out.lines().next().unwrap();
     assert!(
-        header.ends_with("source=task:20261101-090000-aabbccdd-tab-cleanup-1a2b refs=abc1234"),
+        header.ends_with(" ~11 tok why=phrase,terms:2/2 refs=abc1234"),
         "{header}"
     );
 }

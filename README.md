@@ -100,9 +100,9 @@ sm query "connection pool ADR-004"
 ```
 
 ```text
-[m_01M7R350TK1Z1DKWVWT4NSF8MQ] #1 repo=my-repo kind=decision tag=decided as_of=2026-11-18T19:46:44+00:00 ~26 tok why=ref:ADR-004,terms:4/4,bias:decision,bias:decided,recent refs=ADR-004
+[m_01M7R350TK1Z1DKWVWT4NSF8MQ] #1 repo=my-repo kind=decision tag=decided as_of=2026-11-18 ~26 tok why=ref:ADR-004,terms:4/4 refs=ADR-004
   Limit HTTP connection pool to 16 sockets per worker
-[m_01M7R350W6QV508RDWBHA9S45W] #2 repo=my-repo kind=fact tag=verified as_of=2026-11-18T19:46:44+00:00 ~32 tok why=ref:ADR-004,terms:3/4,bias:fact,bias:verified,recent refs=ADR-004
+[m_01M7R350W6QV508RDWBHA9S45W] #2 repo=my-repo kind=fact tag=verified as_of=2026-11-18 ~32 tok why=ref:ADR-004,terms:3/4 refs=ADR-004
   Pool size 16 keeps p99 request latency under 12 ms at peak load
 next: sm show m_01M7R350TK1Z1DKWVWT4NSF8MQ m_01M7R350W6QV508RDWBHA9S45W; sm related m_01M7R350TK1Z1DKWVWT4NSF8MQ
 ```

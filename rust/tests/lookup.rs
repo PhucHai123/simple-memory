@@ -496,9 +496,11 @@ fn query_text_header_starts_with_the_id_then_rank_tokens_and_why() {
     assert_eq!(
         lines[0],
         format!(
-            "[{first}] #1 repo=a kind=decision tag=decided as_of={as_of} ~13 tok why=ref:R6,terms:1/2,bias:decided refs=R6 abc1234 db.pool"
+            "[{first}] #1 repo=a kind=decision tag=decided as_of={as_of} ~13 tok why=ref:R6,terms:1/2 refs=R6 abc1234 db.pool"
         )
     );
+    // the header carries the date only
+    assert_eq!(as_of.len(), 10, "{as_of}");
     assert_eq!(lines[1], "  Kiwi plan for the rollout");
     assert!(
         lines[2].starts_with(&format!("[{second}] #2 repo=a kind=fact tag=derived ")),
@@ -855,7 +857,7 @@ fn query_why_names_the_phrase_and_the_accent_hit() {
     c.put("Café deploy notes", &["--tag", "derived"]);
     let o = c.ok(&["query", "café deploy", "--repo", "a"]);
     assert!(
-        o.lines()[0].contains(" why=phrase,accent,terms:2/2,bias:fact,recent"),
+        o.lines()[0].ends_with(" why=phrase,accent,terms:2/2"),
         "{}",
         o.lines()[0]
     );
@@ -868,7 +870,7 @@ fn query_with_no_word_matches_by_ref_and_prints_no_terms() {
     let o = c.ok(&["query", "+++", "--repo", "a"]);
     let lines = o.lines();
     assert!(
-        lines[0].ends_with(" ~5 tok why=ref:+++,bias:fact,recent refs=+++"),
+        lines[0].ends_with(" ~5 tok why=ref:+++ refs=+++"),
         "{}",
         lines[0]
     );

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::core::item::Item;
-use crate::core::rank::{Why, clip, match_snippet};
+use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
 use crate::error::SmError;
 use crate::py;
@@ -91,10 +91,13 @@ pub fn why_text(why: &Why) -> String {
     if n_terms > 0 {
         parts.push(format!("terms:{}/{n_terms}", why.terms_matched.len()));
     }
-    parts.extend(why.bias.iter().map(|b| format!("bias:{b}")));
-    if why.recent {
-        parts.push("recent".into());
-    }
+    // kind, tag and date are in the header already, so only a scope bias says more
+    parts.extend(
+        why.bias
+            .iter()
+            .filter(|b| b.starts_with(BIAS_SCOPE_PREFIX))
+            .map(|b| format!("bias:{b}")),
+    );
     parts.join(",")
 }
 
@@ -350,8 +353,8 @@ fn footer_lines(lk: &Lookup, ns: &Namespace, limit: &LimitText) -> Vec<String> {
     lines
 }
 
-/// One header line: id, rank, repo, kind, tag, as_of and tokens, then `why` when given, then
-/// source, refs and status.
+/// One header line: id, rank, repo, kind, tag, as_of date and tokens, then `why` when given,
+/// then refs and status.
 pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
     let mut parts = vec![
         format!("[{}]", it.id),
@@ -359,13 +362,10 @@ pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
         format!("repo={}", it.repo),
         format!("kind={}", it.kind),
         format!("tag={}", it.tag),
-        format!("as_of={}", it.as_of),
+        format!("as_of={}", py::str::slice(&it.as_of, None, Some(10))),
         format!("~{} tok", item_tokens(it)),
     ];
     parts.extend(why);
-    if !it.source.is_empty() {
-        parts.push(format!("source={}", it.source));
-    }
     let refs = refs_without_source(it);
     if !refs.is_empty() {
         parts.push(format!("refs={}", compact_refs(&refs, HEADER_REFS_CHARS)));
@@ -640,13 +640,13 @@ mod tests {
             accent: true,
             terms_matched: vec!["a".into()],
             terms_missing: vec!["b".into()],
-            bias: vec!["decided".into()],
+            bias: vec!["decided".into(), "scope:acme/globex".into()],
             recent: true,
             score: 0.0,
         };
         assert_eq!(
             why_text(&w),
-            "ref:A-1,phrase,accent,terms:1/2,bias:decided,recent"
+            "ref:A-1,phrase,accent,terms:1/2,bias:scope:acme/globex"
         );
         assert_eq!(why_text(&Why::default()), "");
     }

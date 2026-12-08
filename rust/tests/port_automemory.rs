@@ -647,7 +647,7 @@ fn cli_show_and_history_label_a_retired_item() {
     assert_eq!(code, 0);
     let header = out.lines().next().unwrap();
     assert!(
-        header.ends_with("source=automemory:p1/a.md retired: file deleted"),
+        header.ends_with(" ~4 tok why=phrase,terms:2/2 retired: file deleted"),
         "{header}"
     );
     let item_id = header.split(']').next().unwrap()[1..].to_string();

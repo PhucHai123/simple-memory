@@ -330,7 +330,7 @@ mod tests {
         );
 
         let text = format_list_text(&page, &[]);
-        assert!(text.contains("source=task:T-1 refs=R-9 retired: manual"));
+        assert!(text.contains("as_of=2026-06-15 ~7 tok refs=R-9 retired: manual"));
         assert!(text.contains("superseded_by=m_1"));
 
         // i64::MAX offset does not overflow rank or footer comparisons.
