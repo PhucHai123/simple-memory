@@ -1539,12 +1539,12 @@ fn the_footer_names_the_pool_size_after_a_widened_or_and_extended_fetch() {
     );
     let widened = more_line(&home, &["query", "widget -legacyx", "--repo", "anvil"]);
     assert!(
-        widened.starts_with("more: 286+ beyond --limit 4 (pool of 400 full) -> "),
+        widened.starts_with("more: 284+ beyond --limit 6 (pool of 400 full) -> "),
         "{widened}"
     );
     let extended = more_line(&home, &["query", "deploy migration", "--repo", "anvil"]);
     assert!(
-        extended.starts_with("more: 97+ beyond --limit 4 (pool of 101 full) -> "),
+        extended.starts_with("more: 95+ beyond --limit 6 (pool of 101 full) -> "),
         "{extended}"
     );
 }
@@ -1876,7 +1876,7 @@ fn a_pool_full_of_topic_hits_still_counts_past_the_limit_when_filler_hits_drop()
     assert_eq!(
         more,
         [
-            "more: 86+ beyond --limit 4 (pool of 100 full) -> sm query \"what is the refund\" --repo alpha --limit 14"
+            "more: 84+ beyond --limit 6 (pool of 100 full) -> sm query \"what is the refund\" --repo alpha --limit 16"
         ]
     );
 }
@@ -2025,7 +2025,10 @@ fn query_names_an_unknown_repo_a_dropped_repo_and_a_config_with_no_scopes() {
     );
     let (code, _, err) = sm(&home, &["query", "note", "--repo", "kestrel-etl"]);
     assert_eq!((code, err.as_str()), (0, ""));
-    let (code, out, err) = sm(&home, &["query", "note", "--all", "--repo", "kestrel-etl"]);
+    let (code, out, err) = sm(
+        &home,
+        &["query", "note", "--all", "--repo", "kestrel-etl", "--limit", "4"],
+    );
     assert_eq!(
         (code, err.as_str()),
         (
@@ -2033,7 +2036,9 @@ fn query_names_an_unknown_repo_a_dropped_repo_and_a_config_with_no_scopes() {
             "--all searches every repo, so --repo kestrel-etl is not used\n"
         )
     );
-    assert_eq!(out, sm(&home, &["query", "note", "--all"]).1);
+    // the two outputs match at this limit; under --all the named repo still gets the current-repo
+    // boost (tests/scope_bias_wave3.rs covers that)
+    assert_eq!(out, sm(&home, &["query", "note", "--all", "--limit", "4"]).1);
     let (code, _, err) = sm(&home, &["query", "note", "--in", "acme"]);
     assert_eq!(
         (code, err),

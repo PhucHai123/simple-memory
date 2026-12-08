@@ -978,7 +978,7 @@ fn query_more_counts_ranked_candidates_and_marks_a_full_pool() {
     assert_eq!(
         o.more(),
         [
-            "more: 46+ beyond --limit 4 (pool of 50 full) -> sm query \"nebula\" --repo a --bias recency --limit 14"
+            "more: 44+ beyond --limit 6 (pool of 50 full) -> sm query \"nebula\" --repo a --bias recency --limit 16"
         ]
     );
     let o = c.ok(&["query", "pulsar", "--repo", "a", "--limit", "2"]);
@@ -994,7 +994,7 @@ fn query_more_counts_ranked_candidates_and_marks_a_full_pool() {
         .clone();
     assert_eq!(
         more,
-        json!({"beyond_limit": 46, "pool_full": true, "other_repos": {}, "other_repos_pool_full": true})
+        json!({"beyond_limit": 44, "pool_full": true, "other_repos": {}, "other_repos_pool_full": true})
     );
     // the default bias (and any tag/kind bias) widens the pool to 100, so all 60 rank and the count is exact
     let more = c
@@ -1003,7 +1003,7 @@ fn query_more_counts_ranked_candidates_and_marks_a_full_pool() {
         .clone();
     assert_eq!(
         more,
-        json!({"beyond_limit": 56, "pool_full": false, "other_repos": {}, "other_repos_pool_full": false})
+        json!({"beyond_limit": 54, "pool_full": false, "other_repos": {}, "other_repos_pool_full": false})
     );
 }
 

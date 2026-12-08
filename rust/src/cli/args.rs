@@ -156,7 +156,10 @@ fn add_query_args(p: &mut Parser) {
     );
     p.add_argument(
         &["--limit"],
-        int(Some(4), "Maximum snippets to print (default: 4)"),
+        int(
+            Some(crate::core::rank::DEFAULT_QUERY_LIMIT),
+            "Maximum snippets to print (default: 6)",
+        ),
     );
     let recent = p.add_argument(&["--recent"], flag("Sort matching items newest first"));
     let bias = p.add_argument(
