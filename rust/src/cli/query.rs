@@ -642,7 +642,6 @@ mod tests {
             terms_matched: vec!["a".into()],
             terms_missing: vec!["b".into()],
             bias: vec!["decided".into(), "scope:acme/globex".into()],
-            recent: true,
             score: 0.0,
         };
         assert_eq!(

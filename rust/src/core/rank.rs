@@ -65,7 +65,6 @@ pub struct Why {
     pub terms_matched: Vec<String>,
     pub terms_missing: Vec<String>,
     pub bias: Vec<String>,
-    pub recent: bool,
     pub score: f64,
 }
 
@@ -719,7 +718,6 @@ pub fn score_candidates(
             phrase: fold_phrase_hit,
             accent: accent_hit,
             bias: bias_hits,
-            recent: recency >= RECENCY_MAX_BOOST / 2.0,
             score: py::float::round_ndigits(score, 4)?,
             ..Why::default()
         };
@@ -1099,11 +1097,12 @@ mod tests {
         );
         let b = bias(&["relevance"]);
         let scored = score_candidates(&pair(), "kiwi note", &opts(&b)).unwrap();
-        let got: Vec<(&str, f64, bool)> = scored
+        // relevance alone: no recency boost, so A (0 days old) stays at its scaled BM25 of 1.0, not 1.3
+        let got: Vec<(&str, f64)> = scored
             .iter()
-            .map(|s| (s.item.id.as_str(), s.why.score, s.why.recent))
+            .map(|s| (s.item.id.as_str(), s.why.score))
             .collect();
-        assert_eq!(got, vec![("m_a", 1.0, false), ("m_b", 0.8, false)]);
+        assert_eq!(got, vec![("m_a", 1.0), ("m_b", 0.8)]);
         // B matches both values: 0.8 * (1 + 0.3 + 0.3) = 1.28
         let cands = vec![
             cand(kiwi("m_a", "derived", "fact", 0.0, ""), -10.0, None),
@@ -1120,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn ref_hit_ranks_above_a_biased_item_and_recent_flag() {
+    fn ref_hit_ranks_above_a_biased_item_and_recency_halves_at_30_days() {
         let cands = vec![
             cand(kiwi("m_exec", "executed", "fact", 0.0, ""), -10.0, None),
             cand(kiwi("m_ref", "derived", "fact", 0.0, "R6"), -1.0, None),
@@ -1132,20 +1131,21 @@ mod tests {
             ("m_ref", vec!["R6".to_string()])
         );
         assert!(scored[1].why.ref_hits.is_empty());
-        // boost at 30 days is exactly 0.15 (half of 0.3); at 31 days it is below half
+        // boost at 30 days is exactly 0.15 (half of 0.3); at 31 days it is below half:
+        // 1.0 * (1 + 0.3 * 0.5^(31/30)) = 1.1466
         let cands = vec![
             cand(kiwi("m_30", "derived", "fact", 30.0, ""), -1.0, None),
             cand(kiwi("m_31", "derived", "fact", 31.0, ""), -1.0, None),
         ];
         let b = bias(&["recency"]);
-        let got: Vec<(String, bool)> = score_candidates(&cands, "kiwi", &opts(&b))
+        let got: Vec<(String, f64)> = score_candidates(&cands, "kiwi", &opts(&b))
             .unwrap()
             .into_iter()
-            .map(|s| (s.item.id, s.why.recent))
+            .map(|s| (s.item.id, s.why.score))
             .collect();
         assert_eq!(
             got,
-            vec![("m_30".to_string(), true), ("m_31".to_string(), false)]
+            vec![("m_30".to_string(), 1.15), ("m_31".to_string(), 1.1466)]
         );
     }
 
