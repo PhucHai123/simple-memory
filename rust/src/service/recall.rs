@@ -1542,9 +1542,6 @@ pub fn run_prompt_hook(
     let started = Instant::now();
     // drop the git time of earlier work on this thread, so the row's git_ms is this run's
     crate::config::take_git_ms();
-    if std::env::var_os("SM_PROMPT_HOOK").is_some_and(|v| v == "0") {
-        return Ok(None);
-    }
     let cfg = load_config(home)?;
     let home_path = get_home(home)?;
     let harness = if agy { "agy" } else { "claude" };

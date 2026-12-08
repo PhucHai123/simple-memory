@@ -581,8 +581,8 @@ fn run_prompt_hook_passes_configured_timeout_and_logs_it() {
 
 #[test]
 fn run_prompt_hook_off_switches() {
-    // test_run_prompt_hook_off_switches: the `enabled = false` half. The SM_PROMPT_HOOK=0 half
-    // sets a process variable that parallel tests read; rust/tests/hook_catchup.rs runs it.
+    // test_run_prompt_hook_off_switches: the `enabled = false` half. The hook command reads
+    // SM_PROMPT_HOOK=0 (cli::hook::hook_prompt); rust/tests/hook_catchup.rs runs that half.
     let h = py_home();
     set_config(&h, "[prompt_hook]\nenabled = false\n");
     let fake = PFake::out("R6");

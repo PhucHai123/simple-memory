@@ -50,12 +50,14 @@ fn read_stdin() -> Result<String, SmError> {
         .replace('\r', "\n"))
 }
 
-/// The hook context for one payload text, or the error `_hook_prompt` prints.
+/// The hook context for one payload text, or the error `_hook_prompt` prints. `off` is the
+/// caller's `SM_PROMPT_HOOK=0`: the payload is still parsed, and nothing else runs.
 pub fn hook_context(
     stdin: &str,
     agy: bool,
     home: Option<&str>,
     runner: Runner,
+    off: bool,
 ) -> Result<String, SmError> {
     let payload = loads(if stdin.is_empty() { "{}" } else { stdin })?;
     let payload = if matches!(payload, PyValue::Dict(_)) {
@@ -63,6 +65,9 @@ pub fn hook_context(
     } else {
         PyValue::Dict(Vec::new())
     };
+    if off {
+        return Ok(String::new());
+    }
     let Some(found) = run_prompt_hook(&payload, agy, home, runner)? else {
         return Ok(String::new());
     };
@@ -92,8 +97,10 @@ pub fn hook_context(
 
 /// Always exit 0 with valid hook output.
 pub fn hook_prompt(agy: bool, out: &mut Out) -> Result<i32, SmError> {
+    // the one read of the off switch, so nothing below depends on the caller's environment
+    let off = std::env::var_os("SM_PROMPT_HOOK").is_some_and(|v| v == "0");
     let context =
-        match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run)) {
+        match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
             Ok(c) => c,
             Err(e) => {
                 let msg = py::str::split(&e.msg).join(" ");
@@ -224,7 +231,7 @@ mod tests {
         let r = |c: &[String], i: &str, t: f64, e: &[(&str, &str)], w: Option<&str>| {
             f.run(c, i, t, e, w)
         };
-        hook_context(&payload.to_string(), agy, Some(&h.path), &r)
+        hook_context(&payload.to_string(), agy, Some(&h.path), &r, false)
     }
 
     fn lines_after_header(context: &str) -> Vec<&str> {
@@ -252,12 +259,32 @@ mod tests {
                 "not json",
                 false,
                 Some(&h.path),
-                &|_, _, _, _, _| unreachable!()
+                &|_, _, _, _, _| unreachable!(),
+                false
             )
             .unwrap_err()
             .class,
             "JSONDecodeError"
         );
+    }
+
+    #[test]
+    fn hook_context_off_parses_the_payload_and_runs_nothing() {
+        let h = py_home();
+        let off = |stdin: &str| {
+            hook_context(
+                stdin,
+                false,
+                Some(&h.path),
+                &|_, _, _, _, _| unreachable!(),
+                true,
+            )
+        };
+        let p = json!({"prompt": "does R6 revert still", "cwd": "/nonexistent-sm-r2"});
+        assert_eq!(off(&p.to_string()).unwrap(), "");
+        assert_eq!(off("not json").unwrap_err().class, "JSONDecodeError");
+        // no hook.log row: the run stopped before the hook's own work
+        assert!(std::fs::metadata(h.file("hook.log")).is_err());
     }
 
     #[test]
