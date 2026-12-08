@@ -4,13 +4,13 @@
 #
 #   scripts/smoke.sh [SM]
 #
-# SM is the binary to test (default: rust/target/release/sm in this checkout; build it first with
-# `cargo build --release --locked` in rust/). Exit 0 when every step passes; on a failure the temp
-# folder is kept for a look.
+# SM is the binary to test (default: release/sm in this checkout's rust/target, or in
+# CARGO_TARGET_DIR when set; build it first with `cargo build --release --locked` in rust/). Exit 0
+# when every step passes; on a failure the temp folder is kept for a look.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-bin=${1:-$repo/rust/target/release/sm}
+bin=${1:-${CARGO_TARGET_DIR:-$repo/rust/target}/release/sm}
 [[ -x $bin ]] || { echo "no sm binary at $bin" >&2; exit 2; }
 bin=$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sm-smoke.XXXXXX")

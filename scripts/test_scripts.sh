@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of scripts/wait_free.sh, scripts/dead_code_scan.sh and scripts/install.sh.
-# Needs bash, lsof, cargo and the release build (rust/target/release/sm).
-# The dead-code case builds in rust/target (CARGO_TARGET_DIR when set), so the
+# Needs bash, lsof, cargo and the release build: release/sm in rust/target, or in
+# CARGO_TARGET_DIR when set. The dead-code case builds in the same folder, so the
 # dependencies it checks are reused.
 #
 #   scripts/test_scripts.sh
@@ -19,7 +19,7 @@ n=0
 ok() { n=$((n + 1)); printf 'ok   %s\n' "$1"; }
 bad() { n=$((n + 1)); failed=$((failed + 1)); printf 'FAIL %s: %s\n' "$1" "$2"; }
 
-sm_bin=$repo/rust/target/release/sm
+sm_bin=${CARGO_TARGET_DIR:-$repo/rust/target}/release/sm
 [[ -x $sm_bin ]] || { echo "no release build at $sm_bin: run cargo build --release --locked in rust/" >&2; exit 2; }
 
 # wait_free.sh: a free folder passes at once, a short holder is waited for, a long one fails
@@ -113,16 +113,22 @@ else
     bad "dead_code_scan cases" "no cargo on PATH"
 fi
 
-# install.sh with a fake cargo (reuses the already-built release binary at $sm_bin)
-mkdir -p "$tmp/inst-bin" "$tmp/inst-dest"
+# install.sh with a fake cargo. The cases with no CARGO_TARGET_DIR run a copy of install.sh in a
+# copy of the repo layout whose rust/target holds the already-built release binary ($sm_bin), so
+# the default target folder is tested wherever the build is.
+inst_repo=$tmp/inst-repo
+mkdir -p "$tmp/inst-bin" "$tmp/inst-dest" "$inst_repo/scripts" "$inst_repo/rust/target/release"
+cp "$repo/scripts/install.sh" "$inst_repo/scripts/install.sh"
+cp "$sm_bin" "$inst_repo/rust/target/release/sm"
+chmod 755 "$inst_repo/rust/target/release/sm"
 cat > "$tmp/inst-bin/cargo" <<EOF
 #!/bin/sh
 echo "\$*" >> "$tmp/inst-cargo.log"
 EOF
 chmod 755 "$tmp/inst-bin/cargo"
-inst_out=$(env -i PATH="$tmp/inst-bin:/usr/bin:/bin" HOME="$tmp" SM_INSTALL_DIR="$tmp/inst-dest" bash "$repo/scripts/install.sh" 2>&1)
+inst_out=$(env -i PATH="$tmp/inst-bin:/usr/bin:/bin" HOME="$tmp" SM_INSTALL_DIR="$tmp/inst-dest" bash "$inst_repo/scripts/install.sh" 2>&1)
 rc=$?
-want_inst="build --release --locked --manifest-path $repo/rust/Cargo.toml"
+want_inst="build --release --locked --manifest-path $inst_repo/rust/Cargo.toml"
 if [[ $rc == 0 && -x "$tmp/inst-dest/sm" && -L "$tmp/inst-dest/simple-memory" && "$(cat "$tmp/inst-cargo.log")" == "$want_inst" && "$inst_out" == *"Add $tmp/inst-dest to your PATH:"* ]]; then
     ok "install.sh builds, atomically installs binary + symlink, prints version and PATH hint"
 else
@@ -146,7 +152,7 @@ if [[ $rc == 0 && "$(sed -n 1p "$tmp/inst-cargo2.log")" == "$want_cwd" && "$(sed
 else
     bad "install.sh builds from inside rust/ and keeps a relative CARGO_TARGET_DIR" "rc=$rc log='$(cat "$tmp/inst-cargo2.log" 2>/dev/null)' out='$inst_cwd'"
 fi
-inst_on_path=$(env -i PATH="$tmp/inst-dest:$tmp/inst-bin:/usr/bin:/bin" HOME="$tmp" SM_INSTALL_DIR="$tmp/inst-dest" bash "$repo/scripts/install.sh" 2>&1)
+inst_on_path=$(env -i PATH="$tmp/inst-dest:$tmp/inst-bin:/usr/bin:/bin" HOME="$tmp" SM_INSTALL_DIR="$tmp/inst-dest" bash "$inst_repo/scripts/install.sh" 2>&1)
 rc2=$?
 if [[ $rc2 == 0 && "$inst_on_path" != *"Add "* ]]; then
     ok "install.sh omits PATH hint when SM_INSTALL_DIR is already on PATH"
