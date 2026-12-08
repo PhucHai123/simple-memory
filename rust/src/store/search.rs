@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use indexmap::IndexMap;
@@ -7,7 +6,7 @@ use rusqlite::types::Value as Sql;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::core::fold::{fold, has_accents};
-use crate::core::item::{Item, parse_as_of_epoch};
+use crate::core::item::Item;
 use crate::core::rank::{
     BIASED_CANDIDATE_LIMIT, Candidate, FTS_CANDIDATE_LIMIT, ScoreOpts, Scored, WEIGHT_BODY,
     WEIGHT_REFS, WEIGHT_TAGS, WEIGHT_TITLE, bias_widens_pool, item_matches_exclusion,
@@ -241,59 +240,24 @@ fn sql_err(e: rusqlite::Error) -> SmError {
     SmError::sqlite(&e)
 }
 
-/// `_capped_scores`: rowid -> bm25 of the best `limit` rows by score, or with by_date the newest
-/// `limit` by parsed as_of then id (as_of strings may carry different offsets, so not by text).
+/// `_capped_scores`: rowid -> bm25 of the best `limit` rows by score.
 fn capped_scores(
     conn: &Connection,
     sql: &str,
-    params: Vec<Sql>,
+    mut params: Vec<Sql>,
     limit: i64,
-    by_date: bool,
 ) -> Result<IndexMap<i64, f64>, SmError> {
-    struct Row {
-        rid: i64,
-        id: String,
-        as_of: String,
-        score: f64,
-    }
-    let read = |sql: &str, params: Vec<Sql>| -> Result<Vec<Row>, SmError> {
-        check_params(&params)?;
-        let mut stmt = conn.prepare(sql).map_err(sql_err)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), |r| {
-                Ok(Row {
-                    rid: r.get("rid")?,
-                    id: r.get("id")?,
-                    as_of: r.get("as_of")?,
-                    score: r.get("score")?,
-                })
-            })
-            .map_err(sql_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
-    };
-    let rows = if !by_date {
-        let mut p = params;
-        p.push(Sql::Integer(limit));
-        read(&format!("{sql} ORDER BY score LIMIT ?"), p)?
-    } else {
-        let all = read(sql, params)?;
-        let mut keyed = all
-            .into_iter()
-            .map(|r| Ok((parse_as_of_epoch(Some(&r.as_of))?, r)))
-            .collect::<Result<Vec<_>, SmError>>()?;
-        // sorted(..., reverse=True) is stable: equal keys keep their row order
-        keyed.sort_by(|(ta, a), (tb, b)| {
-            tb.partial_cmp(ta)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        keyed
-            .into_iter()
-            .take(usize::try_from(limit.max(0)).unwrap_or(usize::MAX))
-            .map(|(_, r)| r)
-            .collect()
-    };
-    Ok(rows.into_iter().map(|r| (r.rid, r.score)).collect())
+    params.push(Sql::Integer(limit));
+    check_params(&params)?;
+    let mut stmt = conn
+        .prepare(&format!("{sql} ORDER BY score LIMIT ?"))
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            Ok((r.get::<_, i64>("rid")?, r.get::<_, f64>("score")?))
+        })
+        .map_err(sql_err)?;
+    rows.collect::<Result<IndexMap<_, _>, _>>().map_err(sql_err)
 }
 
 /// The keyword arguments of `search_candidates` past the connection.
@@ -303,7 +267,6 @@ pub struct CandidateQuery<'a> {
     pub fold_fts_query: &'a str,
     pub raw_fts_query: &'a str,
     pub candidate_limit: i64,
-    pub by_date: bool,
 }
 
 impl Default for CandidateQuery<'_> {
@@ -313,13 +276,12 @@ impl Default for CandidateQuery<'_> {
             fold_fts_query: "",
             raw_fts_query: "",
             candidate_limit: FTS_CANDIDATE_LIMIT,
-            by_date: false,
         }
     }
 }
 
-/// `search_candidates`: FTS matches capped at candidate_limit (the best bm25 scores, or with
-/// by_date the newest), plus every item whose refs hold a query ref.
+/// `search_candidates`: FTS matches capped at candidate_limit (the best bm25 scores), plus every
+/// item whose refs hold a query ref.
 pub fn search_candidates(
     conn: &Connection,
     q: &CandidateQuery,
@@ -378,7 +340,7 @@ pub fn search_candidates(
         );
         let mut params = vec![text(q.fold_fts_query)];
         params.extend(filter_params.iter().cloned());
-        fold_scores = capped_scores(conn, &sql_fold, params, q.candidate_limit, q.by_date)?;
+        fold_scores = capped_scores(conn, &sql_fold, params, q.candidate_limit)?;
     }
 
     if !q.raw_fts_query.is_empty() {
@@ -390,7 +352,7 @@ pub fn search_candidates(
         );
         let mut params = vec![text(q.raw_fts_query)];
         params.extend(filter_params.iter().cloned());
-        raw_scores = capped_scores(conn, &sql_raw, params, q.candidate_limit, q.by_date)?;
+        raw_scores = capped_scores(conn, &sql_raw, params, q.candidate_limit)?;
     }
 
     let all_rowids: BTreeSet<i64> = ref_rowids
@@ -443,7 +405,6 @@ fn py_float(x: f64) -> String {
 /// The query options every ranked search takes past the scope.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchOpts<'a> {
-    pub recent: bool,
     pub aliases: Option<&'a KeywordAliases>,
     pub bias: &'a [String],
     pub scope_biases: &'a [(String, Vec<String>)],
@@ -473,67 +434,47 @@ fn gather(
     if !q_clean.contains(' ') && !query_refs.iter().any(|r| r == q_clean) {
         query_refs.push(q_clean.to_string());
     }
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut cap = FTS_CANDIDATE_LIMIT;
-    let mut pool = None;
     let fold_q_and = build_fts_query(Some(&positive_query), o.aliases, true, "AND")?;
     let raw_q_and = if has_accents(Some(&positive_query)) {
         build_fts_query(Some(&positive_query), o.aliases, false, "AND")?
     } else {
         String::new()
     };
-    if o.recent {
-        (candidates, pool) = fetch_kept(cap, &excluded, |limit| {
+    let cap = if bias_widens_pool(o.bias) || !o.scope_biases.is_empty() || !excluded.is_empty() {
+        BIASED_CANDIDATE_LIMIT
+    } else {
+        FTS_CANDIDATE_LIMIT
+    };
+    let fold_q = build_fts_query(Some(&positive_query), o.aliases, true, "OR")?;
+    let raw_q = if has_accents(Some(&positive_query)) {
+        build_fts_query(Some(&positive_query), o.aliases, false, "OR")?
+    } else {
+        String::new()
+    };
+    // an item with every term can lose the OR pool to many one-term rows; the AND form
+    // finds it at the same bm25 (one term: same rows, so it is skipped)
+    let add_and = fold_q_and.contains(" AND ");
+    let (candidates, pool) = fetch_kept(cap, &excluded, |limit| {
+        let q = CandidateQuery {
+            query_refs: &query_refs,
+            fold_fts_query: &fold_q,
+            raw_fts_query: &raw_q,
+            candidate_limit: limit,
+        };
+        let mut found = search_candidates(conn, &q, f)?;
+        if add_and {
             let q = CandidateQuery {
                 fold_fts_query: &fold_q_and,
                 raw_fts_query: &raw_q_and,
                 candidate_limit: limit,
-                by_date: true,
                 ..Default::default()
             };
-            search_candidates(conn, &q, f)
-        })?;
-    }
-    if candidates.is_empty() {
-        cap = if (bias_widens_pool(o.bias) || !o.scope_biases.is_empty() || !excluded.is_empty())
-            && !o.recent
-        {
-            BIASED_CANDIDATE_LIMIT
-        } else {
-            FTS_CANDIDATE_LIMIT
-        };
-        let fold_q = build_fts_query(Some(&positive_query), o.aliases, true, "OR")?;
-        let raw_q = if has_accents(Some(&positive_query)) {
-            build_fts_query(Some(&positive_query), o.aliases, false, "OR")?
-        } else {
-            String::new()
-        };
-        // an item with every term can lose the OR pool to many one-term rows; the AND form
-        // finds it at the same bm25 (one term: same rows, so it is skipped)
-        let add_and = !o.recent && fold_q_and.contains(" AND ");
-        (candidates, pool) = fetch_kept(cap, &excluded, |limit| {
-            let q = CandidateQuery {
-                query_refs: &query_refs,
-                fold_fts_query: &fold_q,
-                raw_fts_query: &raw_q,
-                candidate_limit: limit,
-                by_date: o.recent,
-            };
-            let mut found = search_candidates(conn, &q, f)?;
-            if add_and {
-                let q = CandidateQuery {
-                    fold_fts_query: &fold_q_and,
-                    raw_fts_query: &raw_q_and,
-                    candidate_limit: limit,
-                    ..Default::default()
-                };
-                let seen: HashSet<String> = found.iter().map(|c| c.item.id.clone()).collect();
-                let extra = search_candidates(conn, &q, f)?;
-                found.extend(extra.into_iter().filter(|c| !seen.contains(&c.item.id)));
-            }
-            Ok(found)
-        })?;
-    }
+            let seen: HashSet<String> = found.iter().map(|c| c.item.id.clone()).collect();
+            let extra = search_candidates(conn, &q, f)?;
+            found.extend(extra.into_iter().filter(|c| !seen.contains(&c.item.id)));
+        }
+        Ok(found)
+    })?;
     Ok((candidates, query_refs, pool, positive_query))
 }
 
@@ -570,7 +511,6 @@ fn score_opts<'a>(
     ScoreOpts {
         query_refs: Some(query_refs),
         current_repo: f.repo.as_deref(),
-        recent: o.recent,
         now_epoch: None,
         bias: o.bias,
         scope_biases: o.scope_biases,
@@ -598,7 +538,7 @@ pub fn search_scored(
 }
 
 /// `search_pool`: (the items of the best `size` ranked matches, in no set order; the size when
-/// the pool was full). Ranking runs only when a full pool holds more than its size, or with recent.
+/// the pool was full). Ranking runs only when a full pool holds more than its size.
 pub fn search_pool(
     conn: &Connection,
     query: &str,
@@ -606,7 +546,7 @@ pub fn search_pool(
     o: &SearchOpts,
 ) -> Result<(Vec<Item>, Option<i64>), SmError> {
     let (candidates, query_refs, cap, positive_query) = gather(conn, query, f, o)?;
-    if !o.recent && cap.is_none_or(|c| candidates.len() as i64 <= c) {
+    if cap.is_none_or(|c| candidates.len() as i64 <= c) {
         return Ok((candidates.into_iter().map(|c| c.item).collect(), cap));
     }
     let scored = score_candidates(
@@ -848,7 +788,6 @@ mod tests {
 
     fn opts(b: &[String]) -> SearchOpts<'_> {
         SearchOpts {
-            recent: false,
             aliases: None,
             bias: b,
             scope_biases: &[],
@@ -989,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_cap_and_by_date_order() {
+    fn pool_cap_widens_with_a_tag_bias() {
         let c = store();
         for i in 0..55 {
             put(
@@ -1011,29 +950,6 @@ mod tests {
         let biased = vec!["decided".to_string()];
         let (scored, cap) = search_scored(&c, "loader", &f, &opts(&biased), Some(0)).unwrap();
         assert_eq!((scored.len(), cap), (55, None));
-        // by date: newest first, ties by id descending; an offset counts in the parsed time
-        put(
-            &c,
-            "m_z",
-            "r",
-            "loader",
-            "x",
-            &[("as_of", "2026-01-28T01:00:00+02:00")],
-        );
-        let q = CandidateQuery {
-            fold_fts_query: "\"loader\"*",
-            candidate_limit: 3,
-            by_date: true,
-            ..Default::default()
-        };
-        let got: Vec<String> = search_candidates(&c, &q, &f)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.item.id)
-            .collect();
-        // the newest 3 by parsed time: m_27 (01-28 00:00Z), m_z (01-27 23:00Z), then of
-        // the two 01-27 00:00Z items the larger id, m_54; candidates come back in rowid order
-        assert_eq!(got, ["m_27", "m_54", "m_z"]);
         let (pool, cap) = search_pool(&c, "loader", &f, &opts(&b)).unwrap();
         assert_eq!((pool.len(), cap), (50, Some(50)));
     }
@@ -1201,48 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn search_pool_with_recent_keeps_only_what_the_ranking_keeps() {
-        // the index splits "stg_google_ads" at the underscores, so both match the AND query; the
-        // recent ranking keeps only items that hold every word as a word, so the pool must rank
-        let c = store();
-        put_py(
-            &c,
-            "m_joined",
-            "QRX stg_google_ads model",
-            "b",
-            "derived",
-            "fact",
-        );
-        put_py(
-            &c,
-            "m_exact",
-            "QRX Google Ads report",
-            "b",
-            "derived",
-            "fact",
-        );
-        let b = bias();
-        let f = Filters {
-            repo: Some("a".into()),
-            include_all_repos: true,
-            ..Default::default()
-        };
-        let o = SearchOpts {
-            recent: true,
-            aliases: None,
-            bias: &b,
-            scope_biases: &[],
-        };
-        let (ranked, _) = search_scored(&c, "QRX Google Ads", &f, &o, None).unwrap();
-        let (pool, cap) = search_pool(&c, "QRX Google Ads", &f, &o).unwrap();
-        let ranked: Vec<&str> = ranked.iter().map(|s| s.item.id.as_str()).collect();
-        assert_eq!(
-            (ranked, ids(&pool), cap),
-            (vec!["m_exact"], vec!["m_exact"], None)
-        );
-    }
-
-    #[test]
     fn query_refs_that_are_all_empty_leave_an_empty_like_list() {
         // Python's `{fold(r) for r in query_refs if r}` is empty here, so the SQL has `WHERE ()`
         let c = store();
@@ -1256,24 +1130,6 @@ mod tests {
             err.python_text(),
             "OperationalError: near \")\": syntax error"
         );
-    }
-
-    #[test]
-    fn recent_falls_back_to_or_and_its_cap_ignores_the_bias() {
-        let c = store();
-        for i in 0..55 {
-            put(&c, &format!("m_{i:02}"), "r", "loader", "x", &[]);
-        }
-        let decided = vec!["decided".to_string()];
-        let o = SearchOpts {
-            recent: true,
-            aliases: None,
-            bias: &decided,
-            scope_biases: &[],
-        };
-        // "loader zzz" has no AND match, so the OR search runs, by date, capped at 50 even with a tag bias
-        let (scored, cap) = search_scored(&c, "loader zzz", &Filters::default(), &o, None).unwrap();
-        assert_eq!((scored.len(), cap), (50, Some(50)));
     }
 
     #[test]
@@ -1553,21 +1409,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&ret_page.items), ["m_ret"]);
-    }
-
-    #[test]
-    fn recent_with_exclusion_falls_back_to_or_when_and_match_is_excluded() {
-        let c = store();
-        put(&c, "m_and_excl", "r", "alpha beta staging", "x", &[]);
-        put(&c, "m_or_keep", "r", "alpha only", "x", &[]);
-        let b = bias();
-        let o = SearchOpts {
-            recent: true,
-            aliases: None,
-            bias: &b,
-            scope_biases: &[],
-        };
-        let got = search(&c, "alpha beta -staging", &Filters::default(), &o, 5).unwrap();
-        assert_eq!(ids(&got), ["m_or_keep"]);
     }
 }

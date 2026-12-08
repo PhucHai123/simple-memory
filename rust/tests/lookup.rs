@@ -138,22 +138,10 @@ fn all_repos_counts_no_other_repo() {
 }
 
 #[test]
-fn recent_reports_no_bias() {
+fn a_bias_given_is_the_bias_reported() {
     let d = tempfile::tempdir().unwrap();
     seed(d.path(), &[("m_a", "a", "Kiwi a", "")]);
     let home = d.path().to_str().unwrap();
-    assert!(
-        run_lookup(
-            "kiwi",
-            &QueryArgs {
-                recent: true,
-                ..args(home, "a")
-            }
-        )
-        .unwrap()
-        .bias
-        .is_empty()
-    );
     assert_eq!(
         run_lookup(
             "kiwi",
@@ -394,15 +382,15 @@ fn query_bias_with_an_unknown_value_exits_2_and_lists_the_values() {
 }
 
 #[test]
-fn query_recent_and_bias_together_is_a_usage_error() {
+fn query_recent_was_removed_and_is_an_unrecognized_argument() {
     let c = Cli::new();
-    let o = c.run(&["query", "kiwi", "--recent", "--bias", "executed"]);
-    assert_eq!(o.code, 2);
-    assert!(
-        o.err
-            .contains("argument --bias: not allowed with argument --recent"),
-        "{}",
-        o.err
+    let o = c.run(&["query", "kiwi", "--recent"]);
+    assert_eq!(
+        (o.code, o.err.lines().last()),
+        (
+            2,
+            Some("sm query: error: unrecognized arguments: --recent; see sm query --help")
+        )
     );
 }
 
@@ -822,12 +810,11 @@ fn query_footer_commands_carry_every_filter_flag() {
         "--kind",
         "fact",
         "--include-history",
-        "--recent",
     ]);
     assert_eq!(
         o.more(),
         [
-            "more: 1 beyond --limit 1 -> sm query \"kiwi\" --repo a --tag derived --kind fact --include-history --recent --limit 2"
+            "more: 1 beyond --limit 1 -> sm query \"kiwi\" --repo a --tag derived --kind fact --include-history --limit 2"
         ]
     );
     let o = c.ok(&["query", "kiwi", "--all", "--limit", "1"]);
@@ -1428,14 +1415,6 @@ fn query_naming_an_alias_keeps_every_item_with_the_target_and_the_other_word() {
 }
 
 #[test]
-fn recent_query_naming_an_alias_keeps_every_item_with_the_target_and_the_other_word() {
-    // --recent tries the AND form first; the alias key items alone must not end the search
-    let (c, want) = k8s_case();
-    assert_eq!(found(&c, "kubernetes deployq", &["--recent"], &want), 5);
-    assert_eq!(found(&c, "k8s deployq", &["--recent"], &want), 5);
-}
-
-#[test]
 fn multi_word_alias_key_and_target_keep_the_target_items_in_both_and_paths() {
     let mut long = long_rows(
         "m_tgt",
@@ -1458,85 +1437,7 @@ fn multi_word_alias_key_and_target_keep_the_target_items_in_both_and_paths() {
     let want: Vec<String> = (0..3).map(|i| format!("m_tgt{i}")).collect();
     assert_eq!(found(&c, "ops-monitor statusq", &[], &want), 3);
     assert_eq!(found(&c, "teams poll statusq", &[], &want), 3);
-    assert_eq!(found(&c, "teams poll statusq", &["--recent"], &want), 3);
     // the key items stay: the group holds the key words too
     let key: Vec<String> = (0..2).map(|i| format!("m_key{i}")).collect();
     assert_eq!(found(&c, "teams poll statusq", &[], &key), 2);
-}
-
-fn recent_ids(c: &Cli, query: &str) -> Vec<String> {
-    let v = c
-        .ok(&[
-            "query", "--all", "--recent", "--limit", "10", "--format", "json", "--", query,
-        ])
-        .json();
-    v["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap().to_string())
-        .collect()
-}
-
-#[test]
-fn recent_every_word_filter_takes_an_alias_target_only_as_a_whole() {
-    // m_part holds one word of the target, or the target's first word as its own word; the
-    // AND group matches none of the three, so --recent shows all three, newest first. Items
-    // that hold the key or the whole target with the other word are the only ones shown.
-    let cases = [
-        (
-            "\"k8s\" = \"kubernetes cluster\"",
-            "k8s deployq",
-            [
-                "cluster deployq notes",
-                "k8s upgrade plan",
-                "deployq runbook",
-            ],
-            ["kubernetes cluster deployq", "k8s deployq"],
-        ),
-        (
-            "\"teams poll\" = \"ops-monitor\"",
-            "teams poll statusq",
-            ["ops statusq", "teams poll setup", "statusq page"],
-            ["ops-monitor statusq", "teams poll statusq"],
-        ),
-    ];
-    for (aliases, query, partial, full) in cases {
-        let mut rows: Vec<(String, String, &str)> = vec![
-            (
-                "m_part".into(),
-                partial[0].into(),
-                "2026-11-03T00:00:00+00:00",
-            ),
-            (
-                "m_key".into(),
-                partial[1].into(),
-                "2026-11-02T00:00:00+00:00",
-            ),
-            (
-                "m_other".into(),
-                partial[2].into(),
-                "2026-11-01T00:00:00+00:00",
-            ),
-        ];
-        // the 600 pad rows hold no query word
-        let c = alias_pool_case(aliases, "padq", "padr", &rows);
-        assert_eq!(
-            recent_ids(&c, query),
-            ["m_part", "m_key", "m_other"],
-            "{aliases}"
-        );
-        rows.push((
-            "m_full0".into(),
-            full[0].into(),
-            "2026-10-20T00:00:00+00:00",
-        ));
-        rows.push((
-            "m_full1".into(),
-            full[1].into(),
-            "2026-10-10T00:00:00+00:00",
-        ));
-        let c = alias_pool_case(aliases, "padq", "padr", &rows);
-        assert_eq!(recent_ids(&c, query), ["m_full0", "m_full1"], "{aliases}");
-    }
 }

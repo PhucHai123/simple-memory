@@ -334,7 +334,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         &ScoreOpts {
             query_refs: None,
             current_repo: Some("anvil"),
-            recent: false,
             now_epoch: Some(1_800_000_000.0),
             bias: &["scope:acme/GLX".to_string()],
             scope_biases: &dup_scopes,
@@ -369,7 +368,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         &ScoreOpts {
             query_refs: None,
             current_repo: Some("anvil"),
-            recent: false,
             now_epoch: Some(1_800_000_000.0),
             bias: &["scope:acme/GLX".to_string()],
             scope_biases: &[("scope:acme/GLX".to_string(), repo_m.clone())],
@@ -382,7 +380,7 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
     assert_eq!(ref_scored[0].why.ref_hits, vec!["R6"]);
 
     // Pool widening: when bias is ["recency"] (bias_widens_pool == false), a non-empty
-    // scope_biases still widens the FTS pool from 50 to 100 (and --recent keeps 50).
+    // scope_biases still widens the FTS pool from 50 to 100.
     let (_d, home) = scratch();
     for i in 0..70 {
         seed_item(
@@ -428,7 +426,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         "nebula",
         &f,
         &SearchOpts {
-            recent: false,
             aliases: None,
             bias: &rec_bias,
             scope_biases: &[],
@@ -451,7 +448,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         "nebula",
         &f,
         &SearchOpts {
-            recent: false,
             aliases: None,
             bias: &rec_bias,
             scope_biases: &scope_b,
@@ -467,21 +463,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         ),
         (71, true, None)
     );
-
-    let (recent_only, recent_cap) = search_scored(
-        &conn,
-        "nebula zzz",
-        &f,
-        &SearchOpts {
-            recent: true,
-            aliases: None,
-            bias: &rec_bias,
-            scope_biases: &scope_b,
-        },
-        Some(0),
-    )
-    .unwrap();
-    assert_eq!((recent_only.len(), recent_cap), (50, Some(50)));
 }
 
 // ---------------------------------------------------------------- 3. CLI soft-reordering, why=, JSON, footer & unknown scope

@@ -1413,7 +1413,7 @@ fn exclusions_reach_matches_past_a_pool_the_excluded_word_fills() {
         put_item(&conn, &it.post_init(), None).unwrap();
     };
     // 110 short matches of both words (best bm25, newest) all hold the excluded word: they
-    // fill the 100-row biased pool and the 50-row recent AND pool on their own.
+    // fill the 100-row biased pool on their own.
     for i in 0..110 {
         seed(
             &format!("m_x{i:03}"),
@@ -1428,35 +1428,30 @@ fn exclusions_reach_matches_past_a_pool_the_excluded_word_fills() {
             "2026-10-01T10:00:00+00:00",
         );
     }
-    // 100 newer one-word matches fill a widened --recent OR pool before it reaches m_keep*,
-    // so --recent finds m_keep* only through its AND pool
+    // 100 newer one-word matches
     for i in 0..100 {
         seed(&format!("m_one{i:03}"), &format!("widget alone {i}"), TS);
     }
     let keep = ["m_keep1", "m_keep2", "m_keep3"].map(String::from).to_vec();
     let ones: Vec<String> = (0..100).map(|i| format!("m_one{i:03}")).collect();
-    for (recent, want) in [(false, [keep.clone(), ones].concat()), (true, keep)] {
-        let mut args = vec![
-            "query",
-            "widget gadget -legacyx",
-            "--repo",
-            "anvil",
-            "--limit",
-            "200",
-            "--format",
-            "json",
-        ];
-        if recent {
-            args.push("--recent");
-        }
-        let (code, out, err) = sm(&home, &args);
-        assert_eq!(code, 0, "{err}");
-        let (mut ids, v) = result_ids(&out);
-        ids.sort();
-        assert_eq!(ids, want, "recent={recent}");
-        // every match is in the pool, so the footer must not call it full
-        assert_eq!(v["more"]["pool_full"], json!(false), "recent={recent}");
-    }
+    let want = [keep, ones].concat();
+    let args = [
+        "query",
+        "widget gadget -legacyx",
+        "--repo",
+        "anvil",
+        "--limit",
+        "200",
+        "--format",
+        "json",
+    ];
+    let (code, out, err) = sm(&home, &args);
+    assert_eq!(code, 0, "{err}");
+    let (mut ids, v) = result_ids(&out);
+    ids.sort();
+    assert_eq!(ids, want);
+    // every match is in the pool, so the footer must not call it full
+    assert_eq!(v["more"]["pool_full"], json!(false));
 }
 
 #[test]
@@ -1565,24 +1560,19 @@ fn an_exclusion_over_more_matches_than_sqlite_binds_in_one_statement_still_answe
                  '2026-10-01T10:00:00+00:00', 'hk');",
     )
     .unwrap();
-    for recent in [false, true] {
-        let mut args = vec![
-            "query",
-            "alphaq -betaqq",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-        ];
-        if recent {
-            args.push("--recent");
-        }
-        let (code, out, err) = sm(&home, &args);
-        assert_eq!(code, 0, "recent={recent}: {err}");
-        let (ids, v) = result_ids(&out);
-        assert_eq!(ids, vec!["m_keep"], "recent={recent}");
-        assert_eq!(v["more"]["pool_full"], json!(false), "recent={recent}");
-    }
+    let args = [
+        "query",
+        "alphaq -betaqq",
+        "--repo",
+        "anvil",
+        "--format",
+        "json",
+    ];
+    let (code, out, err) = sm(&home, &args);
+    assert_eq!(code, 0, "{err}");
+    let (ids, v) = result_ids(&out);
+    assert_eq!(ids, vec!["m_keep"]);
+    assert_eq!(v["more"]["pool_full"], json!(false));
 }
 
 // ---------------------------------------------------------------- 10. Footer truth on hidden items and filler words

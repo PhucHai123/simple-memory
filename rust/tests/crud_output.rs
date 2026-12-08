@@ -410,20 +410,6 @@ fn show_and_query_drop_a_title_whose_spacing_differs_from_the_body() {
 }
 
 #[test]
-fn query_header_leaves_out_an_empty_match_reason() {
-    let (_d, home) = home_with("");
-    let mut it = fact("m_p1", "anvil", "Plus signs note");
-    it.refs = "+++".to_string();
-    seed(&home, it);
-    let (code, out, err) = sm(&home, &["query", "+++", "--recent", "--repo", "anvil"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        headers(&out),
-        ["[m_p1] #1 repo=anvil kind=fact tag=decided as_of=2026-10-25 ~4 tok refs=+++"]
-    );
-}
-
-#[test]
 fn related_lines_show_the_date_like_query_and_list() {
     let (_d, home) = home_with("");
     let mut a = fact("m_r1", "anvil", "Walrus pool size is 16.");

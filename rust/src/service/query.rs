@@ -105,7 +105,6 @@ pub fn split_list(values: StrList) -> Vec<String> {
 #[derive(Clone, Copy, Debug)]
 pub struct QueryArgs<'a> {
     pub limit: i64,
-    pub recent: bool,
     pub tags: StrList<'a>,
     pub kinds: StrList<'a>,
     pub sources: StrList<'a>,
@@ -128,7 +127,6 @@ impl Default for QueryArgs<'_> {
     fn default() -> Self {
         QueryArgs {
             limit: DEFAULT_QUERY_LIMIT,
-            recent: false,
             tags: StrList::None,
             kinds: StrList::None,
             sources: StrList::None,
@@ -342,7 +340,6 @@ pub fn run_query(
         query_text,
         &f,
         &SearchOpts {
-            recent: a.recent,
             aliases: ka.as_ref(),
             bias: &bias_list,
             scope_biases: &scope_biases,
@@ -554,7 +551,6 @@ fn local_query_at<S: AsRef<str>>(
     let query = units.join(" ");
     let ka = keyword_aliases(&cfg);
     let o = SearchOpts {
-        recent: false,
         aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,
@@ -726,7 +722,6 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     let (filters, bias_list, scope_biases, cfg) = prepare(a, None)?;
     let ka = keyword_aliases(&cfg);
     let o = SearchOpts {
-        recent: a.recent,
         aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,
@@ -821,7 +816,7 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     let shared = shared_refs(&hits, query_text);
     Ok(Lookup {
         query: query_text.to_string(),
-        bias: if a.recent { Vec::new() } else { bias_list },
+        bias: bias_list,
         repo: f.repo,
         all_repos: f.include_all_repos,
         scopes: split_list(a.scopes),
@@ -1393,18 +1388,17 @@ mod tests {
             lk.other_repos.into_iter().collect::<Vec<_>>(),
             [("other".to_string(), 2)]
         );
-        // across all repos there is no other-repo footer; recent shows no bias
+        // across all repos there is no other-repo footer
         let lk = run_lookup(
             "loader",
             &QueryArgs {
                 all_repos: true,
-                recent: true,
                 home: Some(home),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!((lk.other_repos.len(), lk.bias.len(), lk.repo), (0, 0, None));
+        assert_eq!((lk.other_repos.len(), lk.repo), (0, None));
         let ids = ["m_1".to_string(), "m_3".to_string()];
         let items: Vec<Item> = ids
             .iter()
@@ -1792,21 +1786,8 @@ mod tests {
     }
 
     #[test]
-    fn recent_reports_no_bias() {
+    fn a_bias_given_is_the_bias_reported() {
         let d = seed(&[("m_a", "a", "Kiwi a", "")]);
-        assert!(
-            look(
-                &d,
-                "kiwi",
-                QueryArgs {
-                    repo: "a",
-                    recent: true,
-                    ..Default::default()
-                }
-            )
-            .bias
-            .is_empty()
-        );
         assert_eq!(
             look(
                 &d,

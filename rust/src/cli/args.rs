@@ -161,8 +161,7 @@ fn add_query_args(p: &mut Parser) {
             "Maximum snippets to print (default: 6)",
         ),
     );
-    let recent = p.add_argument(&["--recent"], flag("Sort matching items newest first"));
-    let bias = p.add_argument(
+    p.add_argument(
         &["--bias"],
         Arg {
             kind: Some(Kind::Custom(bias_list)),
@@ -175,7 +174,6 @@ fn add_query_args(p: &mut Parser) {
             ..Arg::default()
         },
     );
-    p.add_mutually_exclusive_group(vec![recent, bias]);
     p.add_argument(&["--tag"], comma("Filter by comma-separated evidence tags"));
     p.add_argument(&["--kind"], comma("Filter by comma-separated kinds"));
     p.add_argument(

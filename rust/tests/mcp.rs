@@ -1039,7 +1039,7 @@ fn a_failing_tool_answers_is_error() {
         (
             "memory_query",
             json!({"query": "x", "bogus": "1d"}),
-            "error: unknown argument 'bogus'; expected one of query, bias, kind, tag, source, since, until, recent, include_history, limit, all_repos, repo, in",
+            "error: unknown argument 'bogus'; expected one of query, bias, kind, tag, source, since, until, include_history, limit, all_repos, repo, in",
         ),
         (
             "memory_show",
@@ -1480,7 +1480,7 @@ fn a_line_nested_past_the_depth_limit_is_a_parse_error_and_the_server_keeps_runn
 }
 
 #[test]
-fn memory_query_supports_since_until_source_recent_and_include_history() {
+fn memory_query_supports_since_until_source_and_include_history() {
     let fx = Fx::new();
     let repo = fx.repo_dir();
     let put_cli = |args: &[&str]| -> String {
@@ -1558,15 +1558,10 @@ fn memory_query_supports_since_until_source_recent_and_include_history() {
             call(
                 5,
                 "memory_query",
-                json!({"query": "cobalt cache", "recent": true, "bias": "decided"}),
-            ),
-            call(
-                6,
-                "memory_query",
                 json!({"query": "cobalt cache", "in": "acme", "repo": "alpha"}),
             ),
             call(
-                7,
+                6,
                 "memory_query",
                 json!({"query": "cobalt cache", "since": "2026-05-01", "until": "2026-04-01"}),
             ),
@@ -1608,10 +1603,11 @@ fn memory_query_supports_since_until_source_recent_and_include_history() {
     // 2. since/until date range keeps only April item.
     assert_eq!(hit_ids(&payload(&out[2])), vec![id_mid.clone()]);
 
-    // 3. recent sorts newest first (ignoring decided bias of id_old).
+    // 3. recent was removed in 0.7.0: the tool names it as an unknown argument.
+    assert_eq!(out[3]["result"]["isError"], true);
     assert_eq!(
-        hit_ids(&payload(&out[3])),
-        vec![id_new.clone(), id_mid.clone(), id_old.clone()]
+        out[3]["result"]["content"][0]["text"],
+        "error: unknown argument 'recent'; expected one of query, bias, kind, tag, source, since, until, include_history, limit, all_repos, repo, in"
     );
 
     // 4. include_history includes the superseded item.
@@ -1619,20 +1615,15 @@ fn memory_query_supports_since_until_source_recent_and_include_history() {
     assert!(hist_ids.contains(&id_sup), "{hist_ids:?}");
     assert_eq!(hist_ids.len(), 4);
 
-    // 5-7. Guard errors return isError: true.
+    // 5-6. Guard errors return isError: true.
     assert_eq!(out[5]["result"]["isError"], true);
     assert_eq!(
         out[5]["result"]["content"][0]["text"],
-        "error: argument 'recent' is not allowed with argument 'bias'"
+        "error: argument 'repo' is not allowed with argument 'in'"
     );
     assert_eq!(out[6]["result"]["isError"], true);
     assert_eq!(
         out[6]["result"]["content"][0]["text"],
-        "error: argument 'repo' is not allowed with argument 'in'"
-    );
-    assert_eq!(out[7]["result"]["isError"], true);
-    assert_eq!(
-        out[7]["result"]["content"][0]["text"],
         "error: --since cannot be after --until"
     );
 
@@ -1641,8 +1632,7 @@ fn memory_query_supports_since_until_source_recent_and_include_history() {
     assert_eq!(rows[0]["flags"]["source"], "task:");
     assert_eq!(rows[1]["flags"]["since"], "2026-04-01");
     assert_eq!(rows[1]["flags"]["until"], "2026-04-30");
-    assert_eq!(rows[2]["flags"]["recent"], true);
-    assert_eq!(rows[3]["flags"]["include_history"], true);
+    assert_eq!(rows[2]["flags"]["include_history"], true);
 }
 
 #[test]

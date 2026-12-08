@@ -176,7 +176,7 @@ fn in_keeps_the_items_of_each_path_and_the_paths_below_it() {
 }
 
 #[test]
-fn in_works_with_kind_tag_bias_recent_and_brief() {
+fn in_works_with_kind_tag_bias_and_brief() {
     let (_d, home) = fixture();
     assert_eq!(
         ids(&query_json(&home, &["--in", "acme", "--kind", "decision"])),
@@ -191,10 +191,6 @@ fn in_works_with_kind_tag_bias_recent_and_brief() {
             &home,
             &["--in", "initech", "--bias", "relevance"]
         )),
-        ["m_ini"]
-    );
-    assert_eq!(
-        ids(&query_json(&home, &["--in", "initech", "--recent"])),
         ["m_ini"]
     );
     let (code, out, _) = sm(

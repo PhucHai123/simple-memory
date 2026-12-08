@@ -383,18 +383,6 @@ fn split_underscores(words: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn word_matches_strict(qw: &str, haystack: &[String]) -> bool {
-    if qw.contains('_') {
-        let parts: Vec<&str> = qw.split('_').filter(|p| !p.is_empty()).collect();
-        if !parts.is_empty() {
-            let sub_haystack = split_underscores(haystack);
-            return parts.iter().all(|p| simple_word_matches(p, &sub_haystack));
-        }
-    }
-    let whole: Vec<&str> = haystack.iter().map(String::as_str).collect();
-    simple_word_matches(qw, &whole)
-}
-
 fn word_matches(qw: &str, haystack: &[String]) -> bool {
     let sub_haystack = split_underscores(haystack);
     if qw.contains('_') {
@@ -454,50 +442,6 @@ pub fn is_legacy_unreorganized(item: &Item) -> bool {
     item.id.starts_with("legacy:") || item.source.starts_with("legacy:") || item.tag == "n/a"
 }
 
-/// Each alias key the query names whose words are all query words, as the AND form's groups
-/// (`build_fts_query`): (the key's folded words, the folded words of each target).
-type AliasGroup = (Vec<String>, Vec<Vec<String>>);
-
-fn alias_word_groups(
-    query: &str,
-    aliases: Option<&Aliases>,
-    q_words: &[String],
-) -> Result<Vec<AliasGroup>, SmError> {
-    let mut groups = Vec::new();
-    for entry in aliases.into_iter().flatten() {
-        let exps = expand_aliases(query, Some(&vec![entry.clone()]))?;
-        let key_words: Vec<String> = folded_words(py::str::strip(&entry.0));
-        if !key_words.iter().all(|w| q_words.contains(w)) {
-            continue;
-        }
-        let targets: Vec<Vec<String>> = exps
-            .iter()
-            .map(|e| folded_words::<Vec<String>>(e))
-            .filter(|t| !t.is_empty())
-            .collect();
-        groups.push((key_words, targets));
-    }
-    Ok(groups)
-}
-
-/// Whether `item` holds every query word; for the words an alias group covers, every key word
-/// or every word of one target, each word matched as its FTS term (a prefix for an ASCII word
-/// of 4+ letters).
-fn item_matches_all_query_words(item: &Item, q_words: &[String], groups: &[AliasGroup]) -> bool {
-    if q_words.is_empty() {
-        return true;
-    }
-    let haystack = haystack_words(item);
-    let holds = |words: &[String]| words.iter().all(|w| word_matches_strict(w, &haystack));
-    q_words
-        .iter()
-        .filter(|qw| !groups.iter().any(|(key, _)| key.contains(qw)))
-        .all(|qw| word_matches_strict(qw, &haystack))
-        && groups
-            .iter()
-            .all(|(key, targets)| holds(key) || targets.iter().any(|t| holds(t)))
-}
-
 /// Whether `item` matches any `[scopes]` matcher (exact parity with SQL `matcher_clauses` + `sm_word`).
 pub fn item_matches_scope_matchers(item: &Item, matchers: &[String]) -> bool {
     matchers.iter().any(|m| {
@@ -521,7 +465,6 @@ pub fn item_matches_scope_matchers(item: &Item, matchers: &[String]) -> bool {
 pub struct ScoreOpts<'a> {
     pub query_refs: Option<&'a [String]>,
     pub current_repo: Option<&'a str>,
-    pub recent: bool,
     pub now_epoch: Option<f64>,
     pub bias: &'a [String],
     pub scope_biases: &'a [(String, Vec<String>)],
@@ -538,7 +481,7 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 
 /// `score_candidates(candidates, query, ...)`: candidates in rank order, each with why it ranks
 /// there. Sort key: ref hits, phrase hit, accent hit, the score, then date and id, all descending
-/// (a stable sort, as Python's `reverse=True`). With recent, newest first.
+/// (a stable sort, as Python's `reverse=True`).
 pub fn score_candidates(
     candidates: &[Candidate],
     query: &str,
@@ -549,32 +492,6 @@ pub fn score_candidates(
     }
     let terms = query_terms(query);
     let alias_map = term_alias_targets(query, opts.aliases)?;
-    if opts.recent {
-        let groups = alias_word_groups(query, opts.aliases, &terms)?;
-        let all_matched: Vec<&Candidate> = candidates
-            .iter()
-            .filter(|c| item_matches_all_query_words(&c.item, &terms, &groups))
-            .collect();
-        let pool: Vec<&Candidate> = if all_matched.is_empty() {
-            candidates.iter().collect()
-        } else {
-            all_matched
-        };
-        let mut keyed: Vec<(f64, &Candidate)> = pool
-            .into_iter()
-            .map(|c| Ok((parse_as_of_epoch(Some(&c.item.as_of))?, c)))
-            .collect::<Result<_, SmError>>()?;
-        keyed.sort_by(|(ta, a), (tb, b)| cmp_f64(*tb, *ta).then_with(|| b.item.id.cmp(&a.item.id)));
-        let scored = keyed
-            .into_iter()
-            .map(|(_, c)| Scored {
-                item: c.item.clone(),
-                why: Why::default(),
-            })
-            .collect();
-        return Ok(explain_terms(scored, &terms, &alias_map, opts.explain));
-    }
-
     let now_ts = opts.now_epoch.unwrap_or_else(clock::now_epoch);
     let use_recency = opts.bias.iter().any(|b| b == BIAS_RECENCY);
     let q_refs: Vec<String> = match opts.query_refs {
@@ -997,7 +914,6 @@ mod tests {
         ScoreOpts {
             query_refs: None,
             current_repo: None,
-            recent: false,
             now_epoch: Some(NOW),
             bias,
             scope_biases: &[],
@@ -1316,193 +1232,7 @@ mod tests {
             ["m_accented_phrase", "m_accented_partial", "m_folded_phrase"]
         );
 
-        // --recent prefers items matching every query term, falls back to all, newest first
-        let one = item(
-            "m_one_newer",
-            "anvil",
-            "Queue only",
-            "Mentioning queue without the second word",
-            "decided",
-            "2026-10-25T12:00:00+00:00",
-        );
-        let both_old = item(
-            "m_both_older",
-            "anvil",
-            "Queue lag",
-            "Both queue and lag appear here",
-            "decided",
-            "2026-10-20T12:00:00+00:00",
-        );
-        let both_new = item(
-            "m_both_newer",
-            "anvil",
-            "Queue lag update",
-            "Both queue and lag appear here too",
-            "decided",
-            "2026-10-24T12:00:00+00:00",
-        );
-        let o = ScoreOpts { recent: true, ..o };
-        let r = rank_candidates(
-            &[
-                cand(one.clone(), -1.0, None),
-                cand(both_old.clone(), -1.0, None),
-                cand(both_new, -1.0, None),
-            ],
-            "queue lag",
-            &o,
-        )
-        .unwrap();
-        assert_eq!(ids(&r), ["m_both_newer", "m_both_older"]);
-        let r = rank_candidates(
-            &[cand(both_old, -1.0, None), cand(one, -1.0, None)],
-            "queue nonexistentword",
-            &o,
-        )
-        .unwrap();
-        assert_eq!(ids(&r), ["m_one_newer", "m_both_older"]);
         assert!(score_candidates(&[], "x", &o).unwrap().is_empty());
-
-        // an alias target word stands for the key word it covers; the item with neither goes
-        let aliases: Aliases = vec![(
-            "k8s".into(),
-            crate::py::value::PyValue::Str("kubernetes".into()),
-        )];
-        let o = ScoreOpts {
-            aliases: Some(&aliases),
-            ..o
-        };
-        let target = item(
-            "m_target",
-            "anvil",
-            "",
-            "kubernetes deployq",
-            "decided",
-            "2026-10-25T12:00:00+00:00",
-        );
-        let key = item(
-            "m_key",
-            "anvil",
-            "",
-            "k8s deployq",
-            "decided",
-            "2026-10-20T12:00:00+00:00",
-        );
-        let neither = item(
-            "m_neither",
-            "anvil",
-            "",
-            "deployq alone",
-            "decided",
-            "2026-10-26T12:00:00+00:00",
-        );
-        let r = rank_candidates(
-            &[
-                cand(key, -1.0, None),
-                cand(neither, -1.0, None),
-                cand(target, -1.0, None),
-            ],
-            "k8s deployq",
-            &o,
-        )
-        .unwrap();
-        assert_eq!(ids(&r), ["m_target", "m_key"]);
-    }
-
-    #[test]
-    fn recent_filter_takes_each_alias_target_as_a_whole_with_fts_prefix_rules() {
-        let b = bias(&[]);
-        let recent = |json: &str, query: &str, bodies: &[(&str, &str)]| {
-            let aliases: Aliases = serde_json::from_str::<serde_json::Value>(json)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| (k.clone(), crate::py::json::protocol_value(v).unwrap()))
-                .collect();
-            let o = ScoreOpts {
-                recent: true,
-                aliases: Some(&aliases),
-                ..opts(&b)
-            };
-            // newest first in the order given
-            let cands: Vec<Candidate> = bodies
-                .iter()
-                .enumerate()
-                .map(|(i, (id, body))| {
-                    let as_of = epoch_to_as_of(NOW - i as f64 * DAY).unwrap();
-                    cand(item(id, "a", "", body, "derived", &as_of), -1.0, None)
-                })
-                .collect();
-            rank_candidates(&cands, query, &o)
-                .unwrap()
-                .into_iter()
-                .map(|i| i.id)
-                .collect::<Vec<_>>()
-        };
-        let k8s = r#"{"k8s": "kubernetes cluster", "db": ["sqlite", "fts5"]}"#;
-        // one word of a two-word target is no match; 4+ letter ASCII words match as prefixes,
-        // as the FTS terms "kubernetes"* and "cluster"* do
-        assert_eq!(
-            recent(
-                k8s,
-                "k8s deployq",
-                &[
-                    ("m_one_word", "cluster deployq"),
-                    ("m_prefix", "kubernetesx clusters deployqs"),
-                    ("m_key", "k8s deployq"),
-                    ("m_no_other", "kubernetes cluster"),
-                ]
-            ),
-            ["m_prefix", "m_key"]
-        );
-        // each target of a list stands alone; "fts5" is no prefix term, so "fts50" is no match
-        assert_eq!(
-            recent(
-                k8s,
-                "db lock",
-                &[
-                    ("m_fts50", "fts50 lock"),
-                    ("m_sqlite", "sqlitex lock"),
-                    ("m_fts5", "fts5 locked"),
-                ]
-            ),
-            ["m_sqlite", "m_fts5"]
-        );
-        // "ops" has 3 letters, so it matches only as the whole word, as the FTS term "ops"
-        let ops = r#"{"teams poll": "ops-monitor"}"#;
-        assert_eq!(
-            recent(
-                ops,
-                "teams poll statusq",
-                &[
-                    ("m_ops_only", "ops statusq"),
-                    ("m_opsx", "opsx monitor statusq"),
-                    ("m_one_key_word", "teams statusq"),
-                    ("m_target", "ops monitors statusq"),
-                    ("m_key", "teams poll statusq"),
-                ]
-            ),
-            ["m_target", "m_key"]
-        );
-        // an empty target holds no word, so it matches nothing; σ matches ς only under
-        // IGNORECASE, so "σ x" is no group and the query words alone decide
-        let empty = r#"{"k8s": ["kubernetes cluster", ""], "\u03c3 x": "tgt"}"#;
-        assert_eq!(
-            recent(
-                empty,
-                "k8s deployq",
-                &[("m_one_word", "cluster deployq"), ("m_key", "k8s deployq")]
-            ),
-            ["m_key"]
-        );
-        assert_eq!(
-            recent(
-                empty,
-                "\u{3c2} x",
-                &[("m_tgt", "tgt"), ("m_words", "\u{3c2} x")]
-            ),
-            ["m_words"]
-        );
     }
 
     #[test]

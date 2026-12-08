@@ -173,7 +173,7 @@ Speaks JSON-RPC 2.0 over stdio (`MCP 2026-07-28` stateless metadata and `2024-11
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `memory_query` | `query`; optional `bias`, `kind`, `tag`, `source`, `since`, `until`, `recent`, `include_history`, `in`, `limit`, `all_repos`, `repo` | Ranked search (`sm query --format json`); `bias` accepts `scope:<path>` |
+| `memory_query` | `query`; optional `bias`, `kind`, `tag`, `source`, `since`, `until`, `include_history`, `in`, `limit`, `all_repos`, `repo` | Ranked search (`sm query --format json`); `bias` accepts `scope:<path>` |
 | `memory_list` | optional `limit`, `offset`, `kind`, `tag`, `source`, `since`, `until`, `status`, `include_history`, `all_repos`, `repo`, `in` | Browse items newest-first without a query |
 | `memory_show` | `ids` (non-empty array) | Full body, refs, and provenance per ID |
 | `memory_related` | `id`; optional `limit` | Supersede chain, shared refs, same session |
@@ -239,7 +239,7 @@ Modules follow a downward architecture (`cli` -> `service` -> `store` / `sources
 | `sm init` | Create home dir, `memory.db`, and commented `config.toml` |
 | `sm config` | Print effective configuration (defaults plus `config.toml`) as TOML |
 | `sm put TEXT --tag TAG [...]` | Store item (`--kind`, `--evidence`, `--refs`, `--tags`, `--supersedes`, `--repo`, `--as-of`) |
-| `sm query TEXT [...]` (alias `sm search`) | Ranked search with unquoted terms, `-term`/`-"phrase"` exclusions, relative `--since`/`--until` (`30m`, `24h`, `7d`, `2w`), additive `--bias scope:<path>`, `--limit` (default 6), `--recent`, `--kind`, `--tag`, `--source`, `--in` (mutually exclusive with `--repo`), `--all`, `--include-history`, `--format` |
+| `sm query TEXT [...]` (alias `sm search`) | Ranked search with unquoted terms, `-term`/`-"phrase"` exclusions, relative `--since`/`--until` (`30m`, `24h`, `7d`, `2w`), additive `--bias scope:<path>`, `--limit` (default 6), `--kind`, `--tag`, `--source`, `--in` (mutually exclusive with `--repo`), `--all`, `--include-history`, `--format` |
 | `sm show ID [ID ...] [--format text\|json]` | Print full text and provenance (`text` or `json` array; `text` leaves out empty fields, the `active` status and a title the body starts with); exits 1 if any ID is missing |
 | `sm related ID [...]` | Show supersede chain, shared-ref items, and same-session items |
 | `sm supersede OLD NEW` | Mark `OLD` superseded by `NEW` |

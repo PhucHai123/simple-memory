@@ -67,7 +67,6 @@ fn tools_json() -> Value {
                     "source": source,
                     "since": since,
                     "until": until,
-                    "recent": {"type": "boolean", "default": false, "description": "Sort matching items newest first (not allowed with bias)"},
                     "include_history": {"type": "boolean", "default": false, "description": "Include superseded and retired items"},
                     "limit": {"type": "integer", "minimum": 1, "default": DEFAULT_QUERY_LIMIT},
                     "all_repos": {"type": "boolean", "default": false, "description": "Search every repo"},
@@ -406,12 +405,6 @@ impl Server {
 
     fn query(&self, a: &Args) -> Result<(Value, bool), SmError> {
         let home = self.home.as_deref();
-        let recent = bool_arg(a, "recent");
-        if recent && arg(a, "bias").is_some() {
-            return Err(SmError::value(
-                "argument 'recent' is not allowed with argument 'bias'",
-            ));
-        }
         let repo = str_arg(a, "repo");
         let scopes_raw = str_arg(a, "in");
         if !py::str::strip(scopes_raw).is_empty() && !py::str::strip(repo).is_empty() {
@@ -422,7 +415,6 @@ impl Server {
         let include_history = bool_arg(a, "include_history");
         let q = QueryArgs {
             limit: int_arg(a, "limit")?,
-            recent,
             tags: opt_str_arg(a, "tag"),
             kinds: opt_str_arg(a, "kind"),
             sources: opt_str_arg(a, "source"),
@@ -455,9 +447,6 @@ impl Server {
             if !val.is_empty() {
                 flag_pairs.push((key, s(val)));
             }
-        }
-        if recent {
-            flag_pairs.push(("recent", PyValue::Bool(true)));
         }
         if include_history {
             flag_pairs.push(("include_history", PyValue::Bool(true)));
@@ -1064,7 +1053,7 @@ mod tests {
         out.finish(code);
         let (stdout, stderr) = out.captured();
         const V032_QUERY_ARGS: &str = "query, bias, kind, tag, limit, all_repos, repo, in";
-        const V060_QUERY_ARGS: &str = "query, bias, kind, tag, source, since, until, recent, include_history, limit, all_repos, repo, in";
+        const V060_QUERY_ARGS: &str = "query, bias, kind, tag, source, since, until, include_history, limit, all_repos, repo, in";
         let want = include_str!("testdata/mcp_errors.out")
             .replace("<VERSION>", env!("CARGO_PKG_VERSION"))
             .replace(V032_QUERY_ARGS, V060_QUERY_ARGS);

@@ -1442,7 +1442,6 @@ fn haiku_search_and_floor(
     let conn = connect(get_db_path(home)?.as_str(), Some(deadline))?;
     let ka = keyword_aliases(cfg);
     let opts = SearchOpts {
-        recent: false,
         aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,

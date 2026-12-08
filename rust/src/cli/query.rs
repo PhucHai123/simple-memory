@@ -168,9 +168,6 @@ fn query_flags(ns: &Namespace) -> (Vec<String>, Vec<String>) {
     if ns.get_bool("include_history") {
         filters.push(s("--include-history"));
     }
-    if ns.get_bool("recent") {
-        filters.push(s("--recent"));
-    }
     if let Some(b) = bias_of(ns).filter(|b| !b.is_empty()) {
         filters.extend([s("--bias"), b.join(",")]);
     }
@@ -181,7 +178,6 @@ fn query_args<'a>(ns: &'a Namespace, bias: Option<&'a [String]>) -> QueryArgs<'a
     QueryArgs {
         // a limit past i64 saturates: the same slices, and the same ValueError when negative
         limit: ns.get_int("limit"),
-        recent: ns.get_bool("recent"),
         tags: StrList::Str(ns.get_str("tag")),
         kinds: StrList::Str(ns.get_str("kind")),
         sources: StrList::Str(ns.get_str("source")),
