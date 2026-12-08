@@ -422,3 +422,20 @@ fn query_header_leaves_out_an_empty_match_reason() {
         ["[m_p1] #1 repo=anvil kind=fact tag=decided as_of=2026-10-25 ~4 tok refs=+++"]
     );
 }
+
+#[test]
+fn related_lines_show_the_date_like_query_and_list() {
+    let (_d, home) = home_with("");
+    let mut a = fact("m_r1", "anvil", "Walrus pool size is 16.");
+    a.refs = "R-71".to_string();
+    seed(&home, a);
+    let mut b = fact("m_r2", "anvil", "Walrus pool drains first.");
+    b.refs = "R-71".to_string();
+    seed(&home, b);
+    let (code, out, err) = sm(&home, &["related", "m_r1"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().nth(1).unwrap(),
+        "[m_r2] #1 repo=anvil kind=fact tag=decided as_of=2026-10-25 ~7 tok rel=refs shared=R-71"
+    );
+}

@@ -40,7 +40,7 @@ pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fm
             format!("repo={}", it.repo),
             format!("kind={}", it.kind),
             format!("tag={}", it.tag),
-            format!("as_of={}", it.as_of),
+            format!("as_of={}", py::str::slice(&it.as_of, None, Some(10))),
             format!("~{} tok", item_tokens(it)),
             format!("rel={}", r.relation.join(",")),
         ];
@@ -129,13 +129,13 @@ mod tests {
         assert_eq!(lines[0], "related to [m_t] r fact 2026-11-01: Target title");
         assert_eq!(
             lines[1],
-            "[m_o] #1 repo=r kind=fact tag=decided as_of=2026-11-01T10:00:00+00:00 ~64 tok rel=replaces status=superseded"
+            "[m_o] #1 repo=r kind=fact tag=decided as_of=2026-11-01 ~64 tok rel=replaces status=superseded"
         );
         // 200 chars: "Old — " (6) + 191 x + "..."
         assert_eq!(lines[2], format!("  Old — {}...", "x".repeat(191)));
         assert_eq!(
             lines[3],
-            "[m_s] #2 repo=r kind=fact tag=decided as_of=2026-11-01T10:00:00+00:00 ~2 tok rel=refs shared=A-1,B-2"
+            "[m_s] #2 repo=r kind=fact tag=decided as_of=2026-11-01 ~2 tok rel=refs shared=A-1,B-2"
         );
         assert_eq!(lines[4], "  S body");
         assert_eq!(lines[5], "skipped refs (too common): common");

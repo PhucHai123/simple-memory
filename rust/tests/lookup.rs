@@ -774,11 +774,9 @@ fn related_lists_the_chain_shared_refs_and_the_session() {
         lines[1]
     );
     // "Plan v3": 7 title + 7 body chars = 14 / 4 -> 4 tokens
-    let new_as_of =
-        simple_memory::core::item::validate_as_of(Some("2026-10-01"), false, false).unwrap();
     assert_eq!(
         lines[3],
-        format!("[{new}] #2 repo=a kind=fact tag=derived as_of={new_as_of} ~4 tok rel=replaced-by")
+        format!("[{new}] #2 repo=a kind=fact tag=derived as_of=2026-10-01 ~4 tok rel=replaced-by")
     );
     assert_eq!(
         &lines[5..],
