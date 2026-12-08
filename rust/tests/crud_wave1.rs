@@ -273,19 +273,27 @@ fn cli_retire_error_paths_and_stale_retired_tag_replacement() {
         )
     );
 
-    // Comma in reason fails before mutating DB
+    // A comma in the reason becomes ';' (the reason is stored in the comma-separated tags)
+    let id_comma = put(
+        &home,
+        &["--repo", "alpha", "--tag", "decided", "Item alpha comma"],
+    );
+    let (code, out, err) = sm(
+        &home,
+        &["retire", &id_comma, "--reason", "stale, duplicate"],
+    );
+    assert_eq!(
+        (code, out, err.as_str()),
+        (0, format!("{id_comma} (retired: stale; duplicate)\n"), "")
+    );
+    let retired = get_item(&open(&home), &id_comma).unwrap().unwrap();
+    assert_eq!(
+        (retired.status.as_str(), retired.tags.as_str()),
+        ("superseded", "retired:stale; duplicate")
+    );
     let id_a = put(
         &home,
         &["--repo", "alpha", "--tag", "decided", "Item alpha one"],
-    );
-    let (code, _, err) = sm(&home, &["retire", &id_a, "--reason", "stale, duplicate"]);
-    assert_eq!(
-        (code, err.as_str()),
-        (1, "error: Retire reason cannot contain commas\n")
-    );
-    assert_eq!(
-        get_item(&open(&home), &id_a).unwrap().unwrap().status,
-        "active"
     );
 
     // Already retired

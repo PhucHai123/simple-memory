@@ -360,7 +360,10 @@ pub fn build_parser() -> Parser {
     p_ret.add_argument(&["id"], opt("Item id to retire"));
     p_ret.add_argument(
         &["--reason"],
-        default_str("", "Reason for retiring the item (default: manual)"),
+        default_str(
+            "",
+            "Reason for retiring the item; each comma becomes ; (default: manual)",
+        ),
     );
 
     let p_am = sub.add_parser(

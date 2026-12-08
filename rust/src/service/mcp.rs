@@ -194,7 +194,7 @@ fn tools_json() -> Value {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Active item id to retire"},
-                    "reason": {"type": "string", "default": "manual", "description": "Why the item is retired; no commas"},
+                    "reason": {"type": "string", "default": "manual", "description": "Why the item is retired; each comma becomes ;"},
                 },
                 "required": ["id"],
                 "additionalProperties": false,

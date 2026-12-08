@@ -1062,19 +1062,17 @@ pub fn retire_item(conn: &Connection, item_id: &str) -> Result<i64, SmError> {
     })
 }
 
-/// Normalize and redact a manual retire reason: collapse whitespace, redact secrets, re-collapse;
-/// empty becomes `"manual"`; commas are rejected.
-pub(crate) fn normalize_retire_reason(reason: &str) -> Result<String, SmError> {
+/// Normalize and redact a manual retire reason: collapse whitespace, redact secrets, re-collapse,
+/// then each comma becomes `;` (the reason is stored in the comma-separated tags); empty becomes
+/// `"manual"`.
+pub(crate) fn normalize_retire_reason(reason: &str) -> String {
     let collapsed = split(reason).join(" ");
     let redacted = redact_text(&collapsed, None, None);
-    let clean = split(&redacted).join(" ");
-    if clean.contains(',') {
-        return Err(SmError::value("Retire reason cannot contain commas"));
-    }
+    let clean = split(&redacted).join(" ").replace(',', ";");
     if clean.is_empty() {
-        Ok("manual".to_string())
+        "manual".to_string()
     } else {
-        Ok(clean)
+        clean
     }
 }
 
@@ -1087,7 +1085,7 @@ pub fn retire_item_with_reason(
 ) -> Result<(String, String), SmError> {
     let id = strip(item_id);
     bind_text(id)?;
-    let clean_reason = normalize_retire_reason(reason)?;
+    let clean_reason = normalize_retire_reason(reason);
     bind_text(&clean_reason)?;
     transaction(conn, None, |conn| {
         let row: Option<(String, Option<String>, String)> = conn

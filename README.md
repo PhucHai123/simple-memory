@@ -243,7 +243,7 @@ Modules follow a downward architecture (`cli` -> `service` -> `store` / `sources
 | `sm show ID [ID ...] [--format text\|json]` | Print full text and provenance (`text` or `json` array; `text` leaves out empty fields, the `active` status and a title the body starts with); exits 1 if any ID is missing |
 | `sm related ID [...]` | Show supersede chain, shared-ref items, and same-session items |
 | `sm supersede OLD NEW` | Mark `OLD` superseded by `NEW` |
-| `sm retire ID [--reason TEXT]` | Soft-retire an active item with no replacement (default reason: `manual`) |
+| `sm retire ID [--reason TEXT]` | Soft-retire an active item with no replacement (default reason: `manual`; each comma in the reason becomes `;`) |
 | `sm amend ID [...]` | Append-only update: create a new item with changed fields and supersede `ID` atomically |
 | `sm list [...]` | Browse items newest-first without a query (`--limit`, `--offset`, `--repo \| --all \| --in`, `--kind`, `--tag`, `--source`, `--since`, `--until`, `--status \| --include-history`, `--format`) |
 | `sm import tasklog\|handoff\|proposal PATH` | Import YAML task logs, Markdown handoffs, or proposal JSONL (`--apply`, `--dry-run`) |
