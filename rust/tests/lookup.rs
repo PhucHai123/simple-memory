@@ -876,10 +876,7 @@ fn query_with_no_word_matches_by_ref_and_prints_no_terms() {
     );
     assert_eq!(
         &lines[1..],
-        [
-            "  Plus signs".to_string(),
-            format!("next: sm show {item}")
-        ]
+        ["  Plus signs".to_string(), format!("next: sm show {item}")]
     );
     // from repo b the ref match in repo a is the only match, so the footer points there
     assert_eq!(

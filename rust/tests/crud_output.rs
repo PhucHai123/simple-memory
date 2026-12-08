@@ -51,7 +51,11 @@ fn long_body(i: usize, n: usize) -> String {
     while body.chars().count() < n {
         body.push_str("plain filler words for a long body. ");
     }
-    body.chars().take(n).collect::<String>().trim_end().to_string()
+    body.chars()
+        .take(n)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 // ---------------------------------------------------------------- A1 text budget per hit
@@ -60,7 +64,10 @@ fn long_body(i: usize, n: usize) -> String {
 fn query_text_budget_grows_with_the_hits() {
     let (_d, home) = home_with("");
     for i in 1..=8 {
-        seed(&home, fact(&format!("m_a{i}"), "anvil", &long_body(i, 1200)));
+        seed(
+            &home,
+            fact(&format!("m_a{i}"), "anvil", &long_body(i, 1200)),
+        );
     }
     // 8 hits: the budget is 8 * 600 = 4800 chars, so no snippet is squeezed under 300
     let (code, out, err) = sm(
@@ -163,12 +170,24 @@ fn query_json_keeps_every_field_of_a_hit() {
     seed_decision(&home, &as_of);
     let (code, out, err) = sm(
         &home,
-        &["query", "walrus okapi zebra", "--repo", "anvil", "--format", "json"],
+        &[
+            "query",
+            "walrus okapi zebra",
+            "--repo",
+            "anvil",
+            "--format",
+            "json",
+        ],
     );
     assert_eq!(code, 0, "{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     let hit = &v["results"][0];
-    let keys: Vec<&str> = hit.as_object().unwrap().keys().map(String::as_str).collect();
+    let keys: Vec<&str> = hit
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(
         keys,
         [
@@ -177,7 +196,10 @@ fn query_json_keeps_every_field_of_a_hit() {
         ]
     );
     assert_eq!(hit["as_of"], Value::from(as_of));
-    assert_eq!(hit["why"]["bias"], serde_json::json!(["decision", "decided"]));
+    assert_eq!(
+        hit["why"]["bias"],
+        serde_json::json!(["decision", "decided"])
+    );
     assert_eq!(
         v["next"],
         serde_json::json!(["sm show m_d1", "sm related m_d1"])
@@ -226,11 +248,16 @@ fn hook_prompt(home: &Path, stdin: &str) -> (i32, String, String) {
 #[test]
 fn query_prints_six_hits_by_default_and_the_hook_keeps_four() {
     // no `limit` under [prompt_hook]: the hook runs on its own default
-    let (d, home) = home_with("[prompt_hook]\nmodel = \"none\"\nmin_idf = 0.0\nlocal_min_idf = 0.0\n");
+    let (d, home) =
+        home_with("[prompt_hook]\nmodel = \"none\"\nmin_idf = 0.0\nlocal_min_idf = 0.0\n");
     for i in 0..10 {
         seed(
             &home,
-            fact(&format!("m_q{i}"), "anvil", &format!("walrus okapi quagga note {i}")),
+            fact(
+                &format!("m_q{i}"),
+                "anvil",
+                &format!("walrus okapi quagga note {i}"),
+            ),
         );
     }
     let (code, out, err) = sm(&home, &["query", "walrus", "--repo", "anvil"]);
@@ -335,10 +362,7 @@ fn retire_turns_each_comma_of_the_reason_into_a_semicolon() {
     let (_d, home) = home_with("");
     seed(&home, fact("m_r1", "anvil", "walrus note one"));
     seed(&home, fact("m_r2", "anvil", "walrus note two"));
-    let (code, _, err) = sm(
-        &home,
-        &["retire", "m_r1", "--reason", "dup of X, see Y,Z"],
-    );
+    let (code, _, err) = sm(&home, &["retire", "m_r1", "--reason", "dup of X, see Y,Z"]);
     assert_eq!(code, 0, "{err}");
     let (_, out, _) = sm(&home, &["show", "m_r1"]);
     assert_eq!(

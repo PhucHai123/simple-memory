@@ -1175,7 +1175,10 @@ fn list_pagination_bigint_safety_all_formats_and_usage_log() {
         "[{}] #3 repo=anvil kind=fact tag=verified ",
         expected_order[2]
     )));
-    assert!(out.contains(" as_of=2026-09-03 ~536 tok refs=R-3\n"), "{out}");
+    assert!(
+        out.contains(" as_of=2026-09-03 ~536 tok refs=R-3\n"),
+        "{out}"
+    );
     assert!(out.contains(&format!(
         "[{}] #4 repo=anvil kind=fact tag=verified ",
         expected_order[3]

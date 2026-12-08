@@ -2027,7 +2027,15 @@ fn query_names_an_unknown_repo_a_dropped_repo_and_a_config_with_no_scopes() {
     assert_eq!((code, err.as_str()), (0, ""));
     let (code, out, err) = sm(
         &home,
-        &["query", "note", "--all", "--repo", "kestrel-etl", "--limit", "4"],
+        &[
+            "query",
+            "note",
+            "--all",
+            "--repo",
+            "kestrel-etl",
+            "--limit",
+            "4",
+        ],
     );
     assert_eq!(
         (code, err.as_str()),
@@ -2038,7 +2046,10 @@ fn query_names_an_unknown_repo_a_dropped_repo_and_a_config_with_no_scopes() {
     );
     // the two outputs match at this limit; under --all the named repo still gets the current-repo
     // boost (tests/scope_bias_wave3.rs covers that)
-    assert_eq!(out, sm(&home, &["query", "note", "--all", "--limit", "4"]).1);
+    assert_eq!(
+        out,
+        sm(&home, &["query", "note", "--all", "--limit", "4"]).1
+    );
     let (code, _, err) = sm(&home, &["query", "note", "--in", "acme"]);
     assert_eq!(
         (code, err),

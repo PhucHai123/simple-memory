@@ -14,7 +14,11 @@ use crate::service::usage::log_usage;
 /// The fields, then the body. A line goes when it says nothing: an empty field, the status of
 /// an active item, a title the body starts with.
 pub fn print_item(it: &Item, out: &mut Out) -> Result<(), SmError> {
-    let status = if it.status == "active" { "" } else { &it.status };
+    let status = if it.status == "active" {
+        ""
+    } else {
+        &it.status
+    };
     for (k, v) in [
         ("id", it.id.as_str()),
         ("repo", &it.repo),
