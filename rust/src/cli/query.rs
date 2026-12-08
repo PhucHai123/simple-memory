@@ -21,6 +21,7 @@ use crate::sources::s;
 use crate::store::search::repo_names;
 
 pub const MAX_TOTAL_CHARS: usize = 2400;
+pub const CHARS_PER_HIT: usize = 600;
 pub const MIN_TEXT_CHARS: usize = 80;
 pub const HEADER_REFS_CHARS: usize = 100;
 pub const HOOK_TITLE_CHARS: usize = 160;
@@ -375,9 +376,11 @@ pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
     parts.join(" ")
 }
 
-/// A cap per text so headers, texts and footer stay inside MAX_TOTAL_CHARS, each text keeping
-/// at least min(len, MIN_TEXT_CHARS); short texts keep all, the long ones split the rest.
+/// A cap per text so headers, texts and footer stay inside the larger of MAX_TOTAL_CHARS and
+/// CHARS_PER_HIT per text, each text keeping at least min(len, MIN_TEXT_CHARS); short texts
+/// keep all, the long ones split the rest.
 pub fn text_caps(headers: &[String], texts: &[String], footer: &[String]) -> Vec<usize> {
+    let budget = MAX_TOTAL_CHARS.max(CHARS_PER_HIT * texts.len()) as i64;
     let lens: Vec<i64> = texts.iter().map(|t| py::str::len(t) as i64).collect();
     let footer_chars: i64 = footer.iter().map(|l| py::str::len(l) as i64 + 1).sum();
     let total_overhead: i64 = headers
@@ -386,7 +389,7 @@ pub fn text_caps(headers: &[String], texts: &[String], footer: &[String]) -> Vec
         .sum::<i64>()
         + footer_chars;
     let floor: i64 = lens.iter().map(|&n| n.min(MIN_TEXT_CHARS as i64)).sum();
-    let avail_text = floor.max(MAX_TOTAL_CHARS as i64 - total_overhead);
+    let avail_text = floor.max(budget - total_overhead);
 
     let mut caps = lens.clone();
     if caps.iter().sum::<i64>() > avail_text {
@@ -418,8 +421,8 @@ pub fn text_caps(headers: &[String], texts: &[String], footer: &[String]) -> Vec
     caps.into_iter().map(|c| c.max(0) as usize).collect()
 }
 
-/// One block per hit; hits and footer stay inside
-/// MAX_TOTAL_CHARS, each text keeping at least min(len, MIN_TEXT_CHARS).
+/// One block per hit; hits and footer stay inside the `text_caps` budget, each text keeping at
+/// least min(len, MIN_TEXT_CHARS).
 pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
     let headers: Vec<String> = lk
         .hits
