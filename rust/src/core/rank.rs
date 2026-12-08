@@ -25,8 +25,6 @@ pub const CURRENT_REPO_BOOST: f64 = 0.05;
 pub const LEGACY_PENALTY: f64 = 0.05;
 pub const UNASSIGNED_PENALTY: f64 = 0.05;
 pub const DEFAULT_QUERY_LIMIT: i64 = 6;
-#[cfg(test)]
-pub const MAX_SNIPPET_TOKENS: i64 = 600;
 pub const SECONDS_PER_DAY: f64 = 86400.0;
 pub const BIAS_RECENCY: &str = "recency";
 pub const BIAS_RELEVANCE: &str = "relevance";
