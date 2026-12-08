@@ -7,24 +7,30 @@ use crate::py;
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
 use crate::service::mcp::item_json;
+use crate::service::query::title_in_body;
 use crate::service::show::run_show_many;
 use crate::service::usage::log_usage;
 
+/// The fields, then the body. A line goes when it says nothing: an empty field, the status of
+/// an active item, a title the body starts with.
 pub fn print_item(it: &Item, out: &mut Out) -> Result<(), SmError> {
+    let status = if it.status == "active" { "" } else { &it.status };
     for (k, v) in [
-        ("id", &it.id),
+        ("id", it.id.as_str()),
         ("repo", &it.repo),
         ("kind", &it.kind),
-        ("title", &it.title),
+        ("title", if title_in_body(it) { "" } else { &it.title }),
         ("tag", &it.tag),
         ("evidence", &it.evidence),
         ("as_of", &it.as_of),
         ("source", &it.source),
         ("refs", &it.refs),
         ("tags", &it.tags),
-        ("status", &it.status),
+        ("status", status),
     ] {
-        out.print(&format!("{k}: {v}"))?;
+        if !v.is_empty() {
+            out.print(&format!("{k}: {v}"))?;
+        }
     }
     match it.superseded_by.as_deref() {
         Some(s) if !s.is_empty() => out.print(&format!("superseded_by: {s}"))?,

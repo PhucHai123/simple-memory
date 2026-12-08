@@ -910,14 +910,20 @@ pub fn item_tokens(it: &Item) -> i64 {
     -((-n).div_euclid(4))
 }
 
+/// The title says nothing the body does not: it is empty, or the body (on one line) starts
+/// with it.
+pub fn title_in_body(it: &Item) -> bool {
+    let title = py::str::strip(&it.title);
+    title.is_empty() || py::str::split(&it.body).join(" ").starts_with(title)
+}
+
 /// `item_text`: title and body on one line; no title when the body starts with it.
 pub fn item_text(it: &Item) -> String {
     let body_one_line = py::str::split(&it.body).join(" ");
-    let title = py::str::strip(&it.title);
-    if !title.is_empty() && !body_one_line.starts_with(title) {
-        return format!("{title} — {body_one_line}");
+    if title_in_body(it) {
+        return body_one_line;
     }
-    body_one_line
+    format!("{} — {body_one_line}", py::str::strip(&it.title))
 }
 
 pub fn next_cmds(lk: &Lookup) -> Vec<String> {
