@@ -910,11 +910,11 @@ pub fn item_tokens(it: &Item) -> i64 {
     -((-n).div_euclid(4))
 }
 
-/// The title says nothing the body does not: it is empty, or the body (on one line) starts
-/// with it.
+/// The title says nothing the body does not: it is empty, or the body starts with it, both on
+/// one line with each whitespace run as one space.
 pub fn title_in_body(it: &Item) -> bool {
-    let title = py::str::strip(&it.title);
-    title.is_empty() || py::str::split(&it.body).join(" ").starts_with(title)
+    let title = py::str::split(&it.title).join(" ");
+    title.is_empty() || py::str::split(&it.body).join(" ").starts_with(&title)
 }
 
 /// `item_text`: title and body on one line; no title when the body starts with it.

@@ -381,3 +381,30 @@ fn retire_turns_each_comma_of_the_reason_into_a_semicolon() {
          tags: retired:manual\nstatus: superseded\nretired: manual\n\nwalrus note two\n"
     );
 }
+
+// ---------------------------------------------------------------- S7 fix round
+
+#[test]
+fn show_and_query_drop_a_title_whose_spacing_differs_from_the_body() {
+    let (_d, home) = home_with("");
+    let mut it = Item::bare(
+        "m_w1",
+        "anvil",
+        "fact",
+        "Walrus  pool\tsize",
+        "Walrus pool size is 16 per worker.",
+        "decided",
+    );
+    it.as_of = TS.to_string();
+    seed(&home, it);
+    let (code, out, err) = sm(&home, &["show", "m_w1"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "id: m_w1\nrepo: anvil\nkind: fact\ntag: decided\nas_of: 2026-10-25T10:00:00+00:00\n\n\
+         Walrus pool size is 16 per worker.\n"
+    );
+    let (code, out, err) = sm(&home, &["query", "walrus pool", "--repo", "anvil"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(snippets(&out), ["Walrus pool size is 16 per worker."]);
+}
