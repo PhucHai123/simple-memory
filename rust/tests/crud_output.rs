@@ -439,3 +439,20 @@ fn related_lines_show_the_date_like_query_and_list() {
         "[m_r2] #1 repo=anvil kind=fact tag=decided as_of=2026-10-25 ~7 tok rel=refs shared=R-71"
     );
 }
+
+#[test]
+fn list_text_keeps_the_fixed_budget_for_a_page_of_twenty() {
+    let (_d, home) = home_with("");
+    for i in 0..20 {
+        seed(
+            &home,
+            fact(&format!("m_l{i:02}"), "anvil", &long_body(i, 1000)),
+        );
+    }
+    let (code, out, err) = sm(&home, &["list", "--repo", "anvil", "--format", "text"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(headers(&out).len(), 20);
+    // 20 headers take most of the 2,400 chars, so each text gets the MIN_TEXT_CHARS floor
+    let lens: Vec<usize> = snippets(&out).iter().map(|s| s.chars().count()).collect();
+    assert_eq!(lens, [80; 20]);
+}

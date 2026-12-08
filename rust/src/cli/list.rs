@@ -1,6 +1,6 @@
 //! The `list` command with its brief, text, and JSON formatters.
 
-use crate::cli::query::{brief_line, item_header, shlex_quote, text_caps};
+use crate::cli::query::{MAX_TOTAL_CHARS, brief_line, item_header, shlex_quote, text_caps};
 use crate::core::rank::match_snippet;
 use crate::error::SmError;
 use crate::py;
@@ -118,6 +118,8 @@ pub fn format_list_brief(page: &ListPage, footer: &[String]) -> String {
     lines.join("\n")
 }
 
+/// One block per item; items and footer stay inside MAX_TOTAL_CHARS, each text keeping at least
+/// min(len, MIN_TEXT_CHARS).
 pub fn format_list_text(page: &ListPage, footer: &[String]) -> String {
     let headers: Vec<String> = page
         .items
@@ -126,7 +128,7 @@ pub fn format_list_text(page: &ListPage, footer: &[String]) -> String {
         .map(|(i, it)| item_header(it, page.offset as i128 + i as i128 + 1, None))
         .collect();
     let texts: Vec<String> = page.items.iter().map(item_text).collect();
-    let caps = text_caps(&headers, &texts, footer);
+    let caps = text_caps(&headers, &texts, footer, MAX_TOTAL_CHARS);
     let mut blocks: Vec<String> = Vec::new();
     for ((header, text), &cap) in headers.iter().zip(&texts).zip(&caps) {
         let snippet = match_snippet(text, &[], &[], cap);

@@ -377,11 +377,15 @@ pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
     parts.join(" ")
 }
 
-/// A cap per text so headers, texts and footer stay inside the larger of MAX_TOTAL_CHARS and
-/// CHARS_PER_HIT per text, each text keeping at least min(len, MIN_TEXT_CHARS); short texts
-/// keep all, the long ones split the rest.
-pub fn text_caps(headers: &[String], texts: &[String], footer: &[String]) -> Vec<usize> {
-    let budget = MAX_TOTAL_CHARS.max(CHARS_PER_HIT * texts.len()) as i64;
+/// A cap per text so headers, texts and footer stay inside `budget` chars, each text keeping at
+/// least min(len, MIN_TEXT_CHARS); short texts keep all, the long ones split the rest.
+pub fn text_caps(
+    headers: &[String],
+    texts: &[String],
+    footer: &[String],
+    budget: usize,
+) -> Vec<usize> {
+    let budget = budget as i64;
     let lens: Vec<i64> = texts.iter().map(|t| py::str::len(t) as i64).collect();
     let footer_chars: i64 = footer.iter().map(|l| py::str::len(l) as i64 + 1).sum();
     let total_overhead: i64 = headers
@@ -422,8 +426,8 @@ pub fn text_caps(headers: &[String], texts: &[String], footer: &[String]) -> Vec
     caps.into_iter().map(|c| c.max(0) as usize).collect()
 }
 
-/// One block per hit; hits and footer stay inside the `text_caps` budget, each text keeping at
-/// least min(len, MIN_TEXT_CHARS).
+/// One block per hit; hits and footer stay inside the larger of MAX_TOTAL_CHARS and CHARS_PER_HIT
+/// per hit, each text keeping at least min(len, MIN_TEXT_CHARS).
 pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
     let headers: Vec<String> = lk
         .hits
@@ -436,7 +440,8 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
         })
         .collect();
     let texts: Vec<String> = lk.hits.iter().map(|s| item_text(&s.item)).collect();
-    let caps = text_caps(&headers, &texts, footer);
+    let budget = MAX_TOTAL_CHARS.max(CHARS_PER_HIT * texts.len());
+    let caps = text_caps(&headers, &texts, footer, budget);
     let mut blocks: Vec<String> = Vec::new();
     for (((s, header), text), &cap) in lk.hits.iter().zip(&headers).zip(&texts).zip(&caps) {
         let snippet = match_snippet(text, &s.why.terms_matched, &s.why.ref_hits, cap);
