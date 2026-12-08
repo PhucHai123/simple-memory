@@ -2041,11 +2041,11 @@ fn query_names_an_unknown_repo_a_dropped_repo_and_a_config_with_no_scopes() {
         (code, err.as_str()),
         (
             0,
-            "--all searches every repo, so --repo kestrel-etl is not used\n"
+            "--all searches every repo; --repo kestrel-etl only gives that repo's items the current-repo boost\n"
         )
     );
-    // the two outputs match at this limit; under --all the named repo still gets the current-repo
-    // boost (tests/scope_bias_wave3.rs covers that)
+    // the boost changes no rank at this limit, so the two outputs match (tests/scope_bias_wave3.rs
+    // covers the boost itself)
     assert_eq!(
         out,
         sm(&home, &["query", "note", "--all", "--limit", "4"]).1

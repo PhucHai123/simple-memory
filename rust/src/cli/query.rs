@@ -530,7 +530,7 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     let repo = py::str::strip(a.repo);
     if a.all_repos && !repo.is_empty() {
         out.eprint(&format!(
-            "--all searches every repo, so --repo {repo} is not used"
+            "--all searches every repo; --repo {repo} only gives that repo's items the current-repo boost"
         ))?;
     }
     let lookup = match run_lookup(&query, &a) {
