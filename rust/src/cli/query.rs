@@ -430,11 +430,9 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            item_header(
-                &s.item,
-                i as i128 + 1,
-                Some(format!("why={}", why_text(&s.why))),
-            )
+            let why = why_text(&s.why);
+            let why = (!why.is_empty()).then(|| format!("why={why}"));
+            item_header(&s.item, i as i128 + 1, why)
         })
         .collect();
     let texts: Vec<String> = lk.hits.iter().map(|s| item_text(&s.item)).collect();
