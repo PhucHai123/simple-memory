@@ -505,7 +505,7 @@ fn catchup_does_not_resurrect_manually_retired_tasklog_handoff_or_automemory() {
         [&tl_id],
     )
     .unwrap();
-    let cfg = simple_memory::config::load_config(Some(h)).unwrap();
+    let cfg = simple_memory::config::load_config_value(Some(h)).unwrap();
     let lag_fp = import_lag(&conn, &cfg, Some(h)).unwrap();
     assert_eq!(
         lag_fp.not_stored,
@@ -796,7 +796,7 @@ fn amend_handles_task_handoff_automemory_legacy_and_turn_sources() {
     assert_eq!(get_item(&conn, &am_new).unwrap().unwrap().source, "");
 
     // Neither tasklog re-import nor automemory re-sync reverts the amendments.
-    let cfg = simple_memory::config::load_config(Some(h)).unwrap();
+    let cfg = simple_memory::config::load_config_value(Some(h)).unwrap();
     assert!(
         import_lag(&conn, &cfg, Some(h))
             .unwrap()

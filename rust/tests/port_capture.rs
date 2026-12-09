@@ -12,7 +12,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::{Value, json};
 use simple_memory::config::load_config;
 use simple_memory::core::item::{Item, epoch_to_as_of};
-use simple_memory::py::path::PyPath;
 use simple_memory::py::value::PyValue;
 use simple_memory::service::capture::{CaptureResult, capture_sessions, run};
 use simple_memory::sources::transcript::{SessionScan, scan_transcript};
@@ -1241,7 +1240,6 @@ fn catch_up_part_runs_claude_from_config_and_honors_max_per_run() {
     );
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
     env.write_config("max_per_run = 1\n", "", Some(&own));
-    let cfg = load_config(Some(env.home_str())).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1249,7 +1247,8 @@ fn catch_up_part_runs_claude_from_config_and_honors_max_per_run() {
     for (k, sid) in [SID_A, SID_B].iter().enumerate() {
         env.transcript(sid, &work_rows(&env.repo, 5), now - (2.0 + k as f64) * HOUR);
     }
-    let counts = run(&PyPath::new(env.home_str()), &cfg, false).unwrap();
+    let cfg = simple_memory::config::load_config_value(Some(env.home_str())).unwrap();
+    let counts = run(&env.home, &cfg, false).unwrap();
     assert_eq!(
         (counts["candidates"], counts["carded"], counts["plain"]),
         (1, 1, 0)

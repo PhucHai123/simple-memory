@@ -1,30 +1,33 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use rusqlite::Connection;
 
 use crate::config::{
-    Aliases, aliases, get_db_path, load_config, project_dir_repo, repo_roots, resolve_repo, roots,
+    Aliases, aliases_val, db_path_for, load_config_value, project_dir_repo, repo_roots_val,
+    resolve_repo, roots_val,
 };
 use crate::core::item::Item;
+use crate::core::path::{expand_tilde, file_name_str, normalize_path, path_mtime};
 use crate::core::redact::redact_text;
+use crate::core::text::{char_slice, quote_str};
 use crate::error::SmError;
 use crate::py::path::PyPath;
-use crate::py::str::strip;
 use crate::py::value::{PyValue, type_name};
+use crate::sources::PathScan;
 use crate::sources::automemory::{
     MemoryFile, SOURCE_PREFIX, discover, parse_memory_file, to_item, transcript_cwd,
 };
 use crate::sources::handoff::load_handoffs;
 use crate::sources::proposal::load_proposals_with_rejects;
 use crate::sources::tasklog::load_tasklogs;
-use crate::sources::{SourceFile, mtime, truthy};
 use crate::store::connect::{connect, execute_waiting_for_lock};
 use crate::store::items::{put_items_batch, retire_item, sync_source_items};
 
 // ---------------------------------------------------------------- config values
 
-/// `cfg[key]` on a loaded config section: a missing key is Python's KeyError.
+/// Stream C boundary helper: `cfg[key]` on a `PyValue` config (called by `cli/backup.rs`).
 pub(crate) fn cfg_get<'a>(v: &'a PyValue, key: &str) -> Result<&'a PyValue, SmError> {
     match v {
         PyValue::Dict(d) => crate::sources::dict_get(d, key).ok_or_else(|| SmError::key(key)),
@@ -35,56 +38,133 @@ pub(crate) fn cfg_get<'a>(v: &'a PyValue, key: &str) -> Result<&'a PyValue, SmEr
     }
 }
 
+pub(crate) fn toml_type_name(v: &toml::Value) -> &'static str {
+    match v {
+        toml::Value::String(_) => "str",
+        toml::Value::Integer(_) => "int",
+        toml::Value::Float(_) => "float",
+        toml::Value::Boolean(_) => "bool",
+        toml::Value::Datetime(_) => "datetime",
+        toml::Value::Array(_) => "list",
+        toml::Value::Table(_) => "dict",
+    }
+}
+
+pub(crate) fn toml_truthy(v: &toml::Value) -> bool {
+    match v {
+        toml::Value::Boolean(b) => *b,
+        toml::Value::Integer(i) => *i != 0,
+        toml::Value::Float(x) => *x != 0.0,
+        toml::Value::String(s) => !s.is_empty(),
+        toml::Value::Array(a) => !a.is_empty(),
+        toml::Value::Table(t) => !t.is_empty(),
+        toml::Value::Datetime(_) => true,
+    }
+}
+
+pub(crate) fn toml_iterate(v: &toml::Value) -> Result<Vec<toml::Value>, SmError> {
+    match v {
+        toml::Value::Array(a) => Ok(a.clone()),
+        toml::Value::Table(t) => Ok(t.keys().cloned().map(toml::Value::String).collect()),
+        toml::Value::String(s) => Ok(s
+            .chars()
+            .map(|c| toml::Value::String(c.to_string()))
+            .collect()),
+        other => Err(SmError::type_(format!(
+            "'{}' object is not iterable",
+            toml_type_name(other)
+        ))),
+    }
+}
+
+/// `cfg[key]` on a loaded `toml::Value` config section: a missing key is KeyError.
+pub(crate) fn cfg_get_val<'a>(v: &'a toml::Value, key: &str) -> Result<&'a toml::Value, SmError> {
+    match v {
+        toml::Value::Table(t) => t.get(key).ok_or_else(|| SmError::key(key)),
+        other => Err(SmError::type_(format!(
+            "'{}' object is not subscriptable",
+            toml_type_name(other)
+        ))),
+    }
+}
+
 /// `cfg[a][b]`.
-pub(crate) fn cfg2<'a>(cfg: &'a PyValue, a: &str, b: &str) -> Result<&'a PyValue, SmError> {
-    cfg_get(cfg_get(cfg, a)?, b)
+pub(crate) fn cfg2_val<'a>(
+    cfg: &'a toml::Value,
+    a: &str,
+    b: &str,
+) -> Result<&'a toml::Value, SmError> {
+    cfg_get_val(cfg_get_val(cfg, a)?, b)
 }
 
 /// `bool(cfg[a][b])`.
-pub(crate) fn cfg_on(cfg: &PyValue, a: &str, b: &str) -> Result<bool, SmError> {
-    Ok(truthy(cfg2(cfg, a, b)?))
+pub(crate) fn cfg_on_val(cfg: &toml::Value, a: &str, b: &str) -> Result<bool, SmError> {
+    Ok(toml_truthy(cfg2_val(cfg, a, b)?))
 }
 
 /// Python `float(v)` of a config value.
-pub(crate) fn float_of(v: &PyValue) -> Result<f64, SmError> {
+pub(crate) fn float_of_val(v: &toml::Value) -> Result<f64, SmError> {
     match v {
-        PyValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        PyValue::Float(x) => Ok(*x),
-        PyValue::Int(s) => {
-            let x: f64 = s
-                .parse()
-                .map_err(|_| SmError::overflow("int too large to convert to float"))?;
-            if x.is_finite() {
-                Ok(x)
-            } else {
-                Err(SmError::overflow("int too large to convert to float"))
-            }
-        }
-        PyValue::Str(s) => crate::py::float::from_str(s),
+        toml::Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        toml::Value::Float(x) => Ok(*x),
+        toml::Value::Integer(i) => Ok(*i as f64),
+        toml::Value::String(s) => s.trim().parse::<f64>().map_err(|_| {
+            SmError::value(format!(
+                "could not convert string to float: {}",
+                quote_str(s)
+            ))
+        }),
         other => Err(SmError::type_(format!(
             "float() argument must be a string or a real number, not '{}'",
-            type_name(other)
+            toml_type_name(other)
         ))),
     }
 }
 
-/// Python `int(v)` of a config value, as an i64 (a value past i64 is Python's OverflowError at
-/// the first C call that takes it).
-pub(crate) fn int_of(v: &PyValue) -> Result<i64, SmError> {
-    crate::py::int::from_value(v)?
-        .to_i64()
-        .ok_or_else(|| SmError::overflow("Python int too large to convert to C ssize_t"))
+/// Python `int(v)` of a config value, as an i64.
+pub(crate) fn int_of_val(v: &toml::Value) -> Result<i64, SmError> {
+    match v {
+        toml::Value::Boolean(b) => Ok(i64::from(*b)),
+        toml::Value::Integer(i) => Ok(*i),
+        toml::Value::Float(x) => {
+            if x.is_nan() {
+                return Err(SmError::value("cannot convert float NaN to integer"));
+            }
+            if x.is_infinite() {
+                return Err(SmError::overflow(
+                    "cannot convert float infinity to integer",
+                ));
+            }
+            Ok(x.trunc() as i64)
+        }
+        toml::Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
+            SmError::value(format!(
+                "invalid literal for int() with base 10: {}",
+                quote_str(s)
+            ))
+        }),
+        other => Err(SmError::type_(format!(
+            "int() argument must be a string, a bytes-like object or a real number, not '{}'",
+            toml_type_name(other)
+        ))),
+    }
 }
 
 /// `Path(v)` of a config value: only a str makes a path.
-pub(crate) fn path_of(v: &PyValue) -> Result<PyPath, SmError> {
+pub(crate) fn path_of_val(v: &toml::Value) -> Result<PathBuf, SmError> {
     match v {
-        PyValue::Str(s) => Ok(PyPath::new(s)),
+        toml::Value::String(s) => Ok(normalize_path(s)),
         other => Err(SmError::type_(format!(
             "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'",
-            type_name(other)
+            toml_type_name(other)
         ))),
     }
+}
+
+/// `cfg["repos"]["roots"]` as the str list the plan takes.
+pub(crate) fn roots_of_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
+    cfg2_val(cfg, "repos", "roots")?;
+    roots_val(cfg)
 }
 
 // ---------------------------------------------------------------- run_import
@@ -101,7 +181,7 @@ pub fn alias_repos(mut items: Vec<Item>, repo_aliases: &Aliases) -> Vec<Item> {
 
 /// The as_of a task log or handoff states; none when it came from the file's mtime.
 fn stated_as_of(item: &Item) -> Option<&str> {
-    let from_mtime = item.tags.split(',').any(|t| strip(t) == "as_of:mtime");
+    let from_mtime = item.tags.split(',').any(|t| t.trim() == "as_of:mtime");
     (!from_mtime).then_some(item.as_of.as_str())
 }
 
@@ -120,12 +200,12 @@ fn later_as_of(a: &str, b: &str) -> std::cmp::Ordering {
 /// What the choice between two files of one source reads: the path and the stated as_of.
 #[derive(Clone, Debug)]
 pub struct CopyKey {
-    pub path: PyPath,
+    pub path: PathBuf,
     stated_as_of: Option<String>,
 }
 
 impl CopyKey {
-    pub fn of(path: PyPath, item: &Item) -> CopyKey {
+    pub fn of(path: PathBuf, item: &Item) -> CopyKey {
         let stated_as_of = stated_as_of(item).map(str::to_string);
         CopyKey { path, stated_as_of }
     }
@@ -144,7 +224,7 @@ fn keeps_over(a: &CopyKey, b: &CopyKey) -> bool {
     if by_as_of != Equal {
         return by_as_of == Greater;
     }
-    let time = |f: &CopyKey| mtime(&f.path).ok();
+    let time = |f: &CopyKey| path_mtime(&f.path).ok();
     let by_mtime = match (time(a), time(b)) {
         (Some(x), Some(y)) => x.total_cmp(&y),
         (x, y) => x.is_some().cmp(&y.is_some()),
@@ -152,7 +232,10 @@ fn keeps_over(a: &CopyKey, b: &CopyKey) -> bool {
     if by_mtime != Equal {
         return by_mtime == Greater;
     }
-    a.path.as_str().split('/').lt(b.path.as_str().split('/'))
+    a.path
+        .to_string_lossy()
+        .split('/')
+        .lt(b.path.to_string_lossy().split('/'))
 }
 
 /// One file per source (repo and source), fed one file at a time: the file that `keeps_over`
@@ -192,10 +275,10 @@ impl<T> OnePerSource<T> {
 }
 
 /// The files of one scan with their repos aliased, one file per source: see `OnePerSource`.
-/// The others are copies of that source and are left out, so the choice rests on the files
-/// alone and every scan makes the same one. The import and doctor both choose through
-/// `OnePerSource`.
-pub fn one_file_per_source(files: Vec<SourceFile>, repo_aliases: &Aliases) -> Vec<SourceFile> {
+pub fn one_file_per_source(
+    files: Vec<(PathBuf, Item)>,
+    repo_aliases: &Aliases,
+) -> Vec<(PathBuf, Item)> {
     let mut pick = OnePerSource::default();
     for (path, mut item) in files {
         if let Some(r) = repo_aliases.get(&item.repo) {
@@ -254,31 +337,29 @@ pub fn run_import(
     apply: bool,
     home: Option<&str>,
 ) -> Result<ImportResult, SmError> {
-    let kind = crate::py::str::lower(crate::py::str::strip(source_kind));
+    let kind = source_kind.trim().to_lowercase();
     let mut rejected = 0i64;
-    let cfg = load_config(home)?;
-    let al = aliases(&cfg);
-    let one_per_source = |files: Vec<SourceFile>| -> Vec<Item> {
+    let cfg = load_config_value(home)?;
+    let al = aliases_val(&cfg);
+    let one_per_source = |files: Vec<(PathBuf, Item)>| -> Vec<Item> {
         one_file_per_source(files, &al)
             .into_iter()
             .map(|(_, item)| item)
             .collect()
     };
     let mut skipped = Vec::new();
-    let mut scanned = |(files, refused): crate::sources::Scan| {
+    let mut scanned = |(files, refused): PathScan| {
         skipped = refused;
         one_per_source(files)
     };
     let items = match kind.as_str() {
-        "tasklog" => scanned(load_tasklogs(path)?),
-        "handoff" => {
-            let (files, refused) = load_handoffs(path, Some(&repo_roots(&cfg)?))?;
-            let files = files
-                .into_iter()
-                .map(|(p, it)| (PyPath::new(&p.to_string_lossy()), it))
-                .collect();
+        // Stream C boundary: sources::tasklog::load_tasklogs returns Scan (PyPath).
+        "tasklog" => {
+            let (files, refused) = load_tasklogs(path)?;
+            let files = files.into_iter().map(|(p, it)| (p.to_os(), it)).collect();
             scanned((files, refused))
         }
+        "handoff" => scanned(load_handoffs(path, Some(&repo_roots_val(&cfg)?))?),
         "proposal" => {
             let (items, n) = load_proposals_with_rejects(path)?;
             rejected = n as i64;
@@ -287,7 +368,7 @@ pub fn run_import(
         _ => {
             return Err(SmError::value(format!(
                 "Unknown import source: {}",
-                crate::py::str::repr(source_kind)
+                quote_str(source_kind)
             )));
         }
     };
@@ -297,7 +378,7 @@ pub fn run_import(
     let (mut inserted, mut deduped, mut superseded, mut supersede_missing) = (0, 0, 0, 0);
     let (mut unresolved, mut failed_rows) = (Vec::new(), Vec::new());
     if should_write {
-        let conn = connect(get_db_path(home)?.as_str(), None)?;
+        let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
         (
             inserted,
             deduped,
@@ -330,7 +411,7 @@ pub fn run_import(
 /// The `AutomemoryPlan` dataclass. `sources` is a set: only membership and its size are used.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutomemoryPlan {
-    pub root: PyPath,
+    pub root: PathBuf,
     pub sources: HashSet<String>,
     pub items: Vec<(MemoryFile, Item)>,
     pub unreadable: Vec<String>,
@@ -341,28 +422,30 @@ pub struct AutomemoryPlan {
 /// The repo of the session cwd, else of the
 /// project folder name; never global or unassigned.
 fn project_repo(
-    project: &PyPath,
+    project: &Path,
     repo_aliases: &Aliases,
     roots: &[String],
 ) -> Result<Option<String>, SmError> {
-    if let Some(cwd) = transcript_cwd(project)?.filter(|c| !c.is_empty()) {
+    // Stream C boundary: sources::automemory::transcript_cwd takes &PyPath.
+    let proj_py = PyPath::new(&project.to_string_lossy());
+    if let Some(cwd) = transcript_cwd(&proj_py)?.filter(|c| !c.is_empty()) {
         let repo = resolve_repo(Some(&cwd), repo_aliases, roots)?;
         if repo != "unassigned" && repo != "global" {
             return Ok(Some(repo));
         }
     }
-    let repo = project_dir_repo(project.name(), repo_aliases, roots)?;
+    let repo = project_dir_repo(file_name_str(project), repo_aliases, roots)?;
     Ok((repo != "unassigned" && repo != "global").then_some(repo))
 }
 
 /// `plan_automemory(root, repo_aliases, roots)`.
 pub fn plan_automemory(
-    root: &PyPath,
+    root: &Path,
     repo_aliases: &Aliases,
     roots: &[String],
 ) -> Result<AutomemoryPlan, SmError> {
     let mut plan = AutomemoryPlan {
-        root: root.clone(),
+        root: root.to_path_buf(),
         sources: HashSet::new(),
         items: Vec::new(),
         unreadable: Vec::new(),
@@ -370,7 +453,9 @@ pub fn plan_automemory(
         yaml_errors: 0,
     };
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
-    for path in discover(root)? {
+    // Stream C boundary: sources::automemory::{discover, parse_memory_file} take PyPath.
+    let root_py = PyPath::new(&root.to_string_lossy());
+    for path in discover(&root_py)? {
         let project = path.parent().parent();
         plan.sources
             .insert(format!("{SOURCE_PREFIX}{}/{}", project.name(), path.name()));
@@ -380,7 +465,7 @@ pub fn plan_automemory(
             continue;
         };
         if !repos.contains_key(project.as_str()) {
-            let r = project_repo(&project, repo_aliases, roots)?;
+            let r = project_repo(&project.to_os(), repo_aliases, roots)?;
             repos.insert(project.as_str().to_string(), r);
         }
         let Some(repo) = repos[project.as_str()].clone() else {
@@ -420,7 +505,7 @@ pub fn automemory_without_file(
         if stored.contains(&source) {
             continue;
         }
-        let rest = crate::py::str::slice(&source, Some(prefix_len), None);
+        let rest = char_slice(&source, Some(prefix_len), None);
         let project_dir = rest.split_once('/').map_or(rest, |(a, _)| a);
         let exists = plan.root.join(project_dir).join("memory").is_dir();
         gone.push((id, source, exists));
@@ -449,15 +534,17 @@ pub fn run_automemory_import(
     dry_run: bool,
     home: Option<&str>,
 ) -> Result<AutomemoryResult, SmError> {
-    let cfg = load_config(home)?;
+    let cfg = load_config_value(home)?;
     let am_root = match root {
-        Some(r) => PyPath::new(r),
-        None => path_of(cfg2(&cfg, "automemory", "root")?)?,
-    }
-    .expanduser()?;
-    let plan = plan_automemory(&am_root, &aliases(&cfg), &roots_of(&cfg)?)?;
+        Some(r) => expand_tilde(r)?,
+        None => {
+            let raw = path_of_val(cfg2_val(&cfg, "automemory", "root")?)?;
+            expand_tilde(&raw.to_string_lossy())?
+        }
+    };
+    let plan = plan_automemory(&am_root, &aliases_val(&cfg), &roots_of_val(&cfg)?)?;
     let mut res = AutomemoryResult::default();
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
     if dry_run {
         execute_waiting_for_lock(&conn, "BEGIN IMMEDIATE", None)?;
     }
@@ -482,12 +569,6 @@ pub fn run_automemory_import(
     res.yaml_errors = plan.yaml_errors;
     res.dry_run = dry_run;
     Ok(res)
-}
-
-/// `cfg["repos"]["roots"]` as the str list the plan takes.
-pub(crate) fn roots_of(cfg: &PyValue) -> Result<Vec<String>, SmError> {
-    cfg2(cfg, "repos", "roots")?;
-    roots(cfg)
 }
 
 #[cfg(test)]
@@ -519,25 +600,33 @@ mod tests {
 
     #[test]
     fn config_value_conversions_follow_python() {
-        assert_eq!(float_of(&PyValue::Str(" 2.5 ".into())).unwrap(), 2.5);
-        assert_eq!(float_of(&PyValue::Bool(true)).unwrap(), 1.0);
         assert_eq!(
-            float_of(&PyValue::List(vec![])).unwrap_err().python_text(),
+            float_of_val(&toml::Value::String(" 2.5 ".into())).unwrap(),
+            2.5
+        );
+        assert_eq!(float_of_val(&toml::Value::Boolean(true)).unwrap(), 1.0);
+        assert_eq!(
+            float_of_val(&toml::Value::Array(vec![]))
+                .unwrap_err()
+                .python_text(),
             "TypeError: float() argument must be a string or a real number, not 'list'"
         );
         assert_eq!(
-            float_of(&PyValue::Str("x".into()))
+            float_of_val(&toml::Value::String("x".into()))
                 .unwrap_err()
                 .python_text(),
             "ValueError: could not convert string to float: 'x'"
         );
-        assert_eq!(int_of(&PyValue::Float(7.9)).unwrap(), 7);
-        assert_eq!(path_of(&PyValue::int(3)).unwrap_err().class, "TypeError");
+        assert_eq!(int_of_val(&toml::Value::Float(7.9)).unwrap(), 7);
+        assert_eq!(
+            path_of_val(&toml::Value::Integer(3)).unwrap_err().class,
+            "TypeError"
+        );
     }
 
     /// One git repo `gh/alpha`, its project folder with one memory file `a.md` and a config
     /// whose `[automemory] root` is that projects folder: (tempdir, home, memory folder).
-    fn automemory_fixture() -> (tempfile::TempDir, String, std::path::PathBuf) {
+    fn automemory_fixture() -> (tempfile::TempDir, String, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         let repo = t.join("gh/alpha");
@@ -585,11 +674,7 @@ mod tests {
         let h = home.as_str();
         let r = run_automemory_import(None, true, Some(h)).unwrap();
         assert_eq!((r.added, r.updated, r.retired, r.unchanged), (1, 0, 0, 0));
-        let conn = crate::store::connect::connect(
-            crate::config::get_db_path(Some(h)).unwrap().as_str(),
-            None,
-        )
-        .unwrap();
+        let conn = connect(&db_path_for(Some(h)).unwrap().to_string_lossy(), None).unwrap();
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM items WHERE source LIKE 'automemory:%'",
@@ -610,9 +695,7 @@ mod tests {
         let h = home.as_str();
         let r = run_automemory_import(None, false, Some(h)).unwrap();
         assert_eq!(am_counts(&r), (1, 0, 0, 0));
-        let holder =
-            rusqlite::Connection::open(crate::config::get_db_path(Some(h)).unwrap().as_str())
-                .unwrap();
+        let holder = rusqlite::Connection::open(db_path_for(Some(h)).unwrap()).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
         let r = run_automemory_import(None, false, Some(h)).unwrap();
         assert_eq!(am_counts(&r), (0, 0, 0, 1));
@@ -632,8 +715,8 @@ mod tests {
         .unwrap();
         let r = run_automemory_import(None, false, Some(h)).unwrap();
         assert_eq!(am_counts(&r), (2, 0, 0, 0));
-        let db = crate::config::get_db_path(Some(h)).unwrap();
-        let holder = rusqlite::Connection::open(db.as_str()).unwrap();
+        let db = db_path_for(Some(h)).unwrap();
+        let holder = rusqlite::Connection::open(&db).unwrap();
         let body: String = holder
             .query_row(
                 "SELECT body FROM items WHERE source = 'automemory:p-alpha/b.md'",
@@ -661,8 +744,8 @@ mod tests {
         .unwrap();
         let r = run_automemory_import(None, false, Some(h)).unwrap();
         assert_eq!((am_counts(&r), r.files), ((2, 0, 0, 0), 2));
-        let db = crate::config::get_db_path(Some(h)).unwrap();
-        let conn = rusqlite::Connection::open(db.as_str()).unwrap();
+        let db = db_path_for(Some(h)).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
         let source: String = conn
             .query_row("SELECT source FROM items WHERE body = 'Body B'", [], |r| {
                 r.get(0)
@@ -699,11 +782,7 @@ mod tests {
             am_counts(&run_automemory_import(None, false, Some(h)).unwrap()),
             (0, 1, 0, 0)
         );
-        let conn = crate::store::connect::connect(
-            crate::config::get_db_path(Some(h)).unwrap().as_str(),
-            None,
-        )
-        .unwrap();
+        let conn = connect(&db_path_for(Some(h)).unwrap().to_string_lossy(), None).unwrap();
         let active = |conn: &Connection| -> Vec<(String, String)> {
             let mut st = conn
                 .prepare("SELECT body, status FROM items WHERE source = 'automemory:p-alpha/a.md' ORDER BY rowid")
@@ -745,17 +824,17 @@ mod tests {
         );
     }
 
-    fn file(path: &str, repo: &str, source: &str, as_of: &str) -> SourceFile {
+    fn file(path: &str, repo: &str, source: &str, as_of: &str) -> (PathBuf, Item) {
         let mut item = it(repo, "derived");
         item.source = source.into();
         item.as_of = as_of.into();
-        (PyPath::new(path), item)
+        (PathBuf::from(path), item)
     }
 
-    fn kept(files: &[SourceFile]) -> Vec<(&str, &str)> {
+    fn kept(files: &[(PathBuf, Item)]) -> Vec<(&str, &str)> {
         files
             .iter()
-            .map(|(p, i)| (p.as_str(), i.repo.as_str()))
+            .map(|(p, i)| (p.to_str().unwrap(), i.repo.as_str()))
             .collect()
     }
 

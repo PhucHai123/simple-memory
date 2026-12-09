@@ -1,26 +1,31 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
 
 use crate::cli::query::shlex_quote;
-use crate::config::{Aliases, aliases, get_db_path, get_home, load_config, repo_roots};
+use crate::config::{
+    Aliases, aliases_val, db_path_for, home_dir_for, load_config_value, repo_roots_val,
+};
 use crate::core::item::Item;
+use crate::core::json::loads_lenient;
+use crate::core::path::{
+    expand_tilde, glob_pattern, read_text_strict, resolve_path, rglob_suffix, sorted_pathbufs,
+};
 use crate::core::redact::redact_for_store;
 use crate::core::tags::has_retired_tag;
+use crate::core::text::char_slice;
 use crate::error::{Base, SmError};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{slice, split};
 use crate::py::value::PyValue;
 use crate::service::backup::auto_backups;
 use crate::service::import_::{
-    CopyKey, OnePerSource, automemory_without_file, cfg_get, cfg_on, cfg2, path_of,
-    plan_automemory, roots_of,
+    CopyKey, OnePerSource, automemory_without_file, cfg_get_val, cfg_on_val, cfg2_val, path_of_val,
+    plan_automemory, roots_of_val, toml_iterate,
 };
 use crate::sources::automemory::SOURCE_PREFIX;
 use crate::sources::handoff::parse_handoff_file;
-use crate::sources::iterate;
-use crate::sources::sorted_paths;
 use crate::sources::tasklog::{infer_tasklog_repo, parse_tasklog_file};
 use crate::store::connect::connect;
 use crate::store::items::{
@@ -32,29 +37,28 @@ const TASKLOG_GLOBS: [&str; 3] = ["*/docs/tasklog", "*/*/docs/tasklog", "*/*/*/d
 
 /// A linked worktree's `.git` file points into `.git/worktrees/`; a
 /// submodule's into `modules/`.
-pub fn in_worktree(path: &PyPath, root: &PyPath) -> Result<bool, SmError> {
-    let mut dirs = vec![path.clone()];
-    dirs.extend(path.parents());
-    for d in dirs {
+pub fn in_worktree(path: &Path, root: &Path) -> Result<bool, SmError> {
+    for d in path.ancestors() {
         let marker = d.join(".git");
-        if marker.is_file() && marker.read_text(Errors::Strict)?.contains("/worktrees/") {
+        if marker.is_file() && read_text_strict(&marker)?.contains("/worktrees/") {
             return Ok(true);
         }
-        if d == *root {
+        if d == root {
             return Ok(false);
         }
     }
     Ok(false)
 }
 
-fn tasklog_files(root: &PyPath) -> Result<Vec<PyPath>, SmError> {
+fn tasklog_files(root: &Path) -> Result<Vec<PathBuf>, SmError> {
     let mut files = Vec::new();
     for pattern in TASKLOG_GLOBS {
-        for d in root.glob(pattern)? {
-            if in_worktree(&d.parent().parent(), root)? {
+        for d in glob_pattern(root, pattern)? {
+            let checkout = d.parent().and_then(Path::parent).unwrap_or(root);
+            if in_worktree(checkout, root)? {
                 continue;
             }
-            files.extend(d.glob("*/*.yaml")?);
+            files.extend(glob_pattern(&d, "*/*.yaml")?);
         }
     }
     Ok(files)
@@ -65,14 +69,19 @@ pub const FIX_ENTRY: &str = "; fix or remove it in [upkeep] ";
 
 /// `Path(raw).expanduser().resolve()` of an `[upkeep] <key>` entry, which must be a folder; a
 /// missing one names the key and the config file to fix.
-fn config_dir(raw: &PyValue, key: &str, home: Option<&str>) -> Result<PyPath, SmError> {
-    let root = path_of(raw)?.expanduser()?.resolve()?;
+fn config_dir(raw: &toml::Value, key: &str, home: Option<&str>) -> Result<PathBuf, SmError> {
+    let p = path_of_val(raw)?;
+    let root = resolve_path(&expand_tilde(&p.to_string_lossy())?)?;
     if !root.is_dir() {
-        let cfg = get_home(home)?.join("config.toml");
+        let cfg = home_dir_for(home)?.join("config.toml");
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
-            format!("upkeep.{key} entry not found: {root}{FIX_ENTRY}{key} in {cfg}"),
+            format!(
+                "upkeep.{key} entry not found: {}{FIX_ENTRY}{key} in {}",
+                root.display(),
+                cfg.display()
+            ),
         ));
     }
     Ok(root)
@@ -86,35 +95,49 @@ pub fn is_missing_entry(e: &SmError) -> bool {
 
 /// One line for each `tasklog_roots` entry that holds `docs/tasklog` itself: the scan looks for
 /// `docs/tasklog` one to three folders below a root, so it finds none of that repo's task logs.
-pub fn repo_folder_roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
+pub fn repo_folder_roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     let mut lines = Vec::new();
-    for raw in iterate(cfg_get(cfg_get(cfg, "upkeep")?, "tasklog_roots")?)? {
-        let root = path_of(&raw)?.expanduser()?.resolve()?;
+    for raw in toml_iterate(cfg_get_val(cfg_get_val(cfg, "upkeep")?, "tasklog_roots")?)? {
+        let p = path_of_val(&raw)?;
+        let root = resolve_path(&expand_tilde(&p.to_string_lossy())?)?;
         if root.join("docs/tasklog").is_dir() {
+            let parent = root
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             lines.push(format!(
-                "{root} is a repo folder: tasklog_roots takes the folder above it (set \"{}\")",
-                root.parent()
+                "{} is a repo folder: tasklog_roots takes the folder above it (set \"{parent}\")",
+                root.display(),
             ));
         }
     }
     Ok(lines)
 }
 
+/// Stream C boundary wrapper taking `&PyValue` (called by `cli/doctor.rs` and `cli/import.rs`).
+pub fn repo_folder_roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
+    repo_folder_roots_val(&crate::config::py_to_toml(cfg)?)
+}
+
 /// `tasklog_repo_dirs(roots, repo_aliases)`: repo key -> main checkout for each `docs/tasklog`
 /// folder the scan finds (worktrees skipped).
 pub fn tasklog_repo_dirs(
-    roots: &PyValue,
-    repo_aliases: &crate::config::Aliases,
+    roots: &toml::Value,
+    repo_aliases: &Aliases,
     home: Option<&str>,
-) -> Result<IndexMap<String, PyPath>, SmError> {
-    let mut found: IndexMap<String, PyPath> = IndexMap::new();
-    for raw_root in iterate(roots)? {
+) -> Result<IndexMap<String, PathBuf>, SmError> {
+    let mut found: IndexMap<String, PathBuf> = IndexMap::new();
+    for raw_root in toml_iterate(roots)? {
         let root = config_dir(&raw_root, "tasklog_roots", home)?;
         for pattern in TASKLOG_GLOBS {
-            for d in root.glob(pattern)? {
-                let checkout = d.parent().parent();
+            for d in glob_pattern(&root, pattern)? {
+                let checkout = d
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(&root)
+                    .to_path_buf();
                 if !in_worktree(&checkout, &root)? {
-                    let repo = infer_tasklog_repo(d.join("x").as_str())?;
+                    let repo = infer_tasklog_repo(&d.join("x").to_string_lossy())?;
                     let key = repo_aliases.get(&repo).cloned().unwrap_or(repo);
                     found.entry(key).or_insert(checkout);
                 }
@@ -126,11 +149,11 @@ pub fn tasklog_repo_dirs(
 
 /// Fallback repo checkout lookup under `tasklog_roots` when `docs/tasklog` was removed from `repo`.
 pub fn find_repo_dir(
-    roots: &PyValue,
+    roots: &toml::Value,
     repo_aliases: &Aliases,
     home: Option<&str>,
     repo: &str,
-) -> Result<Option<PyPath>, SmError> {
+) -> Result<Option<PathBuf>, SmError> {
     if repo.is_empty()
         || repo == "unassigned"
         || repo == "global"
@@ -148,27 +171,27 @@ pub fn find_repo_dir(
         .collect();
     alias_keys.sort();
     names.extend(alias_keys);
-    let mut fallback: Option<PyPath> = None;
-    for raw_root in iterate(roots)? {
+    let mut fallback: Option<PathBuf> = None;
+    for raw_root in toml_iterate(roots)? {
         let root = config_dir(&raw_root, "tasklog_roots", home)?;
         for name in &names {
             let d = root.join(name);
             if d.is_dir() && !in_worktree(&d, &root)? {
-                if d.join(".git").to_os().symlink_metadata().is_ok() {
+                if d.join(".git").symlink_metadata().is_ok() {
                     return Ok(Some(d));
                 }
                 fallback.get_or_insert(d);
             }
         }
         for pat_prefix in ["*", "*/*"] {
-            for parent in root.glob(pat_prefix)? {
+            for parent in glob_pattern(&root, pat_prefix)? {
                 if !parent.is_dir() {
                     continue;
                 }
                 for name in &names {
                     let d = parent.join(name);
                     if d.is_dir()
-                        && d.join(".git").to_os().symlink_metadata().is_ok()
+                        && d.join(".git").symlink_metadata().is_ok()
                         && !in_worktree(&d, &root)?
                     {
                         return Ok(Some(d));
@@ -191,26 +214,26 @@ pub struct ImportLag {
 }
 
 /// `sorted(set(paths))`.
-fn sorted_unique(paths: Vec<PyPath>) -> Vec<PyPath> {
+fn sorted_unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    let unique: Vec<PyPath> = paths
+    let unique: Vec<PathBuf> = paths
         .into_iter()
-        .filter(|p| seen.insert(p.as_str().to_string()))
+        .filter(|p| seen.insert(p.to_string_lossy().into_owned()))
         .collect();
-    sorted_paths(unique)
+    sorted_pathbufs(unique)
 }
 
 /// A task log or handoff the parser refused, as doctor lists it: an error raised while reading,
 /// parsing or converting one file is that file's problem, never the end of the scan.
-fn unreadable_row(f: &PyPath, e: &SmError) -> String {
-    let msg = split(&e.msg).join(" ");
-    format!("{f}: {}", slice(&msg, None, Some(160)))
+fn unreadable_row(f: &Path, e: &SmError) -> String {
+    let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}: {}", f.display(), char_slice(&msg, None, Some(160)))
 }
 
 /// `import_lag(conn, full_cfg)`: task logs and handoffs on disk with no stored item.
 pub fn import_lag(
     conn: &Connection,
-    full_cfg: &PyValue,
+    full_cfg: &toml::Value,
     home: Option<&str>,
 ) -> Result<ImportLag, SmError> {
     Ok(import_lag_by_repo(conn, full_cfg, home)?.0)
@@ -221,24 +244,13 @@ pub fn import_lag(
 /// other repo's item.
 pub(crate) fn import_lag_by_repo(
     conn: &Connection,
-    full_cfg: &PyValue,
+    full_cfg: &toml::Value,
     home: Option<&str>,
 ) -> Result<(ImportLag, Vec<(String, String)>), SmError> {
-    let cfg = cfg_get(full_cfg, "upkeep")?;
-    cfg_get(full_cfg, "repo_aliases")?;
-    let al = aliases(full_cfg);
-    let repos = repo_roots(full_cfg)?;
-    // stored: an active item, one another item replaced, or one manually retired (retired:<reason>);
-    // a file-deleted retired item (no replacement, no retired:* tag) does not count, so a file that
-    // comes back is imported again.
-    // When (repo, source) still has an active row, only an active row with that hash counts as
-    // stored, so reverting a file A -> B -> A surfaces for re-import instead of matching old A.
-    // Hashes are kept by source: only a row of the same file stores a file's body, as the import
-    // dedupes, never a row of another file or a manual or amended row.
-    // A row another repo's item of the same source replaced (the rule before one item per repo)
-    // is not stored either: the import restores it.
-    // An active task log or handoff row counts only when it also holds the file's title, tags,
-    // as_of, evidence and refs (`file_row_holds`), as the import keeps only such a row.
+    let cfg = cfg_get_val(full_cfg, "upkeep")?;
+    cfg_get_val(full_cfg, "repo_aliases")?;
+    let al = aliases_val(full_cfg);
+    let repos = repo_roots_val(full_cfg)?;
     let stored = "i.status = 'active' OR i.superseded_by IS NOT NULL OR i.tags LIKE '%retired:%'";
     let mut stmt = conn.prepare(&format!(
         "SELECT i.repo, i.source, i.status, i.superseded_by, i.tags, i.content_hash, \
@@ -282,7 +294,7 @@ pub(crate) fn import_lag_by_repo(
             }
         }
     }
-    let is_stored = |repo: &str, source: &str, red: &crate::core::item::Item| {
+    let is_stored = |repo: &str, source: &str, red: &Item| {
         if repo == "unassigned" && file_backed(source) && known_stored_sources.contains(source) {
             return true;
         }
@@ -307,49 +319,41 @@ pub(crate) fn import_lag_by_repo(
     let mut lag = ImportLag::default();
     let mut seen_tasks: HashSet<(String, String)> = HashSet::new();
     let mut tl_files = Vec::new();
-    for raw_root in iterate(cfg_get(cfg, "tasklog_roots")?)? {
+    for raw_root in toml_iterate(cfg_get_val(cfg, "tasklog_roots")?)? {
         let root = config_dir(&raw_root, "tasklog_roots", home)?;
         tl_files.extend(tasklog_files(&root)?);
     }
     let tl_files = sorted_unique(tl_files);
-    // the import takes one file per source, so only that file can be not stored: a copy of the
-    // source elsewhere is never imported and is never listed. Each file keeps only its choice
-    // key and whether it is stored; the parsed file is dropped at once, so the scan does not
-    // hold every body until the choice is made.
     let mut pick: OnePerSource<bool> = OnePerSource::default();
-    let mut offer = |f: &PyPath, mut item: Item| {
+    let mut offer = |f: &Path, mut item: Item| {
         if let Some(r) = al.get(&item.repo) {
             item.repo = r.clone();
         }
-        // a stored source does not make a file stored: a hand edit keeps the source and changes
-        // the body, and the import then supersedes the old item. The import stores the redacted
-        // body, so compare that hash, or a body with a redacted part is listed each run. Only a
-        // file that takes its source's place is checked: a losing copy is never listed.
         let stored = || is_stored(&item.repo, &item.source, &redact_for_store(&item, None));
-        let key = CopyKey::of(f.clone(), &item);
+        let key = CopyKey::of(f.to_path_buf(), &item);
         pick.offer(item.repo.clone(), item.source.clone(), key, stored);
     };
     for f in &tl_files {
-        match parse_tasklog_file(f.as_str()) {
+        match parse_tasklog_file(&f.to_string_lossy()) {
             Ok(it) => offer(f, it),
             Err(e) => lag.unreadable.push(unreadable_row(f, &e)),
         }
     }
     let mut ho_files = Vec::new();
-    for raw_dir in iterate(cfg_get(cfg, "handoff_dirs")?)? {
+    for raw_dir in toml_iterate(cfg_get_val(cfg, "handoff_dirs")?)? {
         let hdir = config_dir(&raw_dir, "handoff_dirs", home)?;
-        ho_files.extend(hdir.rglob("*.md")?);
+        ho_files.extend(rglob_suffix(&hdir, ".md")?);
     }
     let ho_files = sorted_unique(ho_files);
     for f in &ho_files {
-        match parse_handoff_file(f.as_str(), Some(&repos)) {
+        match parse_handoff_file(&f.to_string_lossy(), Some(&repos)) {
             Ok(it) => offer(f, it),
             Err(e) => lag.unreadable.push(unreadable_row(f, &e)),
         }
     }
     for ((repo, source), key, stored) in pick.into_kept() {
         if !stored {
-            lag.not_stored.push(key.path.as_str().to_string());
+            lag.not_stored.push(key.path.to_string_lossy().into_owned());
         }
         if source.starts_with("task:") {
             seen_tasks.insert((repo, source));
@@ -381,12 +385,13 @@ pub struct AutomemoryLag {
 
 /// Auto-memory files whose item is not current, items whose file
 /// is gone; None when `[automemory] enabled = false`.
-fn automemory_lag(conn: &Connection, cfg: &PyValue) -> Result<Option<AutomemoryLag>, SmError> {
-    if !cfg_on(cfg, "automemory", "enabled")? {
+fn automemory_lag(conn: &Connection, cfg: &toml::Value) -> Result<Option<AutomemoryLag>, SmError> {
+    if !cfg_on_val(cfg, "automemory", "enabled")? {
         return Ok(None);
     }
-    let root = path_of(cfg2(cfg, "automemory", "root")?)?.expanduser()?;
-    let plan = plan_automemory(&root, &aliases(cfg), &roots_of(cfg)?)?;
+    let raw = path_of_val(cfg2_val(cfg, "automemory", "root")?)?;
+    let root = expand_tilde(&raw.to_string_lossy())?;
+    let plan = plan_automemory(&root, &aliases_val(cfg), &roots_of_val(cfg)?)?;
     let current =
         file_items_are_current(conn, SOURCE_PREFIX, plan.items.iter().map(|(_, item)| item))?;
     let not_stored = plan
@@ -408,35 +413,32 @@ fn automemory_lag(conn: &Connection, cfg: &PyValue) -> Result<Option<AutomemoryL
     }))
 }
 
-/// `last_catchup(home)`: the last row of catchup.log (F2), or None when no catch-up has run.
-pub fn last_catchup(home: Option<&str>) -> Result<Option<PyValue>, SmError> {
-    let log = get_home(home)?.join("catchup.log");
+/// Native `last_catchup`: the last row of catchup.log as `serde_json::Value`, or None.
+pub fn last_catchup_json(home: Option<&str>) -> Result<Option<Value>, SmError> {
+    let log = home_dir_for(home)?.join("catchup.log");
     if !log.is_file() {
         return Ok(None);
     }
-    let text = log.read_text(Errors::Strict)?;
+    let text = read_text_strict(&log)?;
     // `for line in fh: last = line`: the last line, its `\n` included
     let body = text.strip_suffix('\n').unwrap_or(&text);
     let last = body.rfind('\n').map_or(text.as_str(), |i| &text[i + 1..]);
     if last.is_empty() {
         return Ok(None);
     }
-    match crate::py::json::loads(last) {
+    match loads_lenient(last) {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.class == "JSONDecodeError" => {
-            let s = |x: &str| PyValue::Str(x.into());
-            let err = PyValue::Dict(vec![(s("error"), s("last catchup.log row is not JSON"))]);
-            Ok(Some(PyValue::Dict(vec![
-                (s("ok"), PyValue::Bool(false)),
-                (s("ts"), s("unknown")),
-                (s("parts"), PyValue::Dict(vec![(s("log"), err)])),
-            ])))
-        }
+        Err(e) if e.class == "JSONDecodeError" => Ok(Some(json!({
+            "ok": false,
+            "ts": "unknown",
+            "parts": {"log": {"error": "last catchup.log row is not JSON"}},
+        }))),
         Err(e) => Err(e),
     }
 }
 
 /// The dict `run_doctor` returns, as the CLI reads it.
+/// `lag.2` carries `Option<PyValue>` for Stream C's `cli/doctor.rs`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DoctorResult {
     pub check: CheckResult,
@@ -456,8 +458,8 @@ pub fn run_doctor(
     if dry_run && !backfill_refs {
         return Err(SmError::value("--dry-run applies to --backfill-refs only"));
     }
-    let cfg = load_config(home)?;
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
+    let cfg = load_config_value(home)?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
     let refs = if backfill_refs {
         fill_refs(&conn, dry_run)?
     } else {
@@ -466,7 +468,9 @@ pub fn run_doctor(
     let lag = if imports {
         let il = import_lag(&conn, &cfg, home)?;
         let am = automemory_lag(&conn, &cfg)?;
-        Some((il, am, last_catchup(home)?))
+        // Stream C boundary: cli/doctor.rs reads last_catchup as Option<PyValue>.
+        let last = last_catchup_json(home)?.map(|v| crate::py::json::from_json(&v));
+        Some((il, am, last))
     } else {
         None
     };
@@ -488,7 +492,7 @@ pub fn is_damaged(e: &SmError) -> bool {
             .any(|w| e.msg.contains(w))
 }
 
-fn passes_quick_check(db: impl AsRef<std::path::Path>, flags: OpenFlags) -> bool {
+fn passes_quick_check(db: impl AsRef<Path>, flags: OpenFlags) -> bool {
     Connection::open_with_flags(db, flags)
         .and_then(|c| c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)))
         .is_ok_and(|v| v == "ok")
@@ -498,16 +502,16 @@ fn passes_quick_check(db: impl AsRef<std::path::Path>, flags: OpenFlags) -> bool
 /// two steps that put it in place, or that there is none. Nothing when memory.db passes
 /// `quick_check`, since the error then came from another file.
 pub fn restore_steps(home: Option<&str>) -> Result<Vec<String>, SmError> {
-    let h = get_home(home)?;
+    let h = home_dir_for(home)?;
     let db = h.join("memory.db");
-    if passes_quick_check(db.to_os(), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    if passes_quick_check(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         return Ok(Vec::new());
     }
     let (found, bdir) = (auto_backups(home)?, h.join("backups"));
     // A copy is in WAL mode, so a plain read-only open leaves -wal and -shm files beside it;
     // `immutable=1` reads the file alone and writes nothing.
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    let uri = |p: &std::path::Path| {
+    let uri = |p: &Path| {
         let path = p
             .to_string_lossy()
             .replace('%', "%25")
@@ -515,13 +519,13 @@ pub fn restore_steps(home: Option<&str>) -> Result<Vec<String>, SmError> {
             .replace('#', "%23");
         format!("file:{path}?mode=ro&immutable=1")
     };
-    let good: Vec<&std::path::PathBuf> = found
+    let good: Vec<&PathBuf> = found
         .iter()
         .rev()
         .filter(|p| passes_quick_check(uri(p), ro))
         .collect();
     // an empty copy restores nothing, so an older copy that holds items wins over it
-    let holds_items = |p: &std::path::Path| {
+    let holds_items = |p: &Path| {
         Connection::open_with_flags(uri(p), ro)
             .and_then(|c| c.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)))
             .is_ok_and(|n| n > 0)
@@ -529,35 +533,47 @@ pub fn restore_steps(home: Option<&str>) -> Result<Vec<String>, SmError> {
     let full = good.iter().copied().find(|p| holds_items(p));
     let Some(backup) = full.or(good.first().copied()) else {
         return Ok(vec![if found.is_empty() {
-            format!("{db} looks damaged and {bdir} holds no backup to restore")
+            format!(
+                "{} looks damaged and {} holds no backup to restore",
+                db.display(),
+                bdir.display()
+            )
         } else {
-            format!("{db} looks damaged and no backup in {bdir} passes quick_check")
+            format!(
+                "{} looks damaged and no backup in {} passes quick_check",
+                db.display(),
+                bdir.display()
+            )
         }]);
     };
     let aside = h.join("damaged");
-    let q = |s: &str| shlex_quote(s);
+    let q = |p: &Path| shlex_quote(&p.to_string_lossy());
     // name the item rule only when it passed over a newer empty copy
     let which = if good.first() == Some(&backup) {
         "the newest backup that passes quick_check"
     } else {
         "the newest backup that passes quick_check and holds items"
     };
-    let backup_str = backup.to_string_lossy();
     Ok(vec![
-        format!("{db} looks damaged; to restore {which}, {backup_str}:"),
+        format!(
+            "{} looks damaged; to restore {which}, {}:",
+            db.display(),
+            backup.display()
+        ),
         format!(
             "  1. mkdir -p {} && mv {}/memory.db* {}/",
-            q(aside.as_str()),
-            q(h.as_str()),
-            q(aside.as_str())
+            q(&aside),
+            q(&h),
+            q(&aside)
         ),
-        format!("  2. cp {} {}", q(&backup_str), q(db.as_str())),
+        format!("  2. cp {} {}", q(backup), q(&db)),
     ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::json::dumps_spaced;
 
     fn home_with_log(text: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -615,25 +631,22 @@ mod tests {
     #[test]
     fn last_catchup_reads_the_last_line() {
         let dir = home_with_log(b"{\"ok\": true}\n{\"ok\": false, \"ts\": \"t\"}\n");
-        let v = last_catchup(dir.path().to_str()).unwrap().unwrap();
-        assert_eq!(
-            crate::py::json::dumps(&v, &Default::default()).unwrap(),
-            "{\"ok\": false, \"ts\": \"t\"}"
-        );
+        let v = last_catchup_json(dir.path().to_str()).unwrap().unwrap();
+        assert_eq!(dumps_spaced(&v), "{\"ok\": false, \"ts\": \"t\"}");
     }
 
     #[test]
     fn last_catchup_of_a_bad_row_or_no_log() {
         let dir = home_with_log(b"{\"ok\": true}\nnot json\n");
-        let v = last_catchup(dir.path().to_str()).unwrap().unwrap();
+        let v = last_catchup_json(dir.path().to_str()).unwrap().unwrap();
         assert_eq!(
-            crate::py::json::dumps(&v, &Default::default()).unwrap(),
+            dumps_spaced(&v),
             "{\"ok\": false, \"ts\": \"unknown\", \"parts\": {\"log\": {\"error\": \"last catchup.log row is not JSON\"}}}"
         );
         let empty = home_with_log(b"");
-        assert_eq!(last_catchup(empty.path().to_str()).unwrap(), None);
+        assert_eq!(last_catchup_json(empty.path().to_str()).unwrap(), None);
         let none = tempfile::tempdir().unwrap();
-        assert_eq!(last_catchup(none.path().to_str()).unwrap(), None);
+        assert_eq!(last_catchup_json(none.path().to_str()).unwrap(), None);
     }
 
     #[test]
@@ -649,13 +662,13 @@ mod tests {
     #[test]
     fn worktree_marker_is_found_up_to_the_root() {
         let dir = tempfile::tempdir().unwrap();
-        let root = PyPath::new(dir.path().to_str().unwrap());
+        let root = dir.path();
         let wt = root.join("wt");
-        std::fs::create_dir_all(wt.join("docs").to_os()).unwrap();
-        std::fs::write(wt.join(".git").to_os(), "gitdir: /x/.git/worktrees/wt\n").unwrap();
-        assert!(in_worktree(&wt.join("docs"), &root).unwrap());
-        std::fs::write(wt.join(".git").to_os(), "gitdir: /x/.git/modules/wt\n").unwrap();
-        assert!(!in_worktree(&wt.join("docs"), &root).unwrap());
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /x/.git/worktrees/wt\n").unwrap();
+        assert!(in_worktree(&wt.join("docs"), root).unwrap());
+        std::fs::write(wt.join(".git"), "gitdir: /x/.git/modules/wt\n").unwrap();
+        assert!(!in_worktree(&wt.join("docs"), root).unwrap());
     }
 
     #[test]
@@ -667,71 +680,53 @@ mod tests {
         std::fs::create_dir_all(&gh).unwrap();
         std::fs::create_dir_all(&gh2).unwrap();
 
-        // Plain container dir `gh/acme` collides with real nested git repo `gh/acme/acme/.git`.
         let nested = gh.join("acme/acme");
         std::fs::create_dir_all(nested.join(".git")).unwrap();
 
-        // Linked worktree directly under `gh/beta` must be skipped in favor of `gh/org/group/beta/.git`.
         let wt_beta = gh.join("beta");
         std::fs::create_dir_all(&wt_beta).unwrap();
         std::fs::write(wt_beta.join(".git"), "gitdir: /x/.git/worktrees/beta\n").unwrap();
         let deep_beta = gh.join("org/group/beta");
         std::fs::create_dir_all(deep_beta.join(".git")).unwrap();
 
-        // Alias `old-gamma` under `gh/team/old-gamma/.git` maps to canonical `gamma`.
         let alias_gamma = gh.join("team/old-gamma");
         std::fs::create_dir_all(alias_gamma.join(".git")).unwrap();
 
-        // Non-git fallback still works when no `.git` repo exists anywhere.
         let plain = gh.join("plain-only");
         std::fs::create_dir_all(&plain).unwrap();
 
-        // Plain dir in earlier root does not shadow `.git` repo in later root.
         let shadow = gh.join("shadow");
         std::fs::create_dir_all(&shadow).unwrap();
         let real_shadow = gh2.join("shadow");
         std::fs::create_dir_all(real_shadow.join(".git")).unwrap();
 
-        let roots = PyValue::List(vec![
-            PyValue::Str(gh.to_string_lossy().into_owned()),
-            PyValue::Str(gh2.to_string_lossy().into_owned()),
+        let roots = toml::Value::Array(vec![
+            toml::Value::String(gh.to_string_lossy().into_owned()),
+            toml::Value::String(gh2.to_string_lossy().into_owned()),
         ]);
         let mut al = Aliases::new();
         al.insert("old-gamma".into(), "gamma".into());
 
         assert_eq!(
-            find_repo_dir(&roots, &al, None, "acme")
-                .unwrap()
-                .unwrap()
-                .to_os(),
+            find_repo_dir(&roots, &al, None, "acme").unwrap().unwrap(),
             nested
         );
         assert_eq!(
-            find_repo_dir(&roots, &al, None, "beta")
-                .unwrap()
-                .unwrap()
-                .to_os(),
+            find_repo_dir(&roots, &al, None, "beta").unwrap().unwrap(),
             deep_beta
         );
         assert_eq!(
-            find_repo_dir(&roots, &al, None, "gamma")
-                .unwrap()
-                .unwrap()
-                .to_os(),
+            find_repo_dir(&roots, &al, None, "gamma").unwrap().unwrap(),
             alias_gamma
         );
         assert_eq!(
-            find_repo_dir(&roots, &al, None, "shadow")
-                .unwrap()
-                .unwrap()
-                .to_os(),
+            find_repo_dir(&roots, &al, None, "shadow").unwrap().unwrap(),
             real_shadow
         );
         assert_eq!(
             find_repo_dir(&roots, &al, None, "plain-only")
                 .unwrap()
-                .unwrap()
-                .to_os(),
+                .unwrap(),
             plain
         );
         assert_eq!(find_repo_dir(&roots, &al, None, "bad[name").unwrap(), None);

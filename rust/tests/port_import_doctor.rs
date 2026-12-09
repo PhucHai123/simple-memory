@@ -10,7 +10,6 @@ use serde_json::json;
 use simple_memory::config::Aliases;
 use simple_memory::core::item::Item;
 use simple_memory::error::{Base, SmError};
-use simple_memory::py::value::PyValue;
 use simple_memory::service::doctor::{DoctorResult, run_doctor, tasklog_repo_dirs};
 use simple_memory::service::import_::{ImportResult, run_import};
 use simple_memory::service::put::{PutArgs, run_put};
@@ -2241,16 +2240,13 @@ fn imports_and_doctor_alias_the_repo_a_key_or_folder_names() {
     );
     let aliases: Aliases = [(s("proj-wt"), s("proj"))].into_iter().collect();
     let dirs = tasklog_repo_dirs(
-        &PyValue::List(vec![PyValue::Str(s(code.to_str().unwrap()))]),
+        &toml::Value::Array(vec![toml::Value::String(s(code.to_str().unwrap()))]),
         &aliases,
         home.to_str(),
     )
     .unwrap();
     assert_eq!(dirs.len(), 1);
-    assert_eq!(
-        dirs["proj"].as_str(),
-        code.join("proj-wt").to_str().unwrap()
-    );
+    assert_eq!(dirs["proj"], code.join("proj-wt"));
 }
 
 // ---------------------------------------------------------------- CLI redact
