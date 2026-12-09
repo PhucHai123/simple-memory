@@ -9,7 +9,7 @@
 - The `sm search` alias. Use `sm query`.
 - `[keyword_aliases]` in config.toml. A query no longer expands to other words; put the words you search for in the item. `sm config`, `sm doctor` and catch-up name a leftover `[keyword_aliases]` section as unknown, and it is ignored. `[repo_aliases]` stays.
 - The overlap warning after `sm put` and `sm amend`, and the `overlaps` field of MCP `memory_put` and `memory_amend`. Use `sm upkeep --report` to find near-duplicates. A put with the same body as an active item in the same repo still returns that item's id.
-- `sm import legacy`.
+- `sm import legacy`. No replacement: `legacy:` items already in a store stay.
 
 ### Changed
 
