@@ -2508,8 +2508,18 @@ fn alias_bomb_depth_7_is_refused_and_the_next_file_imported() {
 #[test]
 fn a_value_key_that_leads_back_to_its_mapping_is_refused_and_the_next_file_imported() {
     refused_yaml_and_the_next_file_imported(
+        "v: &a {=: *a}\nresults:\n  - x\n",
+        "found an alias inside the node of its own anchor at byte 45 line 3 column 11",
+    );
+}
+
+/// A `!!str` tag on a mapping does not fit it, so the file is refused at the tag, before the
+/// alias inside it is reached.
+#[test]
+fn a_str_tag_on_a_mapping_is_refused_and_the_next_file_imported() {
+    refused_yaml_and_the_next_file_imported(
         "v: !!str &a {=: *a}\nresults:\n  - x\n",
-        "found an alias inside the node of its own anchor at byte 51 line 3 column 17",
+        "could not determine a constructor for the tag 'tag:yaml.org,2002:str' at line 3, column 4",
     );
 }
 

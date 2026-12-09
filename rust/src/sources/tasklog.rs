@@ -349,7 +349,7 @@ impl YamlGuard {
         self.copies = self.copies.saturating_add(cost);
         if self.copies > MAX_ALIAS_COPIES {
             return Err(format!(
-                "YAML document expands to too many nodes (its aliases and merge keys copy more than {MAX_ALIAS_COPIES} nodes and scalar bytes)"
+                "YAML document expands to too many nodes (its aliases copy more than {MAX_ALIAS_COPIES} nodes and scalar bytes)"
             ));
         }
         Ok(())
@@ -1511,8 +1511,8 @@ mod tests {
         );
         assert_eq!(
             load_yaml_single(&merged(40)).unwrap_err(),
-            "YAML document expands to too many nodes (its aliases and merge keys copy more than \
-             750000 nodes and scalar bytes)",
+            "YAML document expands to too many nodes (its aliases copy more than 750000 nodes and \
+             scalar bytes)",
             "40 merges cost 960,080, where the aliases alone cost 480,040"
         );
     }
