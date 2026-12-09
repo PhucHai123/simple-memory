@@ -6,6 +6,7 @@ use crate::cli::CliOut;
 use crate::cli::args::{int_arg, str_arg};
 use crate::cli::query::{HEADER_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs};
 use crate::core::item::Item;
+use crate::core::json::dumps_spaced;
 use crate::core::rank::clip;
 use crate::error::SmError;
 use crate::service::query::{item_text, item_tokens};
@@ -17,7 +18,7 @@ pub const RELATED_SNIPPET_CHARS: usize = 200;
 /// `_print_related(target, related, skipped, fmt)` as one string, without the final newline.
 pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fmt: &str) -> String {
     if fmt == "json" {
-        return super::json_compact_spaced(&related_json(target, related, skipped));
+        return dumps_spaced(&related_json(target, related, skipped));
     }
     let joined_title = target
         .title

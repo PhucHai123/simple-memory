@@ -4,6 +4,7 @@ use clap::ArgMatches;
 
 use crate::cli::CliOut;
 use crate::cli::args::{float_arg, str_arg};
+use crate::core::json::dumps_spaced;
 use crate::error::SmError;
 use crate::service::stats::{Stats, run_stats};
 
@@ -218,7 +219,7 @@ fn print_stats(st: &Stats, out: &mut CliOut) -> Result<(), SmError> {
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let st = run_stats(float_arg(m, "days"), None, None)?;
     if str_arg(m, "format") == "json" {
-        out.print(&super::json_compact_spaced(&st.json_value()))?;
+        out.print(&dumps_spaced(&st.json_value()))?;
     } else {
         print_stats(&st, out)?;
     }

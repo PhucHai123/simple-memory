@@ -506,6 +506,62 @@ fn store_with_a_good_backup() -> (tempfile::TempDir, std::path::PathBuf, std::pa
 }
 
 #[test]
+fn two_backups_in_one_second_both_pass_and_leave_one_copy() {
+    // Two `sm backup --keep 1` processes started together over 200 old copies: each writes its
+    // own part file, and a copy the other run deleted first is no error. Rounds whose two runs
+    // fall in different seconds are run again.
+    let (d, home, good) = store_with_a_good_backup();
+    let seed = d.path().join("seed.db");
+    std::fs::rename(&good, &seed).unwrap();
+    let mut same = 0;
+    for _ in 0..30 {
+        for i in 0..200 {
+            let old = format!(
+                "memory-2019{:02}{:02}-000000-auto.db",
+                i / 28 + 1,
+                i % 28 + 1
+            );
+            std::fs::copy(&seed, home.join("backups").join(old)).unwrap();
+        }
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_sm"))
+                    .args(["backup", "--keep", "1"])
+                    .env("HOME", home.parent().unwrap())
+                    .env("SIMPLE_MEMORY_HOME", &home)
+                    .env("SM_NO_UPDATE_CHECK", "1")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut firsts = Vec::new();
+        for run in runs {
+            let out = run.wait_with_output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert_eq!((out.status.code(), err.as_str()), (Some(0), ""));
+            let out = String::from_utf8(out.stdout).unwrap();
+            firsts.push(out.lines().next().unwrap().to_string());
+        }
+        if firsts[0] != firsts[1] {
+            continue;
+        }
+        let path = firsts[0]
+            .strip_prefix("backup: ")
+            .and_then(|r| r.strip_suffix(" quick_check=ok items=30"))
+            .unwrap_or_else(|| panic!("{}", firsts[0]));
+        let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+        assert_eq!(backup_names(&home), [name]);
+        same += 1;
+        if same == 5 {
+            return;
+        }
+    }
+    panic!("only {same} of 30 rounds ran both backups in one second");
+}
+
+#[test]
 fn a_backup_of_a_damaged_store_keeps_no_copy_and_doctor_names_a_backup_that_passes() {
     let (_d, home, good) = store_with_a_good_backup();
     let db = home.join("memory.db");

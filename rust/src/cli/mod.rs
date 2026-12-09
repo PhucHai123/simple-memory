@@ -25,13 +25,14 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 
 use clap::ArgMatches;
-use serde::Serialize;
 
 use crate::cli::args::Exit;
 use crate::error::{Base, SmError};
 
 enum OutInner {
-    Std(io::BufWriter<io::Stdout>),
+    Std(io::BufWriter<Box<dyn Write>>),
+    /// A stdout write or flush failed; the unwritten bytes were dropped and later writes fail.
+    Broken,
     #[cfg(test)]
     Capture {
         stdout: Vec<u8>,
@@ -40,8 +41,12 @@ enum OutInner {
 }
 
 /// Process stdout/stderr writer (buffered stdout, unbuffered stderr; in-memory capture in tests).
+/// The first stdout write or flush failure (a closed reader, a full disk) is kept: `finish`
+/// then exits 1 and prints it as one `error: ...` line, unless an error line was printed already.
 pub struct CliOut {
     inner: OutInner,
+    stdout_err: Option<SmError>,
+    error_told: bool,
 }
 
 impl Default for CliOut {
@@ -53,7 +58,9 @@ impl Default for CliOut {
 impl CliOut {
     pub fn new() -> CliOut {
         CliOut {
-            inner: OutInner::Std(io::BufWriter::with_capacity(64 * 1024, io::stdout())),
+            inner: OutInner::Std(io::BufWriter::with_capacity(64 * 1024, stdout_fd())),
+            stdout_err: None,
+            error_told: false,
         }
     }
 
@@ -64,6 +71,8 @@ impl CliOut {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             },
+            stdout_err: None,
+            error_told: false,
         }
     }
 
@@ -74,7 +83,7 @@ impl CliOut {
                 String::from_utf8_lossy(stdout).into_owned(),
                 String::from_utf8_lossy(stderr).into_owned(),
             ),
-            OutInner::Std(_) => (String::new(), String::new()),
+            OutInner::Std(_) | OutInner::Broken => (String::new(), String::new()),
         }
     }
 
@@ -88,23 +97,56 @@ impl CliOut {
     }
 
     pub fn write_bytes(&mut self, b: &[u8]) -> Result<(), SmError> {
-        match &mut self.inner {
-            OutInner::Std(out) => out.write_all(b).map_err(|e| SmError::from_io(&e, None)),
+        if self.stdout_err.is_some() {
+            return Err(self.stdout_failure());
+        }
+        let res = match &mut self.inner {
+            OutInner::Std(out) => out.write_all(b),
+            OutInner::Broken => return Err(self.stdout_failure()),
             #[cfg(test)]
             OutInner::Capture { stdout, .. } => {
                 stdout.extend_from_slice(b);
                 Ok(())
             }
-        }
+        };
+        res.map_err(|e| self.break_stdout(&e))
     }
 
     /// Hand the buffered stdout bytes to the OS now (`sm mcp` answers one line at a time).
     pub fn flush(&mut self) -> Result<(), SmError> {
-        match &mut self.inner {
-            OutInner::Std(out) => out.flush().map_err(|e| SmError::from_io(&e, None)),
+        if self.stdout_err.is_some() {
+            return Err(self.stdout_failure());
+        }
+        let res = match &mut self.inner {
+            OutInner::Std(out) => out.flush(),
+            OutInner::Broken => return Err(self.stdout_failure()),
             #[cfg(test)]
             OutInner::Capture { .. } => Ok(()),
+        };
+        res.map_err(|e| self.break_stdout(&e))
+    }
+
+    /// Keep the first stdout failure and drop the unwritten bytes, so no later flush (nor the
+    /// writer's drop) retries them.
+    fn break_stdout(&mut self, e: &io::Error) -> SmError {
+        let err = SmError::from_io(e, None);
+        if matches!(self.inner, OutInner::Std(_))
+            && let OutInner::Std(w) = std::mem::replace(&mut self.inner, OutInner::Broken)
+        {
+            let _ = w.into_parts();
         }
+        self.stdout_err.get_or_insert(err).clone()
+    }
+
+    fn stdout_failure(&self) -> SmError {
+        self.stdout_err
+            .clone()
+            .unwrap_or_else(|| SmError::os(libc::EPIPE, None, None))
+    }
+
+    #[cfg(test)]
+    fn fail_stdout(&mut self, e: io::Error) {
+        self.break_stdout(&e);
     }
 
     pub fn eprint(&mut self, s: &str) -> Result<(), SmError> {
@@ -114,7 +156,7 @@ impl CliOut {
 
     pub fn ewrite(&mut self, s: &str) -> Result<(), SmError> {
         match &mut self.inner {
-            OutInner::Std(_) => {
+            OutInner::Std(_) | OutInner::Broken => {
                 let mut err = io::stderr();
                 err.write_all(s.as_bytes())
                     .and_then(|()| err.flush())
@@ -128,16 +170,35 @@ impl CliOut {
         }
     }
 
+    /// The exit-time flush. A stdout write or flush that failed at any point makes the exit
+    /// status 1, with its one `error: ...` line on stderr if no error line was printed yet.
     pub fn finish(&mut self, code: i32) -> i32 {
-        match &mut self.inner {
-            OutInner::Std(out) => {
-                let _ = out.flush();
-                let _ = io::stderr().flush();
+        if matches!(self.inner, OutInner::Std(_)) {
+            let _ = self.flush();
+        }
+        let code = match self.stdout_err.take() {
+            Some(e) => {
+                if !self.error_told {
+                    let _ = self.eprint(&format!("error: {}", one_line(&e.msg)));
+                }
+                1
             }
-            #[cfg(test)]
-            OutInner::Capture { .. } => {}
+            None => code,
+        };
+        if matches!(self.inner, OutInner::Std(_) | OutInner::Broken) {
+            let _ = io::stderr().flush();
         }
         code
+    }
+}
+
+/// A copy of descriptor 1, so a write it refuses (EBADF on a read-only stdout) is an error;
+/// `io::stdout()` reports EBADF as success. With no descriptor 1 at all, `io::stdout()`.
+fn stdout_fd() -> Box<dyn Write> {
+    use std::os::fd::AsFd;
+    match io::stdout().as_fd().try_clone_to_owned() {
+        Ok(fd) => Box::new(std::fs::File::from(fd)),
+        Err(_) => Box::new(io::stdout()),
     }
 }
 
@@ -147,49 +208,6 @@ pub(crate) fn take_chars(s: &str, n: usize) -> &str {
         Some((i, _)) => &s[..i],
         None => s,
     }
-}
-
-/// Single-line JSON formatter with Python's `", "` and `": "` separators, keeping Unicode unescaped.
-struct SpacedFormatter;
-
-impl serde_json::ser::Formatter for SpacedFormatter {
-    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        writer.write_all(b": ")
-    }
-}
-
-/// Serialize a `serde_json::Value` onto one line with `", "` / `": "` separators and UTF-8 text.
-pub(crate) fn json_compact_spaced(v: &serde_json::Value) -> String {
-    let mut buf = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, SpacedFormatter);
-    v.serialize(&mut ser)
-        .expect("serializing serde_json::Value into Vec cannot fail");
-    String::from_utf8(buf).expect("serde_json always writes UTF-8")
 }
 
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
@@ -213,7 +231,10 @@ pub fn run(args: &[String], out: &mut CliOut) -> i32 {
     };
     match dispatch(&matches, out) {
         Ok(code) => code,
-        Err(e) => report_error(&e, out),
+        Err(e) => {
+            out.error_told = true;
+            report_error(&e, out)
+        }
     }
 }
 
@@ -347,6 +368,30 @@ mod tests {
         assert_eq!(text.lines().last(), Some("subprocess.TimeoutExpired: late"));
         let (_, text) = stderr_of(&err(Base::Index, "IndexError", ""));
         assert_eq!(text.lines().last(), Some("IndexError"));
+    }
+
+    #[test]
+    fn stdout_failure_exits_1_with_one_error_line() {
+        let mut out = CliOut::capture();
+        out.fail_stdout(io::Error::from_raw_os_error(libc::ENOSPC));
+        // later writes fail with the first error, not a new one
+        let again = out.print("more").unwrap_err();
+        assert_eq!(again.msg, "[Errno 28] No space left on device");
+        assert_eq!(out.finish(0), 1);
+        assert_eq!(
+            out.captured().1,
+            "error: [Errno 28] No space left on device\n"
+        );
+    }
+
+    #[test]
+    fn stdout_failure_after_a_reported_error_adds_no_second_line() {
+        let mut out = CliOut::capture();
+        out.fail_stdout(io::Error::from_raw_os_error(libc::EPIPE));
+        out.error_told = true;
+        let code = report_error(&out.print("x").unwrap_err(), &mut out);
+        assert_eq!(out.finish(code), 1);
+        assert_eq!(out.captured().1, "error: [Errno 32] Broken pipe\n");
     }
 
     #[test]

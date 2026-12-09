@@ -136,7 +136,7 @@ pub fn format_list_text(page: &ListPage, footer: &[String]) -> String {
 fn print_list(page: &ListPage, m: &ArgMatches, out: &mut CliOut) -> Result<(), SmError> {
     let format = str_arg(m, "format");
     if format == "json" {
-        return out.print(&super::json_compact_spaced(&list_json(page)));
+        return out.print(&dumps_spaced(&list_json(page)));
     }
     let footer = footer_lines(page, m);
     if page.items.is_empty() && footer.is_empty() {

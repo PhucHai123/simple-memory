@@ -84,12 +84,11 @@ rust/
 │   ├── 0002_indexes.sql         B-tree indexes on (status, repo), source, partial superseded_by
 │   └── 0003_dedupe_per_file.sql items_dedupe also keys task log and handoff items, amended or not, by source
 ├── src/
-│   ├── core/                    pure domain logic: fold, refs, terms (stands_as_word), rank, tags, item, redact, dedup
+│   ├── core/                    pure domain logic: fold, refs, terms (stands_as_word), rank, tags, item, redact, dedup; json (serde_json with Python's spacing and float repr), text and path helpers
 │   ├── store/                   all SQLite queries: connect, items, search, related, stats, transfer, upkeep
 │   ├── sources/                 parsers: tasklog, handoff, automemory, transcript, agy, proposal, turns (test-only)
 │   ├── service/                 command orchestration: put, query, list, show, related, supersede, retire, amend, recall, capture, catchup, import_, upkeep, doctor, stats, transfer, backup, setup, usage, mcp
 │   ├── cli/                     parser (args.rs), formatting, process entrypoint
-│   ├── py/                      CPython-compatible text, TOML, YAML, JSON, table, path helpers
 │   ├── clock.rs                 SM_UTC_OFFSET and thread-safe OS localtime_r formatting
 │   └── config.rs                defaults, TOML merge/comment serializer, [scopes], repo resolution
 └── tests/                       unit + CLI integration tests + fixtures/
@@ -99,7 +98,7 @@ npm/
 └── test/                        wrapper, update check, postinstall, and staging tests (npm_wrapper.test.mjs)
 ```
 
-Dependencies flow downward (`cli` -> `service` -> `store`/`sources`/`config` -> `core`; all layers may use `py`, `clock`, `error`) with three small helper exceptions (`rust/src/config.rs` -> `service::capture`, `rust/src/config.rs` -> `service::query::LOCAL_TAU`, `rust/src/config.rs` -> `sources::iterate`); `stands_as_word` lives in `rust/src/core/terms.rs` so `rust/src/store/connect.rs` (`sm_word`) and `rust/src/service/recall.rs` both call into `core`. Explicit `#[cfg(test)]` gates keep test helpers out of release binaries.
+Dependencies flow downward (`cli` -> `service` -> `store`/`sources`/`config` -> `core`; all layers may use `clock`, `error`) with three small helper exceptions (`rust/src/config.rs` -> `service::capture`, `rust/src/config.rs` -> `service::query::LOCAL_TAU`, `rust/src/config.rs` -> `sources::iterate`); `stands_as_word` lives in `rust/src/core/terms.rs` so `rust/src/store/connect.rs` (`sm_word`) and `rust/src/service/recall.rs` both call into `core`. Explicit `#[cfg(test)]` gates keep test helpers out of release binaries.
 
 The npm wrapper (`npm/simple-memory/bin/sm.js`) sets `SM_INSTALL_METHOD=npm` in the child environment so `sm update` detects npm installs, forwards stdout directly (`stdio: "inherit"`), and after a normal child exit (`!signal`) calls `npm/simple-memory/lib/update.js` (`maybeNotifyAndRefresh`). On interactive TTY stderr (skipping non-TTY streams, `CI`, `SM_NO_UPDATE_CHECK=1`, `mcp`, `hook`, `hooks`, `update`, `--format json`, `--version`/`-v`, and `--help`/`-h`), it reads `$SIMPLE_MEMORY_HOME/update-check.json` (fallback `~/.simple-memory/update-check.json`), writes a one-line notice to stderr when a newer `major.minor.patch` version is cached, and spawns detached `unref()`'d `npm/simple-memory/scripts/check-update.js` whenever the cache is missing or at least 24 hours old (3-second timeout, atomic temp-file rename write, silent exit 0 on any network or filesystem error).
 

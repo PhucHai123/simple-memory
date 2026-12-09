@@ -12,7 +12,7 @@ use crate::cli::query::{
 };
 use crate::config::load_config_value;
 use crate::core::item::Item;
-use crate::core::json::loads_lenient;
+use crate::core::json::{dumps_spaced, loads_lenient};
 use crate::core::rank::clip;
 use crate::error::SmError;
 use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};
@@ -125,9 +125,9 @@ pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
         } else {
             vec![json!({"ephemeralMessage": context})]
         };
-        out.print(&super::json_compact_spaced(&json!({"injectSteps": steps})))?;
+        out.print(&dumps_spaced(&json!({"injectSteps": steps})))?;
     } else if !context.is_empty() {
-        out.print(&super::json_compact_spaced(&json!({
+        out.print(&dumps_spaced(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
                 "additionalContext": context,

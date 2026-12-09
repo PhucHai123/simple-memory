@@ -5,6 +5,7 @@ use clap::ArgMatches;
 use crate::cli::CliOut;
 use crate::cli::args::{str_arg, str_list_arg};
 use crate::core::item::Item;
+use crate::core::json::dumps_spaced;
 use crate::core::tags::retired_label;
 use crate::error::SmError;
 use crate::service::mcp::item_json;
@@ -51,7 +52,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let (found, missing) = run_show_many(&str_list_arg(m, "ids"), None)?;
     if str_arg(m, "format") == "json" {
         let arr = serde_json::Value::Array(found.iter().map(item_json).collect());
-        out.print(&super::json_compact_spaced(&arr))?;
+        out.print(&dumps_spaced(&arr))?;
     } else {
         for (n, it) in found.iter().enumerate() {
             if n > 0 {

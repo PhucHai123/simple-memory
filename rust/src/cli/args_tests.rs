@@ -590,3 +590,73 @@ fn export_backup_hook_doctor_upkeep_stats_setup_mcp_update() {
     assert!(bool_arg(top.subcommand_matches("update").unwrap(), "check"));
     assert_eq!(fail(&["update", "extra"]).0, 2);
 }
+
+#[test]
+fn a_repeated_single_value_option_or_flag_is_last_wins() {
+    // argparse's store and store_true: the last occurrence wins, as in 0.7.0.
+    let top = ok(&[
+        "query",
+        "alpha",
+        "--format",
+        "brief",
+        "--format",
+        "json",
+        "--limit",
+        "1",
+        "--limit",
+        "2",
+        "--repo",
+        "a",
+        "--repo",
+        "r",
+        "--since",
+        "1d",
+        "--since",
+        "2d",
+        "--all",
+        "--all",
+        "--include-history",
+        "--include-history",
+    ]);
+    let m = top.subcommand_matches("query").unwrap();
+    assert_eq!(str_arg(m, "format"), "json");
+    assert_eq!(int_arg(m, "limit").value, 2);
+    assert_eq!(str_arg(m, "repo"), "r");
+    assert_eq!(str_arg(m, "since"), "2d");
+    assert!(bool_arg(m, "all_repos"));
+    assert!(bool_arg(m, "include_history"));
+
+    let top = ok(&["list", "--format", "text", "--format", "json"]);
+    let m = top.subcommand_matches("list").unwrap();
+    assert_eq!(str_arg(m, "format"), "json");
+    let top = ok(&["put", "--tag", "decided", "--tag", "executed", "x"]);
+    assert_eq!(
+        str_arg(top.subcommand_matches("put").unwrap(), "tag"),
+        "executed"
+    );
+    let top = ok(&["stats", "--days", "1", "--days", "2"]);
+    assert_eq!(
+        top.subcommand_matches("stats")
+            .unwrap()
+            .get_one::<f64>("days"),
+        Some(&2.0)
+    );
+    // appending options still collect every value
+    let top = ok(&["query", "a", "--tag", "executed", "--tag", "verified"]);
+    let m = top.subcommand_matches("query").unwrap();
+    assert_eq!(comma_arg(m, "tag"), "executed,verified");
+}
+
+#[test]
+fn a_positional_given_twice_and_python_only_number_forms_stay_refused() {
+    // argparse: "unrecognized arguments: beta"; clap names the positional instead.
+    let (code, _, err) = fail(&["query", "alpha", "--repo", "r", "beta"]);
+    assert_eq!(code, 2, "{err}");
+    // Python's int() took `1_0` and non-ASCII digits; sm 0.8.0 does not.
+    for n in ["1_0", "\u{0661}"] {
+        let (code, _, err) = fail(&["query", "alpha", "--limit", n]);
+        assert_eq!(code, 2, "{n}: {err}");
+        let (code, _, err) = fail(&["stats", "--days", n]);
+        assert_eq!(code, 2, "{n}: {err}");
+    }
+}

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::cli::CliOut;
 use crate::cli::args::bool_arg;
+use crate::core::json::dumps_spaced;
 use crate::error::SmError;
 use crate::service::doctor::{repo_folder_roots_val, run_doctor};
 
@@ -108,7 +109,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         }
         let row_json = row.clone().filter(json_truthy);
         let shown = match &row_json {
-            Some(r) => super::json_compact_spaced(r),
+            Some(r) => dumps_spaced(r),
             None => "none".into(),
         };
         out.print(&format!("last_catchup: {shown}"))?;
