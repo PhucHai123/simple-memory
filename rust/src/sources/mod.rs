@@ -241,6 +241,7 @@ pub(crate) fn s(v: &str) -> PyValue {
 }
 
 /// A str-keyed dict.
+#[cfg(test)]
 pub(crate) fn dict(pairs: Vec<(&str, PyValue)>) -> PyValue {
     PyValue::Dict(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
 }
