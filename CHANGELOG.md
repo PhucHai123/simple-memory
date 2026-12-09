@@ -15,10 +15,11 @@
   - A whole number too large for 64 bits keeps its digits as written, so `+12345678901234567890` keeps its `+`, and `0x1FFFFFFFFFFFFFFFFF` stays in hex. They were printed in decimal without the sign.
   - A date or time in a body or list stays as written. `2026-10-25T10:30:00Z` used to read `2026-10-25 10:30:00+00:00`. `as_of` and `modified` still read every date and time form YAML 1.1 read.
   - An `as_of` or `modified` date or time in quotes, such as `as_of: "2026-10-25 10:30:00 +07:00"`, is read as that date. The file's modified time was used.
-  - An impossible date such as `2026-13-01` is text, so the file imports. It was refused.
+  - An impossible date or time such as `2026-13-01` or `2026-10-25 25:30:00` is text, so the file imports. It was refused.
   - A tag outside the YAML 1.2 core schema refuses the file, as an unknown tag did before. This now includes `!!binary`, `!!set`, `!!omap`, `!!pairs` and `!!timestamp`, which used to import. A core tag on a value that does not fit it, such as `!!bool yes`, also refuses the file.
   - A mapping with two `<<` merge keys is refused. Put the mappings in one list: `<<: [*a, *b]`. One `<<` key still merges.
   - A plain `<<` or `=` that is not a merge key is text, and `commits: 2026-10-25` is one commit id. Each was refused.
+  - A list or mapping used as a mapping key, such as `{? [a] : 1}`, imports and prints as `{['a']: 1}`. It was refused.
   - A flow list or mapping nested more than 255 levels deep is refused.
   - Messages for a file the YAML reader refuses read differently. A refused file is still refused.
 - Word matching next to Unicode combining marks follows Rust's standard rules: a word character is a letter or digit by `char::is_alphanumeric`, or `_`. Case folding is unchanged.
