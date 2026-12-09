@@ -304,7 +304,7 @@ fn sessions(home: &PyPath, cfg: &PyValue, dry_run: bool) -> Result<Counts, SmErr
 }
 
 fn upkeep(home: &PyPath, _cfg: &PyValue, dry_run: bool) -> Result<Counts, SmError> {
-    let r = crate::service::upkeep::run(home, dry_run)?;
+    let r = crate::service::upkeep::run(&home.to_os(), dry_run)?;
     Ok(counts(&[
         ("sessions", r.sessions),
         ("superseded", r.superseded),

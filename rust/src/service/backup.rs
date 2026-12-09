@@ -1,16 +1,17 @@
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use regex::Regex;
 use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
 
 use crate::clock;
-use crate::config::{get_db_path, get_home};
+use crate::config::{db_path_for, home_dir_for};
+use crate::core::path::{ensure_dir, file_name_str, path_mtime, sorted_pathbufs};
 use crate::error::{Base, SmError};
 use crate::py::int::Int;
-use crate::py::path::PyPath;
-use crate::py::str::isdecimal;
-use crate::sources::mtime;
 
 /// The reply of `run_backup`: `{"path", "quick_check", "items", "deleted"}` in that order.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,36 +22,31 @@ pub struct BackupResult {
     pub deleted: Vec<String>,
 }
 
+static AUTO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^memory-\d{8}-\d{6}-auto\.db\n?\z").expect("auto backup regex"));
+
 /// `AUTO_RE.match(name)` for `^memory-\d{8}-\d{6}-auto\.db$`: `\d` is any Unicode decimal digit,
 /// and `$` also matches before one final `\n`.
 fn auto_re_match(name: &str) -> bool {
-    let name = name.strip_suffix('\n').unwrap_or(name);
-    let Some(rest) = name.strip_prefix("memory-") else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix("-auto.db") else {
-        return false;
-    };
-    let chars: Vec<char> = rest.chars().collect();
-    chars.len() == 15
-        && chars[8] == '-'
-        && chars[..8].iter().chain(&chars[9..]).all(|c| isdecimal(*c))
+    AUTO_RE.is_match(name)
 }
 
 /// `auto_backups(home)`: the `*-auto.db` copies, oldest first (the name holds the time); no
-/// other file counts. Sorted as `Path` sorts on posix: by the list of parts.
-pub fn auto_backups(home: Option<&str>) -> Result<Vec<PyPath>, SmError> {
-    let bdir = get_home(home)?.join("backups");
+/// other file counts. Sorted by path components.
+pub fn auto_backups(home: Option<&str>) -> Result<Vec<PathBuf>, SmError> {
+    let bdir = home_dir_for(home)?.join("backups");
     if !bdir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut found: Vec<PyPath> = bdir
-        .iterdir()?
-        .into_iter()
-        .filter(|p| p.is_file() && auto_re_match(p.name()))
-        .collect();
-    found.sort_by(|a, b| a.as_str().split('/').cmp(b.as_str().split('/')));
-    Ok(found)
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&bdir).map_err(|e| SmError::from_io(&e, Some(&bdir)))? {
+        let entry = entry.map_err(|e| SmError::from_io(&e, Some(&bdir)))?;
+        let p = entry.path();
+        if p.is_file() && auto_re_match(file_name_str(&p)) {
+            found.push(p);
+        }
+    }
+    Ok(sorted_pathbufs(found))
 }
 
 /// `backup_age_hours(home)`: hours since the newest auto copy was written, or None.
@@ -59,12 +55,11 @@ pub fn backup_age_hours(home: Option<&str>) -> Result<Option<f64>, SmError> {
     let Some(newest) = found.last() else {
         return Ok(None);
     };
-    Ok(Some((clock::now_epoch() - mtime(newest)?) / 3600.0))
+    Ok(Some((clock::now_epoch() - path_mtime(newest)?) / 3600.0))
 }
 
-fn open(path: &PyPath) -> Result<Connection, SmError> {
-    let os = path.to_os();
-    Connection::open(&os).map_err(|e| SmError::sqlite_open(&e, &os))
+fn open(path: &Path) -> Result<Connection, SmError> {
+    Connection::open(path).map_err(|e| SmError::sqlite_open(&e, path))
 }
 
 /// The backup, the check and the count, on two open connections (the `try` body).
@@ -90,39 +85,33 @@ fn copy_and_check(src: &Connection, out: &mut Connection) -> Result<(String, i64
     Ok((check, items))
 }
 
-/// `run_backup(keep=..., home=...)`: copy memory.db through the SQLite backup API, check the
-/// copy, keep the newest `keep` auto copies.
-pub fn run_backup(keep: &Int, home: Option<&str>) -> Result<BackupResult, SmError> {
-    let below_one = match keep {
-        Int::I64(k) => *k < 1,
-        Int::Big(t) => t.starts_with('-'),
-    };
-    if below_one {
-        return Err(SmError::value(format!(
-            "--keep must be at least 1, got {}",
-            keep.text()
-        )));
+/// Native backup entry point taking `keep` (`None` keeps every copy, i.e. huge positive keep).
+pub fn run_backup_keep(keep: Option<usize>, home: Option<&str>) -> Result<BackupResult, SmError> {
+    if keep == Some(0) {
+        return Err(SmError::value("--keep must be at least 1, got 0"));
     }
-    let db = get_db_path(home)?;
+    let db = db_path_for(home)?;
     if !db.is_file() {
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
-            format!("memory.db not found: {}", db.as_str()),
+            format!("memory.db not found: {}", db.display()),
         ));
     }
-    let bdir = get_home(home)?.join("backups");
-    bdir.mkdir(true, true)?;
+    let bdir = home_dir_for(home)?.join("backups");
+    ensure_dir(&bdir)?;
     let stamp = clock::now_local().format("%Y%m%d-%H%M%S");
-    let dest = bdir.join(&format!("memory-{stamp}-auto.db"));
+    let dest = bdir.join(format!("memory-{stamp}-auto.db"));
     // The copy takes a name `auto_backups` matches only once it passes its check: a failed copy
     // must never be the backup doctor tells the user to restore, nor replace a copy of this second.
     // The part name is this run's own, so two runs in one second never write one file; the
     // rename then puts a checked copy under the second's name, over any copy kept there before.
     static RUNS: AtomicU64 = AtomicU64::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
-    let part = format!("memory-{stamp}-auto.db.{}-{run}.part", std::process::id());
-    let part = bdir.join(&part);
+    let part = bdir.join(format!(
+        "memory-{stamp}-auto.db.{}-{run}.part",
+        std::process::id()
+    ));
     let res = open(&db).and_then(|src| {
         let mut out = open(&part)?;
         copy_and_check(&src, &mut out)
@@ -130,45 +119,61 @@ pub fn run_backup(keep: &Int, home: Option<&str>) -> Result<BackupResult, SmErro
     let res = res.and_then(|(check, items)| match check.as_str() {
         "ok" => Ok((check, items)),
         _ => Err(SmError::runtime(format!(
-            "the backup copy of {db} does not pass quick_check: {check}"
+            "the backup copy of {} does not pass quick_check: {check}",
+            db.display()
         ))),
     });
-    let os = dest.to_os();
     let res = res.and_then(|r| {
-        std::fs::rename(part.to_os(), &os).map_err(|e| SmError::from_io(&e, Some(&os)))?;
+        std::fs::rename(&part, &dest).map_err(|e| SmError::from_io(&e, Some(&dest)))?;
         Ok(r)
     });
     let (check, items) = match res {
         Ok(r) => r,
         Err(e) => {
-            let _ = std::fs::remove_file(part.to_os());
+            let _ = std::fs::remove_file(&part);
             return Err(e);
         }
     };
     let found = auto_backups(home)?;
     let cut = match keep {
-        Int::I64(k) => found
-            .len()
-            .saturating_sub(usize::try_from(*k).unwrap_or(usize::MAX)),
-        Int::Big(_) => 0,
+        Some(k) => found.len().saturating_sub(k),
+        None => 0,
     };
     let mut deleted = Vec::new();
     for old in &found[..cut] {
-        let os = old.to_os();
         // A run of the same second may have deleted it first.
-        match std::fs::remove_file(&os) {
+        match std::fs::remove_file(old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(SmError::from_io(&e, Some(&os)));
+                return Err(SmError::from_io(&e, Some(old)));
             }
-            _ => deleted.push(old.as_str().to_string()),
+            _ => deleted.push(old.to_string_lossy().into_owned()),
         }
     }
     Ok(BackupResult {
-        path: dest.as_str().to_string(),
+        path: dest.to_string_lossy().into_owned(),
         quick_check: check,
         items,
         deleted,
     })
+}
+
+/// `run_backup(keep=..., home=...)`: Stream C boundary wrapper taking `py::int::Int`.
+pub fn run_backup(keep: &Int, home: Option<&str>) -> Result<BackupResult, SmError> {
+    let keep_usize = match keep {
+        Int::I64(k) if *k < 1 => {
+            return Err(SmError::value(format!(
+                "--keep must be at least 1, got {k}"
+            )));
+        }
+        Int::Big(t) if t.starts_with('-') => {
+            return Err(SmError::value(format!(
+                "--keep must be at least 1, got {t}"
+            )));
+        }
+        Int::I64(k) => Some(usize::try_from(*k).unwrap_or(usize::MAX)),
+        Int::Big(_) => None,
+    };
+    run_backup_keep(keep_usize, home)
 }
 
 #[cfg(test)]
@@ -379,7 +384,7 @@ mod tests {
         let got: Vec<String> = auto_backups(Some(&h))
             .unwrap()
             .iter()
-            .map(|p| p.name().to_string())
+            .map(|p| file_name_str(p).to_string())
             .collect();
         assert_eq!(
             got,
@@ -420,7 +425,7 @@ mod tests {
             .unwrap()
             .set_modified(when)
             .unwrap();
-        assert_eq!(crate::sources::mtime(&PyPath::new(&p)).unwrap(), mtime);
+        assert_eq!(path_mtime(Path::new(&p)).unwrap(), mtime);
         let before = clock::now_epoch();
         let age_h = backup_age_hours(Some(&h)).unwrap().unwrap();
         let after = clock::now_epoch();

@@ -1,11 +1,10 @@
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use crate::config::get_db_path;
+use crate::config::db_path_for;
 use crate::core::item::{Item, parse_as_of_epoch};
 use crate::core::refs::{RefsArg, source_session_key, split_refs};
 use crate::error::SmError;
-use crate::py::str::strip;
 use crate::service::query::item_tokens;
 use crate::store::connect::connect;
 use crate::store::items::get_item;
@@ -33,8 +32,8 @@ pub fn run_related(
     if limit <= 0 {
         return Err(SmError::value("--limit must be at least 1"));
     }
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
-    let target = get_item(&conn, strip(item_id))?.ok_or_else(|| SmError::not_found(item_id))?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
+    let target = get_item(&conn, item_id.trim())?.ok_or_else(|| SmError::not_found(item_id))?;
     let mut found: IndexMap<String, Related> = IndexMap::new();
     fn entry(found: &mut IndexMap<String, Related>, it: Item) -> &mut Related {
         found.entry(it.id.clone()).or_insert_with(|| Related {

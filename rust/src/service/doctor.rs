@@ -507,21 +507,21 @@ pub fn restore_steps(home: Option<&str>) -> Result<Vec<String>, SmError> {
     // A copy is in WAL mode, so a plain read-only open leaves -wal and -shm files beside it;
     // `immutable=1` reads the file alone and writes nothing.
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    let uri = |p: &PyPath| {
+    let uri = |p: &std::path::Path| {
         let path = p
-            .as_str()
+            .to_string_lossy()
             .replace('%', "%25")
             .replace('?', "%3f")
             .replace('#', "%23");
         format!("file:{path}?mode=ro&immutable=1")
     };
-    let good: Vec<&PyPath> = found
+    let good: Vec<&std::path::PathBuf> = found
         .iter()
         .rev()
         .filter(|p| passes_quick_check(uri(p), ro))
         .collect();
     // an empty copy restores nothing, so an older copy that holds items wins over it
-    let holds_items = |p: &PyPath| {
+    let holds_items = |p: &std::path::Path| {
         Connection::open_with_flags(uri(p), ro)
             .and_then(|c| c.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)))
             .is_ok_and(|n| n > 0)
@@ -534,22 +534,24 @@ pub fn restore_steps(home: Option<&str>) -> Result<Vec<String>, SmError> {
             format!("{db} looks damaged and no backup in {bdir} passes quick_check")
         }]);
     };
-    let (q, aside) = (|p: &PyPath| shlex_quote(p.as_str()), h.join("damaged"));
+    let aside = h.join("damaged");
+    let q = |s: &str| shlex_quote(s);
     // name the item rule only when it passed over a newer empty copy
     let which = if good.first() == Some(&backup) {
         "the newest backup that passes quick_check"
     } else {
         "the newest backup that passes quick_check and holds items"
     };
+    let backup_str = backup.to_string_lossy();
     Ok(vec![
-        format!("{db} looks damaged; to restore {which}, {backup}:"),
+        format!("{db} looks damaged; to restore {which}, {backup_str}:"),
         format!(
             "  1. mkdir -p {} && mv {}/memory.db* {}/",
-            q(&aside),
-            q(&h),
-            q(&aside)
+            q(aside.as_str()),
+            q(h.as_str()),
+            q(aside.as_str())
         ),
-        format!("  2. cp {} {}", q(backup), q(&db)),
+        format!("  2. cp {} {}", q(&backup_str), q(db.as_str())),
     ])
 }
 

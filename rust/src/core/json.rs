@@ -2,10 +2,8 @@
 //! value helpers for importers and logs.
 
 use std::borrow::Cow;
-use std::io;
 
-use serde::Serialize;
-use serde_json::{Serializer, Value};
+use serde_json::Value;
 
 use crate::core::text::{format_float, quote_str};
 use crate::error::{Base, SmError};
@@ -253,44 +251,11 @@ pub fn encode_json_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
 }
 
-struct SpacedFormatter;
-
-impl serde_json::ser::Formatter for SpacedFormatter {
-    fn begin_array_value<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
-}
-
 /// Serialize a `serde_json::Value` to one-line UTF-8 JSON with `", "` and `": "` separators.
 pub fn dumps_spaced(v: &Value) -> String {
-    let mut buf = Vec::new();
-    let mut ser = Serializer::with_formatter(&mut buf, SpacedFormatter);
-    v.serialize(&mut ser).expect("serde_json::Value serializes");
-    String::from_utf8(buf).expect("serde_json emits valid UTF-8")
+    let mut out = String::new();
+    write_value_custom(v, false, false, &mut out);
+    out
 }
 
 fn write_value_custom(v: &Value, ensure_ascii: bool, sort_keys: bool, out: &mut String) {

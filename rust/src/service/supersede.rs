@@ -1,6 +1,5 @@
-use crate::config::get_db_path;
+use crate::config::db_path_for;
 use crate::error::SmError;
-use crate::py::str::strip;
 use crate::store::connect::connect;
 use crate::store::items::supersede_item;
 
@@ -10,7 +9,7 @@ pub fn run_supersede(
     new_id: &str,
     home: Option<&str>,
 ) -> Result<(String, String), SmError> {
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
-    supersede_item(&conn, strip(old_id), strip(new_id))?;
-    Ok((strip(old_id).to_string(), strip(new_id).to_string()))
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
+    supersede_item(&conn, old_id.trim(), new_id.trim())?;
+    Ok((old_id.trim().to_string(), new_id.trim().to_string()))
 }

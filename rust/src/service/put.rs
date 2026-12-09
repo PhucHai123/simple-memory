@@ -1,10 +1,10 @@
-use crate::config::{aliases, get_db_path, load_config, resolve_repo, roots};
+use crate::config::{aliases_val, db_path_for, load_config_value, resolve_repo, roots_val};
 use crate::core::item::{Item, new_item_id, validate_as_of};
 use crate::core::redact::redact_text;
 use crate::core::refs::{RefsArg, item_refs, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
+use crate::core::text::{char_slice, splitlines};
 use crate::error::SmError;
-use crate::py::str::{slice, splitlines, strip};
 use crate::store::connect::connect;
 use crate::store::items::{content_hash_checked, put_item};
 
@@ -46,7 +46,7 @@ impl Default for PutArgs<'_> {
 
 /// `run_put(body, ...)`: (id, created); a body the repo already holds gives that item's id.
 pub fn run_put(body: &str, a: &PutArgs) -> Result<(String, bool), SmError> {
-    let clean_body = strip(body);
+    let clean_body = body.trim();
     if clean_body.is_empty() {
         return Err(SmError::value("Item body cannot be empty"));
     }
@@ -58,24 +58,24 @@ pub fn run_put(body: &str, a: &PutArgs) -> Result<(String, bool), SmError> {
         validate_as_of(Some(a.as_of), false, false)?
     };
 
-    let cfg = load_config(a.home)?;
-    let resolved_repo = if strip(a.repo).is_empty() {
-        resolve_repo(a.cwd, &aliases(&cfg), &roots(&cfg)?)?
+    let cfg = load_config_value(a.home)?;
+    let resolved_repo = if a.repo.trim().is_empty() {
+        resolve_repo(a.cwd, &aliases_val(&cfg), &roots_val(&cfg)?)?
     } else {
-        strip(a.repo).to_string()
+        a.repo.trim().to_string()
     };
     // Check stand-in surrogate bytes on the raw body before redacting or connecting.
     let _ = content_hash_checked(clean_body)?;
     let redacted_body = redact_text(clean_body, None, None);
-    let redacted_evidence = redact_text(strip(a.evidence), None, None);
-    let resolved_title = if strip(a.title).is_empty() {
+    let redacted_evidence = redact_text(a.evidence.trim(), None, None);
+    let resolved_title = if a.title.trim().is_empty() {
         let first = splitlines(&redacted_body, false)
             .first()
             .copied()
             .unwrap_or("");
-        slice(first, None, Some(120)).to_string()
+        char_slice(first, None, Some(120)).to_string()
     } else {
-        redact_text(strip(a.title), None, None)
+        redact_text(a.title.trim(), None, None)
     };
     let resolved_refs = item_refs(a.refs, &resolved_title, &redacted_body, &redacted_evidence);
     let sup_list = split_refs(Some(&a.supersedes));
@@ -84,8 +84,8 @@ pub fn run_put(body: &str, a: &PutArgs) -> Result<(String, bool), SmError> {
     let content_hash = content_hash_checked(&redacted_body)?;
     let item = Item {
         refs: resolved_refs,
-        tags: strip(a.tags).into(),
-        source: strip(a.source).into(),
+        tags: a.tags.trim().into(),
+        source: a.source.trim().into(),
         evidence: redacted_evidence,
         as_of: resolved_as_of,
         content_hash,
@@ -101,7 +101,7 @@ pub fn run_put(body: &str, a: &PutArgs) -> Result<(String, bool), SmError> {
     }
     .post_init();
 
-    let conn = connect(get_db_path(a.home)?.as_str(), None)?;
+    let conn = connect(&db_path_for(a.home)?.to_string_lossy(), None)?;
     put_item(&conn, &item, Some(&sup_list))
 }
 

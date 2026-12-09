@@ -1,6 +1,5 @@
-use crate::config::get_db_path;
+use crate::config::db_path_for;
 use crate::error::SmError;
-use crate::py::str::strip;
 use crate::store::connect::connect;
 use crate::store::items::{bind_text, retire_item_with_reason};
 
@@ -10,7 +9,7 @@ pub fn run_retire(
     reason: &str,
     home: Option<&str>,
 ) -> Result<(String, String), SmError> {
-    bind_text(strip(item_id))?;
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
+    bind_text(item_id.trim())?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
     retire_item_with_reason(&conn, item_id, reason)
 }

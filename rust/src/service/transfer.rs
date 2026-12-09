@@ -1,13 +1,12 @@
-use indexmap::IndexMap;
+use serde_json::Value;
 
-use crate::config::{aliases, get_db_path, load_config, resolve_repo, roots};
+use crate::config::{aliases_val, db_path_for, load_config_value, resolve_repo, roots_val};
 use crate::core::item::Item;
+use crate::core::json::{dumps_spaced, loads_strict};
+use crate::core::path::{expand_tilde, read_text_strict};
+use crate::core::text::quote_str;
 use crate::error::SmError;
-use crate::py::io::{Out, repr};
-use crate::py::json::{Opts, dumps_value, loads};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::strip;
-use crate::py::value::PyValue;
+use crate::py::io::Out;
 use crate::store::connect::{connect, execute};
 use crate::store::items::{ITEM_COLUMNS, content_hash_checked};
 use crate::store::transfer::{ImportResult, export_items, import_items};
@@ -53,27 +52,23 @@ pub fn run_export(
     home: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<usize, SmError> {
-    if !strip(repo).is_empty() && all_repos {
+    if !repo.trim().is_empty() && all_repos {
         return Err(SmError::value("--repo and --all exclude each other"));
     }
-    let cfg = load_config(home)?;
-    let scope = if !strip(repo).is_empty() {
-        Some(strip(repo).to_string())
+    let cfg = load_config_value(home)?;
+    let scope = if !repo.trim().is_empty() {
+        Some(repo.trim().to_string())
     } else if all_repos {
         None
     } else {
-        Some(resolve_repo(cwd, &aliases(&cfg), &roots(&cfg)?)?)
+        Some(resolve_repo(cwd, &aliases_val(&cfg), &roots_val(&cfg)?)?)
     };
     let items = {
-        let conn = connect(get_db_path(home)?.as_str(), None)?;
+        let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
         export_items(&conn, scope.as_deref(), include_history)?
     };
-    let opts = Opts {
-        ensure_ascii: false,
-        ..Opts::default()
-    };
     for it in &items {
-        out.write(&(dumps_value(&item_json(it), &opts) + "\n"))?;
+        out.write(&(dumps_spaced(&item_json(it)) + "\n"))?;
     }
     if items.is_empty() {
         out.eprint(&match &scope {
@@ -86,32 +81,20 @@ pub fn run_export(
 
 /// One export line back to an Item, with its checks.
 pub fn parse_line(line: &str, lineno: usize) -> Result<Item, SmError> {
-    let row = loads(line).map_err(|e| {
+    let row = loads_strict(line).map_err(|e| {
         if e.class == "JSONDecodeError" {
-            // exc.msg: the message without its `: line L column C (char P)` suffix
-            let msg = e
-                .msg
-                .rfind(": line ")
-                .map_or(e.msg.as_str(), |i| &e.msg[..i]);
-            SmError::value(format!("line {lineno}: not JSON: {msg}"))
+            SmError::value(format!("line {lineno}: not JSON: {}", e.msg))
         } else {
             e
         }
     })?;
-    let PyValue::Dict(pairs) = row else {
+    let Value::Object(obj) = row else {
         return Err(SmError::type_(format!("line {lineno}: not a JSON object")));
     };
-    // json.loads keeps a repeated key's first position and its last value, as dict does.
-    let mut obj: IndexMap<String, PyValue> = IndexMap::new();
-    for (k, v) in pairs {
-        if let PyValue::Str(k) = k {
-            obj.insert(k, v);
-        }
-    }
     let missing: Vec<String> = ITEM_COLUMNS
         .iter()
         .filter(|c| !obj.contains_key(**c))
-        .map(|c| repr(c))
+        .map(|c| quote_str(c))
         .collect();
     let mut extra: Vec<&String> = obj
         .keys()
@@ -119,7 +102,7 @@ pub fn parse_line(line: &str, lineno: usize) -> Result<Item, SmError> {
         .collect();
     extra.sort();
     if !missing.is_empty() || !extra.is_empty() {
-        let extra: Vec<String> = extra.iter().map(|k| repr(k)).collect();
+        let extra: Vec<String> = extra.iter().map(|k| quote_str(k)).collect();
         return Err(SmError::value(format!(
             "line {lineno}: missing keys [{}], unknown keys [{}]",
             missing.join(", "),
@@ -128,34 +111,28 @@ pub fn parse_line(line: &str, lineno: usize) -> Result<Item, SmError> {
     }
     for c in ITEM_COLUMNS {
         let v = &obj[c];
-        if !(matches!(v, PyValue::Str(_)) || (c == "superseded_by" && *v == PyValue::None)) {
+        if !(v.is_string() || (c == "superseded_by" && v.is_null())) {
             return Err(SmError::type_(format!(
                 "line {lineno}: {c} must be a string"
             )));
         }
     }
-    let s = |c: &str| match &obj[c] {
-        PyValue::Str(s) => s.clone(),
-        _ => String::new(),
-    };
-    let superseded_by = match &obj["superseded_by"] {
-        PyValue::Str(s) => Some(s.clone()),
-        _ => None,
-    };
-    if strip(&s("id")).is_empty() {
+    let s = |c: &str| obj[c].as_str().unwrap_or("").to_string();
+    let superseded_by = obj["superseded_by"].as_str().map(String::from);
+    if s("id").trim().is_empty() {
         return Err(SmError::value(format!("line {lineno}: id is empty")));
     }
     let status = s("status");
     if !STATUSES.contains(&status.as_str()) {
         return Err(SmError::value(format!(
             "line {lineno}: status {} is not active or superseded",
-            repr(&status)
+            quote_str(&status)
         )));
     }
     if let (true, Some(sb)) = (status == "active", &superseded_by) {
         return Err(SmError::value(format!(
             "line {lineno}: status active has superseded_by {}",
-            repr(sb)
+            quote_str(sb)
         )));
     }
     if s("content_hash") != content_hash_checked(&s("body"))? {
@@ -197,15 +174,15 @@ pub fn run_import_jsonl(
     dry_run: bool,
     home: Option<&str>,
 ) -> Result<JsonlResult, SmError> {
-    let text = PyPath::new(path).expanduser()?.read_text(Errors::Strict)?;
+    let text = read_text_strict(&expand_tilde(path)?)?;
     // split on newline only: str.splitlines also splits on U+2028, which json.dumps leaves in a string
     let mut items = Vec::new();
     for (n, line) in text.split('\n').enumerate() {
-        if !strip(line).is_empty() {
+        if !line.trim().is_empty() {
             items.push(parse_line(line, n + 1)?);
         }
     }
-    let conn = connect(get_db_path(home)?.as_str(), None)?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
     if dry_run {
         // import_items then joins this transaction and does not commit; closing rolls it back
         execute(&conn, "BEGIN IMMEDIATE").map_err(|e| SmError::sqlite(&e))?;
@@ -234,7 +211,7 @@ mod tests {
     }
 
     fn db(home: &str) -> rusqlite::Connection {
-        connect(get_db_path(Some(home)).unwrap().as_str(), None).unwrap()
+        connect(&db_path_for(Some(home)).unwrap().to_string_lossy(), None).unwrap()
     }
 
     fn put(home: &str, id: &str, body: &str, repo: &str, f: impl FnOnce(&mut Item)) {
