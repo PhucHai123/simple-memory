@@ -1,57 +1,78 @@
 //! The home folder, config.toml with its defaults and notes,
-//! `config_toml` (byte-identical to Python's), and the repo a cwd or project folder names.
+//! `config_toml`, and the repo a cwd or project folder names.
 //!
-//! TOML goes through `crate::py::toml`, a port of Python 3.15.1's tomllib, so values and the
-//! TOMLDecodeError text match Python's.
+//! TOML goes through the `toml` crate (`preserve_order`).
 
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 
+use crate::core::json::encode_json_str;
+use crate::core::path::{expand_tilde, file_name_str, normalize_path, resolve_path};
 use crate::core::refs::{RepoRoots, key_marker, key_segment, root_tail};
+use crate::core::text::{format_float, quote_str};
 use crate::error::{Base, SmError};
-use crate::py::path::{Errors, PyPath};
+// Edge types kept for Stream C callers (`cli/*`) until the delete step removes them.
+use crate::py::path::PyPath;
 use crate::py::value::PyValue;
-use crate::sources::{dict, s, value_get as get};
 
-/// `get_home(home)`: `home`, else `$SIMPLE_MEMORY_HOME` when set and not empty, else
-/// `~/.simple-memory`, each through `expanduser`.
-pub fn get_home(home: Option<&str>) -> Result<PyPath, SmError> {
+/// Native `home` directory: `home`, else `$SIMPLE_MEMORY_HOME` when non-empty, else `~/.simple-memory`.
+pub fn home_dir_for(home: Option<&str>) -> Result<PathBuf, SmError> {
     if let Some(h) = home {
-        return PyPath::new(h).expanduser();
+        return expand_tilde(h);
     }
     if let Some(env) = std::env::var_os("SIMPLE_MEMORY_HOME").filter(|v| !v.is_empty()) {
-        return PyPath::new(&crate::py::io::decode_argv(&env)).expanduser();
+        return expand_tilde(&env.to_string_lossy());
     }
-    PyPath::new("~/.simple-memory").expanduser()
+    expand_tilde("~/.simple-memory")
 }
 
-/// `get_db_path(home)`: `<home>/memory.db`.
+/// Native `<home>/memory.db` path.
+pub fn db_path_for(home: Option<&str>) -> Result<PathBuf, SmError> {
+    Ok(home_dir_for(home)?.join("memory.db"))
+}
+
+/// Edge wrapper for `cli/*`: `get_home(home)` returning `PyPath`.
+pub fn get_home(home: Option<&str>) -> Result<PyPath, SmError> {
+    Ok(PyPath::new(&home_dir_for(home)?.to_string_lossy()))
+}
+
+/// Edge wrapper for `cli/*`: `get_db_path(home)` returning `PyPath`.
 pub fn get_db_path(home: Option<&str>) -> Result<PyPath, SmError> {
-    Ok(get_home(home)?.join("memory.db"))
+    Ok(PyPath::new(&db_path_for(home)?.to_string_lossy()))
 }
 
-fn float(x: f64) -> PyValue {
-    PyValue::Float(x)
+fn tbl(pairs: Vec<(&str, toml::Value)>) -> toml::Value {
+    let mut m = toml::Table::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    toml::Value::Table(m)
 }
 
-/// `DEFAULTS`: every key `load_config` knows, with its default, in Python's order.
-pub fn defaults() -> PyValue {
-    let int = PyValue::int;
-    let empty = || PyValue::Dict(Vec::new());
-    dict(vec![
-        ("repos", dict(vec![("roots", PyValue::List(vec![]))])),
+fn tstr(v: &str) -> toml::Value {
+    toml::Value::String(v.to_string())
+}
+
+/// `DEFAULTS` as a native `toml::Value::Table` in canonical section/key order.
+pub fn defaults_value() -> toml::Value {
+    let int = toml::Value::Integer;
+    let float = toml::Value::Float;
+    let empty = || toml::Value::Table(toml::Table::new());
+    tbl(vec![
+        ("repos", tbl(vec![("roots", toml::Value::Array(vec![]))])),
         ("repo_aliases", empty()),
         (
             "prompt_hook",
-            dict(vec![
-                ("enabled", PyValue::Bool(true)),
-                ("model", s("haiku")),
+            tbl(vec![
+                ("enabled", toml::Value::Boolean(true)),
+                ("model", tstr("haiku")),
                 ("timeout", float(8.0)),
                 ("limit", int(4)),
-                ("claude_bin", s("")),
-                ("extra_stopwords", PyValue::List(vec![])),
+                ("claude_bin", tstr("")),
+                ("extra_stopwords", toml::Value::Array(vec![])),
                 ("min_idf", float(3.0)),
                 ("local_min_idf", float(crate::service::query::LOCAL_TAU)),
                 ("projects", empty()),
@@ -59,48 +80,48 @@ pub fn defaults() -> PyValue {
         ),
         (
             "catch_up",
-            dict(vec![
-                ("enabled", PyValue::Bool(true)),
+            tbl(vec![
+                ("enabled", toml::Value::Boolean(true)),
                 ("interval_minutes", int(10)),
             ]),
         ),
         (
             "upkeep",
-            dict(vec![
-                ("tasklog_roots", PyValue::List(vec![])),
-                ("handoff_dirs", PyValue::List(vec![])),
+            tbl(vec![
+                ("tasklog_roots", toml::Value::Array(vec![])),
+                ("handoff_dirs", toml::Value::Array(vec![])),
             ]),
         ),
         (
             "capture",
-            dict(vec![
-                ("enabled", PyValue::Bool(true)),
-                ("root", s("~/.claude/projects")),
-                ("agy_root", s("~/.gemini/antigravity-cli/brain")),
+            tbl(vec![
+                ("enabled", toml::Value::Boolean(true)),
+                ("root", tstr("~/.claude/projects")),
+                ("agy_root", tstr("~/.gemini/antigravity-cli/brain")),
                 ("idle_minutes", int(60)),
                 ("since_days", int(14)),
                 ("min_prompts", int(5)),
                 ("max_per_run", int(5)),
-                ("model", s("haiku")),
+                ("model", tstr("haiku")),
                 ("timeout", float(120.0)),
                 ("dialogue_chars", int(30000)),
             ]),
         ),
         (
             "automemory",
-            dict(vec![
-                ("enabled", PyValue::Bool(true)),
-                ("root", s("~/.claude/projects")),
+            tbl(vec![
+                ("enabled", toml::Value::Boolean(true)),
+                ("root", tstr("~/.claude/projects")),
             ]),
         ),
         (
             "query",
-            dict(vec![(
+            tbl(vec![(
                 "default_bias",
-                PyValue::List(
+                toml::Value::Array(
                     crate::core::rank::DEFAULT_BIAS
                         .iter()
-                        .map(|v| s(v))
+                        .map(|v| tstr(v))
                         .collect(),
                 ),
             )]),
@@ -108,9 +129,139 @@ pub fn defaults() -> PyValue {
         ("scopes", empty()),
         (
             "backup",
-            dict(vec![("interval_hours", int(24)), ("keep", int(7))]),
+            tbl(vec![("interval_hours", int(24)), ("keep", int(7))]),
         ),
     ])
+}
+
+/// Convert a `toml::Value` to `PyValue` at the Stream C edge.
+pub(crate) fn toml_to_py(v: &toml::Value) -> PyValue {
+    match v {
+        toml::Value::String(s) => PyValue::Str(s.clone()),
+        toml::Value::Integer(i) => PyValue::int(*i),
+        toml::Value::Float(f) => PyValue::Float(*f),
+        toml::Value::Boolean(b) => PyValue::Bool(*b),
+        toml::Value::Datetime(dt) => {
+            use crate::py::value::{Date, DateTime, Time};
+            let to_date = |d: toml::value::Date| Date {
+                year: i32::from(d.year),
+                month: u32::from(d.month),
+                day: u32::from(d.day),
+            };
+            match (dt.date, dt.time, dt.offset) {
+                (Some(d), Some(t), off) => {
+                    let tz = off.map(|o| match o {
+                        toml::value::Offset::Z => 0,
+                        toml::value::Offset::Custom { minutes } => i32::from(minutes) * 60,
+                    });
+                    PyValue::DateTime(DateTime {
+                        date: to_date(d),
+                        hour: u32::from(t.hour),
+                        minute: u32::from(t.minute),
+                        second: u32::from(t.second.unwrap_or(0)),
+                        microsecond: t.nanosecond.unwrap_or(0) / 1000,
+                        tz,
+                    })
+                }
+                (Some(d), None, _) => PyValue::Date(to_date(d)),
+                (None, Some(t), _) => PyValue::Time(Time {
+                    hour: u32::from(t.hour),
+                    minute: u32::from(t.minute),
+                    second: u32::from(t.second.unwrap_or(0)),
+                    microsecond: t.nanosecond.unwrap_or(0) / 1000,
+                }),
+                (None, None, _) => PyValue::Str(dt.to_string()),
+            }
+        }
+        toml::Value::Array(items) => PyValue::List(items.iter().map(toml_to_py).collect()),
+        toml::Value::Table(map) => PyValue::Dict(
+            map.iter()
+                .map(|(k, val)| (PyValue::Str(k.clone()), toml_to_py(val)))
+                .collect(),
+        ),
+    }
+}
+
+/// Convert a `PyValue` back to `toml::Value` at the Stream C edge.
+pub(crate) fn py_to_toml(v: &PyValue) -> Result<toml::Value, SmError> {
+    match v {
+        PyValue::Bool(b) => Ok(toml::Value::Boolean(*b)),
+        PyValue::Int(s) => s
+            .parse::<i64>()
+            .map(toml::Value::Integer)
+            .map_err(|_| SmError::value(format!("integer {s} out of TOML i64 range"))),
+        PyValue::Float(f) => Ok(toml::Value::Float(*f)),
+        PyValue::Str(s) => Ok(toml::Value::String(s.clone())),
+        PyValue::List(items) => Ok(toml::Value::Array(
+            items
+                .iter()
+                .map(py_to_toml)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        PyValue::Dict(pairs) => {
+            let mut m = toml::Table::new();
+            for (k, val) in pairs {
+                let PyValue::Str(ks) = k else {
+                    return Err(SmError::type_(format!(
+                        "expected string or bytes-like object, got '{}'",
+                        k.tp_name()
+                    )));
+                };
+                m.insert(ks.clone(), py_to_toml(val)?);
+            }
+            Ok(toml::Value::Table(m))
+        }
+        PyValue::Date(d) => Ok(toml::Value::Datetime(toml::value::Datetime {
+            date: Some(toml::value::Date {
+                year: d.year as u16,
+                month: d.month as u8,
+                day: d.day as u8,
+            }),
+            time: None,
+            offset: None,
+        })),
+        PyValue::Time(t) => Ok(toml::Value::Datetime(toml::value::Datetime {
+            date: None,
+            time: Some(toml::value::Time {
+                hour: t.hour as u8,
+                minute: t.minute as u8,
+                second: Some(t.second as u8),
+                nanosecond: Some(t.microsecond * 1000),
+            }),
+            offset: None,
+        })),
+        PyValue::DateTime(dt) => Ok(toml::Value::Datetime(toml::value::Datetime {
+            date: Some(toml::value::Date {
+                year: dt.date.year as u16,
+                month: dt.date.month as u8,
+                day: dt.date.day as u8,
+            }),
+            time: Some(toml::value::Time {
+                hour: dt.hour as u8,
+                minute: dt.minute as u8,
+                second: Some(dt.second as u8),
+                nanosecond: Some(dt.microsecond * 1000),
+            }),
+            offset: dt.tz.map(|s| {
+                if s == 0 {
+                    toml::value::Offset::Z
+                } else {
+                    toml::value::Offset::Custom {
+                        minutes: (s / 60) as i16,
+                    }
+                }
+            }),
+        })),
+        other => Err(SmError::type_(format!(
+            "config value {} has no TOML form here",
+            other.py_repr()
+        ))),
+    }
+}
+
+/// `DEFAULTS`: every key `load_config` knows, with its default, in canonical order.
+pub fn defaults() -> PyValue {
+    toml_to_py(&defaults_value())
 }
 
 /// `NOTES`: the one-line note `config_toml(commented=True)` writes above a section or key.
@@ -193,73 +344,98 @@ fn note(key: &str) -> Option<&'static str> {
 
 // ---------------------------------------------------------------- TOML
 
-/// `tomllib.loads(text)` as a dict (`crate::py::toml`, a port of tomllib).
+fn toml_decode_error(text: &str, err: &toml::de::Error, path: Option<&Path>) -> SmError {
+    let what = err.message();
+    let at = match err.span() {
+        Some(span) if span.start < text.len() => {
+            let prefix = &text[..span.start];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = match prefix.rfind('\n') {
+                Some(nl) => prefix[nl + 1..].chars().count() + 1,
+                None => prefix.chars().count() + 1,
+            };
+            format!("line {line}, column {col}")
+        }
+        _ => "the end of the file".to_string(),
+    };
+    let msg = match path {
+        Some(p) => format!(
+            "{}: {at}: {what}; fix the line, then run sm config",
+            p.display()
+        ),
+        None => format!("{what} (at {at})"),
+    };
+    SmError::new(Base::Value, "TOMLDecodeError", msg)
+}
+
+/// Parse TOML text as a `toml::Value::Table` using the `toml` crate.
+pub fn toml_loads_value(text: &str) -> Result<toml::Value, SmError> {
+    toml::from_str::<toml::Table>(text)
+        .map(toml::Value::Table)
+        .map_err(|e| toml_decode_error(text, &e, None))
+}
+
 pub fn toml_loads(text: &str) -> Result<PyValue, SmError> {
-    crate::py::toml::loads(text)
+    toml_loads_value(text).map(|v| toml_to_py(&v))
 }
 
 /// The path of a home's config.toml and the tables it holds, or None when there is no file. A file
 /// that does not parse is an error that names the file, the place and the next step.
-fn read_config(home: Option<&str>) -> Result<Option<(PyPath, PyValue)>, SmError> {
-    let path = get_home(home)?.join("config.toml");
+fn read_config(home: Option<&str>) -> Result<Option<(PathBuf, toml::Value)>, SmError> {
+    let path = home_dir_for(home)?.join("config.toml");
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = toml_loads(&path.read_text(Errors::Strict)?).map_err(|e| {
-        // A TOMLDecodeError's text is `<problem> (at line L, column C)` or `(at end of document)`.
-        let Some((what, at)) = e.msg.strip_suffix(')').and_then(|m| m.rsplit_once(" (at ")) else {
-            return e;
-        };
-        let at = if at == "end of document" {
-            "the end of the file"
-        } else {
-            at
-        };
-        let msg = format!("{path}: {at}: {what}; fix the line, then run sm config");
-        SmError::new(e.base, e.class.clone(), msg)
-    })?;
+    let text = crate::core::path::read_text_strict(&path)?;
+    let raw = toml::from_str::<toml::Table>(&text)
+        .map(toml::Value::Table)
+        .map_err(|e| toml_decode_error(&text, &e, Some(&path)))?;
     Ok(Some((path, raw)))
 }
 
-/// `load_config(home)`: DEFAULTS, each section updated by the file's table of that name (a key
-/// the file sets keeps the default's place; a new key goes last). Other sections are dropped. A
-/// key whose default is a list reads a string as a list of that one string (`[query] default_bias`
-/// keeps the comma-separated string it has always taken) and refuses any other value.
-pub fn load_config(home: Option<&str>) -> Result<PyValue, SmError> {
-    let mut default = defaults();
+/// Native `load_config`: `defaults_value()`, each section updated by the file's table of that name.
+pub fn load_config_value(home: Option<&str>) -> Result<toml::Value, SmError> {
+    let mut default = defaults_value();
     let Some((cfg_path, raw)) = read_config(home)? else {
         return Ok(default);
     };
-    if let PyValue::Dict(sections) = &mut default {
-        for (key, section) in sections.iter_mut() {
-            let PyValue::Str(name) = key else { continue };
-            let (Some(PyValue::Dict(over)), PyValue::Dict(base)) = (get(&raw, name), section)
+    if let toml::Value::Table(sections) = &mut default {
+        for (name, section) in sections.iter_mut() {
+            let (Some(toml::Value::Table(over)), toml::Value::Table(base)) =
+                (raw.get(name), section)
             else {
                 continue;
             };
             for (k, v) in over {
-                match base.iter_mut().find(|(bk, _)| bk.key_eq(k)) {
-                    Some((_, slot @ PyValue::List(_)))
-                        if matches!(v, PyValue::Str(_))
-                            && !(name == "query" && k.key_eq(&s("default_bias"))) =>
+                match base.get_mut(k) {
+                    Some(slot @ toml::Value::Array(_))
+                        if matches!(v, toml::Value::String(_))
+                            && !(name == "query" && k == "default_bias") =>
                     {
-                        *slot = PyValue::List(vec![v.clone()]);
+                        *slot = toml::Value::Array(vec![v.clone()]);
                     }
-                    Some((_, PyValue::List(_)))
-                        if !matches!(v, PyValue::List(_) | PyValue::Str(_)) =>
+                    Some(toml::Value::Array(_))
+                        if !matches!(v, toml::Value::Array(_) | toml::Value::String(_)) =>
                     {
                         return Err(SmError::value(format!(
-                            "{cfg_path}: {name}.{} must be a list, for example []",
-                            k.py_str()
+                            "{}: {name}.{k} must be a list, for example []",
+                            cfg_path.display()
                         )));
                     }
-                    Some(slot) => slot.1 = v.clone(),
-                    None => base.push((k.clone(), v.clone())),
+                    Some(slot) => *slot = v.clone(),
+                    None => {
+                        base.insert(k.clone(), v.clone());
+                    }
                 }
             }
         }
     }
     Ok(default)
+}
+
+/// Edge wrapper for `cli/*`: `load_config(home)` returning `PyValue`.
+pub fn load_config(home: Option<&str>) -> Result<PyValue, SmError> {
+    load_config_value(home).map(|v| toml_to_py(&v))
 }
 
 /// One warning line per section or key config.toml sets that DEFAULTS does not name, and per
@@ -270,31 +446,42 @@ pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
         return Ok(Vec::new());
     };
     let mut found = Vec::new();
-    unknown_in(&raw, &defaults(), "", &mut found);
+    unknown_in(&raw, &defaults_value(), "", &mut found);
     let mut lines: Vec<String> = found
         .into_iter()
-        .map(|what| format!("warning: {path}: unknown {what}; sm config prints the keys in effect"))
+        .map(|what| {
+            format!(
+                "warning: {}: unknown {what}; sm config prints the keys in effect",
+                path.display()
+            )
+        })
         .collect();
-    let words = match get(&raw, "query").and_then(|q| get(q, "default_bias")) {
-        Some(PyValue::Str(v)) => v.split(',').map(|w| s(w.trim())).collect(),
-        Some(PyValue::List(items)) => items.clone(),
+    let words = match raw.get("query").and_then(|q| q.get("default_bias")) {
+        Some(toml::Value::String(v)) => v.split(',').map(|w| tstr(w.trim())).collect(),
+        Some(toml::Value::Array(items)) => items.clone(),
         _ => Vec::new(),
     };
+    let raw_py = toml_to_py(&raw);
     for word in words {
         let bias = match &word {
-            PyValue::Str(w) => crate::core::rank::parse_bias(w).ok(),
+            toml::Value::String(w) => crate::core::rank::parse_bias(w).ok(),
             _ => None,
         };
         match bias {
             // A scope word must name a [scopes] path, as a query resolves it.
             Some(b) => {
-                if let Err(e) = crate::service::query::resolve_scope_biases(&raw, &b, &[]) {
-                    lines.push(format!("warning: {path}: query.default_bias: {}", e.msg));
+                if let Err(e) = crate::service::query::resolve_scope_biases(&raw_py, &b, &[]) {
+                    lines.push(format!(
+                        "warning: {}: query.default_bias: {}",
+                        path.display(),
+                        e.msg
+                    ));
                 }
             }
             None => lines.push(format!(
-                "warning: {path}: query.default_bias: {} is not a bias; use {}, or scope:<path>",
-                toml_value(&word).unwrap_or_else(|_| word.py_str()),
+                "warning: {}: query.default_bias: {} is not a bias; use {}, or scope:<path>",
+                path.display(),
+                toml_value_str(&word).unwrap_or_else(|_| word.to_string()),
                 crate::core::rank::bias_values().join(", ")
             )),
         }
@@ -302,18 +489,18 @@ pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
     Ok(lines)
 }
 
-fn unknown_in(set: &PyValue, known: &PyValue, prefix: &str, found: &mut Vec<String>) {
-    let (PyValue::Dict(set), PyValue::Dict(names)) = (set, known) else {
+fn unknown_in(set: &toml::Value, known: &toml::Value, prefix: &str, found: &mut Vec<String>) {
+    let (toml::Value::Table(set), toml::Value::Table(names)) = (set, known) else {
         return;
     };
     if names.is_empty() {
         return;
     }
     for (k, v) in set {
-        let name = format!("{prefix}{}", k.py_str());
-        match names.iter().find(|(n, _)| n.key_eq(k)) {
-            Some((_, default)) => unknown_in(v, default, &format!("{name}."), found),
-            None if prefix.is_empty() && matches!(v, PyValue::Dict(_)) => {
+        let name = format!("{prefix}{k}");
+        match names.get(k) {
+            Some(default) => unknown_in(v, default, &format!("{name}."), found),
+            None if prefix.is_empty() && matches!(v, toml::Value::Table(_)) => {
                 found.push(format!("section [{name}]"))
             }
             None => found.push(format!("key {name}")),
@@ -335,28 +522,44 @@ pub fn toml_key(key: &str) -> String {
     toml_key_json(key)
 }
 
-/// `_toml_value`: bool, int, float (repr), str (JSON), list; any other value is a TypeError.
-pub fn toml_value(v: &PyValue) -> Result<String, SmError> {
+fn toml_type_name(v: &toml::Value) -> &'static str {
+    match v {
+        toml::Value::String(_) => "str",
+        toml::Value::Integer(_) => "int",
+        toml::Value::Float(_) => "float",
+        toml::Value::Boolean(_) => "bool",
+        toml::Value::Datetime(dt) => match (dt.date, dt.time) {
+            (Some(_), Some(_)) => "datetime",
+            (Some(_), None) => "date",
+            (None, Some(_)) => "time",
+            (None, None) => "datetime",
+        },
+        toml::Value::Array(_) => "list",
+        toml::Value::Table(_) => "dict",
+    }
+}
+
+/// Format a `toml::Value` leaf or list for `config_toml`.
+pub fn toml_value_str(v: &toml::Value) -> Result<String, SmError> {
     Ok(match v {
-        PyValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        PyValue::Int(t) => crate::py::json::int_text(t)?,
-        PyValue::Float(_) => v.py_repr(),
-        PyValue::Str(st) => toml_key_json(st),
-        PyValue::List(items) => {
+        toml::Value::Boolean(b) => if *b { "true" } else { "false" }.to_string(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => format_float(*f),
+        toml::Value::String(st) => toml_key_json(st),
+        toml::Value::Array(items) => {
             format!(
                 "[{}]",
                 items
                     .iter()
-                    .map(toml_value)
+                    .map(toml_value_str)
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ")
             )
         }
         other => {
-            other.str_digits_ok()?;
             return Err(SmError::type_(format!(
                 "config value {} has no TOML form here",
-                other.py_repr()
+                other
             )));
         }
     })
@@ -364,34 +567,22 @@ pub fn toml_value(v: &PyValue) -> Result<String, SmError> {
 
 fn toml_key_json(st: &str) -> String {
     let mut out = String::new();
-    crate::py::json::encode_str(st, false, &mut out);
+    encode_json_str(st, false, &mut out);
     out
 }
 
-fn str_key(k: &PyValue) -> Result<&str, SmError> {
-    match k {
-        PyValue::Str(s) => Ok(s),
-        other => Err(SmError::type_(format!(
-            "expected string or bytes-like object, got '{}'",
-            other.tp_name()
-        ))),
-    }
-}
-
-/// `config_toml(cfg, commented=...)`: one table per section, sub-tables after the section's plain
-/// keys; `commented` writes each key as a comment with its note. Byte-identical to Python's.
-pub fn config_toml(cfg: &PyValue, commented: bool) -> Result<String, SmError> {
-    let PyValue::Dict(sections) = cfg else {
+/// Native `config_toml_value(cfg, commented)`: one table per section, sub-tables after plain keys.
+pub fn config_toml_value(cfg: &toml::Value, commented: bool) -> Result<String, SmError> {
+    let toml::Value::Table(sections) = cfg else {
         return Err(SmError::new(
             Base::Other,
             "AttributeError",
-            format!("'{}' object has no attribute 'items'", cfg.tp_name()),
+            format!("'{}' object has no attribute 'items'", toml_type_name(cfg)),
         ));
     };
     let mut lines: Vec<String> = Vec::new();
     let pre = if commented { "# " } else { "" };
     for (section, values) in sections {
-        let section = str_key(section)?;
         if !lines.is_empty() {
             lines.push(String::new());
         }
@@ -399,40 +590,56 @@ pub fn config_toml(cfg: &PyValue, commented: bool) -> Result<String, SmError> {
             lines.push(format!("# {n}"));
         }
         lines.push(format!("[{}]", toml_key(section)));
-        let PyValue::Dict(items) = values else {
+        let toml::Value::Table(items) = values else {
             return Err(SmError::new(
                 Base::Other,
                 "AttributeError",
-                format!("'{}' object has no attribute 'items'", values.tp_name()),
+                format!(
+                    "'{}' object has no attribute 'items'",
+                    toml_type_name(values)
+                ),
             ));
         };
-        for (key, value) in items.iter().filter(|(_, v)| !matches!(v, PyValue::Dict(_))) {
-            let key = str_key(key)?;
+        for (key, value) in items
+            .iter()
+            .filter(|(_, v)| !matches!(v, toml::Value::Table(_)))
+        {
             if let Some(n) = note(&format!("{section}.{key}")).filter(|_| commented) {
                 lines.push(format!("# {n}"));
             }
-            lines.push(format!("{pre}{} = {}", toml_key(key), toml_value(value)?));
+            lines.push(format!(
+                "{pre}{} = {}",
+                toml_key(key),
+                toml_value_str(value)?
+            ));
         }
         for (key, table) in items {
-            let PyValue::Dict(table) = table else {
+            let toml::Value::Table(table) = table else {
                 continue;
             };
-            let key = str_key(key)?;
             lines.push(String::new());
             if let Some(n) = note(&format!("{section}.{key}")).filter(|_| commented) {
                 lines.push(format!("# {n}"));
             }
             lines.push(format!("[{}.{}]", toml_key(section), toml_key(key)));
             for (k, v) in table {
-                lines.push(format!(
-                    "{pre}{} = {}",
-                    toml_key(str_key(k)?),
-                    toml_value(v)?
-                ));
+                lines.push(format!("{pre}{} = {}", toml_key(k), toml_value_str(v)?));
             }
         }
     }
     Ok(lines.join("\n") + "\n")
+}
+
+/// Edge wrapper for `cli/setup.rs`: `config_toml(&PyValue, commented)`.
+pub fn config_toml(cfg: &PyValue, commented: bool) -> Result<String, SmError> {
+    if !matches!(cfg, PyValue::Dict(_)) {
+        return Err(SmError::new(
+            Base::Other,
+            "AttributeError",
+            format!("'{}' object has no attribute 'items'", cfg.tp_name()),
+        ));
+    }
+    config_toml_value(&py_to_toml(cfg)?, commented)
 }
 
 // ---------------------------------------------------------------- scopes
@@ -445,9 +652,9 @@ pub type Scopes = Vec<(String, Vec<String>)>;
 /// The class of the error `scope_matchers` raises; `sm query` prints its text and exits 2.
 pub const UNKNOWN_SCOPE: &str = "UnknownScope";
 
-/// `[scopes]` of a loaded config; a bad path or value is a ValueError naming the path.
-pub fn scopes(cfg: &PyValue) -> Result<Scopes, SmError> {
-    let Some(PyValue::Dict(pairs)) = get(cfg, "scopes") else {
+/// Native `[scopes]` reader on `toml::Value`.
+pub fn scopes_val(cfg: &toml::Value) -> Result<Scopes, SmError> {
+    let Some(toml::Value::Table(pairs)) = cfg.get("scopes") else {
         return Ok(Vec::new());
     };
     let level_ok = |l: &str| {
@@ -456,29 +663,23 @@ pub fn scopes(cfg: &PyValue) -> Result<Scopes, SmError> {
                 .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
     };
     let mut out = Scopes::new();
-    for (k, v) in pairs {
-        let path = k.py_str();
-        let bad = |what: &str| {
-            SmError::value(format!(
-                "[scopes] path {}: {what}",
-                crate::py::str::repr(&path)
-            ))
-        };
+    for (path, v) in pairs {
+        let bad = |what: &str| SmError::value(format!("[scopes] path {}: {what}", quote_str(path)));
         if !path.split('/').all(level_ok) {
             return Err(bad("each level must match [A-Za-z0-9_.-]+"));
         }
         let matchers = match v {
-            PyValue::List(items) => items
+            toml::Value::Array(items) => items
                 .iter()
                 .map(|m| match m {
-                    PyValue::Str(m) if !m.is_empty() => Some(m.clone()),
+                    toml::Value::String(m) if !m.is_empty() => Some(m.clone()),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>(),
             _ => None,
         }
         .ok_or_else(|| bad("the value must be a list of non-empty strings"))?;
-        out.push((path, matchers));
+        out.push((path.clone(), matchers));
     }
     let keys: Vec<String> = out.iter().map(|(k, _)| k.clone()).collect();
     for key in &keys {
@@ -494,6 +695,11 @@ pub fn scopes(cfg: &PyValue) -> Result<Scopes, SmError> {
     Ok(out)
 }
 
+/// `[scopes]` of a loaded config; a bad path or value is a ValueError naming the path.
+pub fn scopes(cfg: &PyValue) -> Result<Scopes, SmError> {
+    scopes_val(&py_to_toml(cfg)?)
+}
+
 /// The matchers of each path and of every path below it, deduplicated in first-seen order; an
 /// unknown path is an `UNKNOWN_SCOPE` error that lists the known ones, or with no scopes, names
 /// the config.toml and the line to add (`sm init` writes an empty `[scopes]` header, and a second
@@ -507,7 +713,7 @@ pub fn scope_matchers<S: AsRef<str>>(scopes: &Scopes, paths: &[S]) -> Result<Vec
             let msg = if known.is_empty() {
                 format!(
                     "unknown scope: {p}; {} lists no scopes: add {} = [\"repo:<name>\"] under a single [scopes] header (README: Multi-repo scopes and maintenance)",
-                    get_home(None)?.join("config.toml"),
+                    home_dir_for(None)?.join("config.toml").display(),
                     toml_key(p)
                 )
             } else {
@@ -534,13 +740,13 @@ pub fn scope_matchers<S: AsRef<str>>(scopes: &Scopes, paths: &[S]) -> Result<Vec
 /// Repo name -> stored name (`repo_aliases`).
 pub type Aliases = IndexMap<String, String>;
 
-/// `repo_aliases` of a loaded config: its str-to-str pairs.
-pub fn aliases(cfg: &PyValue) -> Aliases {
-    match get(cfg, "repo_aliases") {
-        Some(PyValue::Dict(p)) => p
+/// Native `repo_aliases` reader on `toml::Value`.
+pub fn aliases_val(cfg: &toml::Value) -> Aliases {
+    match cfg.get("repo_aliases") {
+        Some(toml::Value::Table(p)) => p
             .iter()
-            .filter_map(|(k, v)| match (k, v) {
-                (PyValue::Str(k), PyValue::Str(v)) => Some((k.clone(), v.clone())),
+            .filter_map(|(k, v)| match v {
+                toml::Value::String(vs) => Some((k.clone(), vs.clone())),
                 _ => None,
             })
             .collect(),
@@ -548,25 +754,44 @@ pub fn aliases(cfg: &PyValue) -> Aliases {
     }
 }
 
-/// `cfg["repos"]["roots"]`, iterated as `RepoRoots.scan` iterates it (the value is passed
-/// raw): a str gives its chars and a dict its keys; a value that cannot be iterated, or an item
-/// that is not a str, is Python's TypeError (`Path(item)`).
-pub fn roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
-    let repos = get(cfg, "repos").ok_or_else(|| SmError::key("repos"))?;
-    root_strs(get(repos, "roots").ok_or_else(|| SmError::key("roots"))?)
+/// `repo_aliases` of a loaded config: its str-to-str pairs.
+pub fn aliases(cfg: &PyValue) -> Aliases {
+    py_to_toml(cfg).map(|v| aliases_val(&v)).unwrap_or_default()
 }
 
-fn root_strs(raw: &PyValue) -> Result<Vec<String>, SmError> {
-    crate::sources::iterate(raw)?
-        .iter()
-        .map(|item| match item.as_ref() {
-            PyValue::Str(s) => Ok(s.clone()),
-            other => Err(SmError::type_(format!(
-                "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'",
-                crate::py::value::type_name(other)
-            ))),
-        })
-        .collect()
+/// Native `cfg["repos"]["roots"]` reader on `toml::Value`.
+pub fn roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
+    let repos = cfg.get("repos").ok_or_else(|| SmError::key("repos"))?;
+    let raw = repos.get("roots").ok_or_else(|| SmError::key("roots"))?;
+    let not_path = |t: &str| {
+        SmError::type_(format!(
+            "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{t}'"
+        ))
+    };
+    match raw {
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                toml::Value::String(s) => Ok(s.clone()),
+                other => Err(not_path(toml_type_name(other))),
+            })
+            .collect(),
+        toml::Value::String(s) => Ok(s.chars().map(String::from).collect()),
+        toml::Value::Table(m) => Ok(m.keys().cloned().collect()),
+        other => Err(SmError::type_(format!(
+            "'{}' object is not iterable",
+            toml_type_name(other)
+        ))),
+    }
+}
+
+pub fn roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
+    roots_val(&py_to_toml(cfg)?)
+}
+
+/// Native `repo_roots_val(cfg)`.
+pub fn repo_roots_val(cfg: &toml::Value) -> Result<RepoRoots, SmError> {
+    RepoRoots::scan(&roots_val(cfg)?)
 }
 
 /// `repo_roots(cfg)`.
@@ -625,8 +850,15 @@ const GIT_LAST_TRY_S: f64 = 0.1;
 /// deadline, at least GIT_LAST_TRY_S, when that is shorter), text mode; None on any OSError,
 /// timeout or non-zero exit. A run that the time left killed is a TimeoutExpired: the prompt hook
 /// logs it as its budget.
-fn git_common_dir(base: &PyPath, deadline: Option<Instant>) -> Result<Option<String>, SmError> {
-    let argv = ["git", "-C", base.as_str(), "rev-parse", "--git-common-dir"].map(String::from);
+fn git_common_dir(base: &Path, deadline: Option<Instant>) -> Result<Option<String>, SmError> {
+    let base_s = base.to_string_lossy().into_owned();
+    let argv = [
+        "git".to_string(),
+        "-C".to_string(),
+        base_s,
+        "rev-parse".to_string(),
+        "--git-common-dir".to_string(),
+    ];
     let timeout = deadline.map_or(GIT_TIMEOUT_S, |d| {
         d.saturating_duration_since(Instant::now())
             .as_secs_f64()
@@ -648,7 +880,7 @@ fn git_common_dir(base: &PyPath, deadline: Option<Instant>) -> Result<Option<Str
 /// `proc.stdout.strip()` when the run exited 0 and printed something.
 fn common_dir_of(run: Option<(bool, String)>) -> Option<String> {
     let (true, out) = run? else { return None };
-    let text = crate::py::str::strip(&out);
+    let text = out.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
 
@@ -670,15 +902,17 @@ pub fn resolve_repo_until<S: AsRef<str>>(
     deadline: Option<Instant>,
 ) -> Result<String, SmError> {
     let raw_base = match cwd {
-        Some(c) => PyPath::new(c).expanduser()?,
-        None => PyPath::cwd()?,
+        Some(c) => expand_tilde(c)?,
+        None => std::env::current_dir().map_err(|e| SmError::from_io(&e, None))?,
     };
-    let base = raw_base.resolve()?;
+    let base = resolve_path(&raw_base)?;
     let markers = roots
         .iter()
         .map(|r| Ok(key_marker(&root_tail(r.as_ref())?)))
         .collect::<Result<Vec<_>, SmError>>()?;
-    for candidate in [raw_base.as_str(), base.as_str()] {
+    let raw_s = raw_base.to_string_lossy();
+    let base_s = base.to_string_lossy();
+    for candidate in [raw_s.as_ref(), base_s.as_ref()] {
         if markers
             .iter()
             .any(|m| !key_segment(candidate, m).is_empty())
@@ -692,11 +926,20 @@ pub fn resolve_repo_until<S: AsRef<str>>(
     }
     let mut repo_name = String::new();
     if let Some(out) = git_common_dir(&base, deadline)? {
-        let common = base.join(&out).resolve()?;
-        repo_name = if common.name() == ".git" {
-            common.parent().name().to_string()
+        let joined = if out.starts_with('/') {
+            normalize_path(&out)
         } else {
-            common.name().to_string()
+            normalize_path(&format!("{}/{out}", base.to_string_lossy()))
+        };
+        let common = resolve_path(&joined)?;
+        let cname = file_name_str(&common);
+        repo_name = if cname == ".git" {
+            common
+                .parent()
+                .map(|p| file_name_str(p).to_string())
+                .unwrap_or_default()
+        } else {
+            cname.to_string()
         };
     }
     if repo_name.is_empty() {
@@ -717,7 +960,7 @@ mod tests {
 
     #[test]
     fn defaults_round_trip_through_config_toml() {
-        let text = config_toml(&defaults(), false).unwrap();
+        let text = config_toml_value(&defaults_value(), false).unwrap();
         assert!(text.starts_with(
             "[repos]\nroots = []\n\n[repo_aliases]\n\n[prompt_hook]\nenabled = true\n"
         ));
@@ -726,7 +969,7 @@ mod tests {
         ));
         assert!(text.ends_with("[backup]\ninterval_hours = 24\nkeep = 7\n"));
         assert_eq!(
-            config_toml(&toml_loads(&text).unwrap(), false).unwrap(),
+            config_toml_value(&toml_loads_value(&text).unwrap(), false).unwrap(),
             text
         );
     }
@@ -736,8 +979,8 @@ mod tests {
         let h = home_with(
             "[backup]\nzeta = 1\nkeep = 3\nalpha = 2\n[nope]\nx = 1\n[prompt_hook.projects]\nZZ = \"z\"\nAA = \"a\"\n",
         );
-        let cfg = load_config(h.path().to_str()).unwrap();
-        let text = config_toml(&cfg, false).unwrap();
+        let cfg = load_config_value(h.path().to_str()).unwrap();
+        let text = config_toml_value(&cfg, false).unwrap();
         assert!(
             text.ends_with("[backup]\ninterval_hours = 24\nkeep = 3\nzeta = 1\nalpha = 2\n"),
             "{text}"
@@ -755,23 +998,22 @@ mod tests {
         assert_eq!(toml_key("a.b"), "\"a.b\"");
         assert_eq!(toml_key(""), "\"\"");
         assert_eq!(toml_key("ë"), "\"ë\"");
-        assert_eq!(toml_value(&PyValue::Float(1e16)).unwrap(), "1e+16");
-        assert_eq!(
-            toml_value(&PyValue::None).unwrap_err().python_text(),
-            "TypeError: config value None has no TOML form here"
+        assert_eq!(toml_value_str(&toml::Value::Float(1e16)).unwrap(), "1e+16");
+        let tbl_val = toml::Value::Table(toml::Table::new());
+        assert!(
+            toml_value_str(&tbl_val)
+                .unwrap_err()
+                .msg
+                .contains("has no TOML form here")
         );
     }
 
     #[test]
-    fn toml_ints_in_every_radix_and_past_i64() {
-        let v = toml_loads(
-            "a = 0xff\nb = 0o17\nc = 0b101\nd = 99999999999999999999\ne = 0xffffffffffffffffffff\n",
-        )
-        .unwrap();
-        assert_eq!(
-            v.py_repr(),
-            "{'a': 255, 'b': 15, 'c': 5, 'd': 99999999999999999999, 'e': 1208925819614629174706175}"
-        );
+    fn toml_ints_in_every_radix() {
+        let v = toml_loads_value("a = 0xff\nb = 0o17\nc = 0b101\n").unwrap();
+        assert_eq!(v.get("a").and_then(toml::Value::as_integer), Some(255));
+        assert_eq!(v.get("b").and_then(toml::Value::as_integer), Some(15));
+        assert_eq!(v.get("c").and_then(toml::Value::as_integer), Some(5));
     }
 
     // Ported config tests with absolute roots and explicit homes so no test sets
@@ -786,28 +1028,42 @@ mod tests {
     #[test]
     fn owner_snippet_gives_the_effective_config() {
         let h = home_with(&format!("{OWNER_CONFIG}{OWNER_SNIPPET}"));
-        let cfg = load_config(h.path().to_str()).unwrap();
+        let cfg = load_config_value(h.path().to_str()).unwrap();
         assert_eq!(
-            get(&cfg, "repos").unwrap().py_repr(),
-            "{'roots': ['~/Work/Repos']}"
+            cfg.get("repos").and_then(|r| r.get("roots")),
+            Some(&toml::Value::Array(vec![tstr("~/Work/Repos")]))
         );
         assert_eq!(
-            get(&cfg, "repo_aliases").unwrap().py_repr(),
-            "{'anvil-wt': 'anvil'}"
+            cfg.get("repo_aliases")
+                .and_then(|a| a.get("anvil-wt"))
+                .and_then(toml::Value::as_str),
+            Some("anvil")
         );
         // [keyword_aliases] was removed in 0.7.0: load_config drops it as an unknown section
-        assert!(get(&cfg, "keyword_aliases").is_none());
+        assert!(cfg.get("keyword_aliases").is_none());
+        let ph = cfg.get("prompt_hook").unwrap();
+        assert_eq!(ph.get("enabled").and_then(toml::Value::as_bool), Some(true));
+        assert_eq!(ph.get("model").and_then(toml::Value::as_str), Some("haiku"));
+        assert_eq!(ph.get("timeout").and_then(toml::Value::as_float), Some(8.0));
+        assert_eq!(ph.get("limit").and_then(toml::Value::as_integer), Some(4));
         assert_eq!(
-            get(&cfg, "prompt_hook").unwrap().py_repr(),
-            "{'enabled': True, 'model': 'haiku', 'timeout': 8.0, 'limit': 4, 'claude_bin': '', \
-             'extra_stopwords': [], 'min_idf': 3.0, 'local_min_idf': 8.0, 'projects': {'ACME': 'Acme, a repository', 'ops': 'the ops repo'}}"
+            ph.get("projects")
+                .and_then(|p| p.get("ACME"))
+                .and_then(toml::Value::as_str),
+            Some("Acme, a repository")
         );
         assert_eq!(
-            get(&cfg, "upkeep").unwrap().py_repr(),
-            "{'tasklog_roots': ['~/Work/Repos', '~/ops-logs'], 'handoff_dirs': ['~/Work/Repos/anvil/tmp/handoffs']}"
+            cfg.get("upkeep").and_then(|u| u.get("tasklog_roots")),
+            Some(&toml::Value::Array(vec![
+                tstr("~/Work/Repos"),
+                tstr("~/ops-logs"),
+            ]))
         );
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(load_config(empty.path().to_str()).unwrap(), defaults());
+        assert_eq!(
+            load_config_value(empty.path().to_str()).unwrap(),
+            defaults_value()
+        );
     }
 
     #[test]
@@ -962,21 +1218,35 @@ mod tests {
             "ops = \"the ops repo\"\n\"Ünï x\" = \"a \\\" b \\\\ c\"",
         );
         let h = home_with(&format!("{owner}{OWNER_SNIPPET}"));
-        let cfg = load_config(h.path().to_str()).unwrap();
-        assert!(
-            get(get(&cfg, "prompt_hook").unwrap(), "projects")
-                .unwrap()
-                .py_repr()
-                .contains("'Ünï x': 'a \" b \\\\ c'")
-        );
-        assert_eq!(toml_loads(&config_toml(&cfg, false).unwrap()).unwrap(), cfg);
-        let text = config_toml(&defaults(), true).unwrap();
-        let loaded = toml_loads(&text).unwrap();
+        let cfg = load_config_value(h.path().to_str()).unwrap();
         assert_eq!(
-            get(&loaded, "prompt_hook").unwrap().py_repr(),
-            "{'projects': {}}"
+            cfg.get("prompt_hook")
+                .and_then(|p| p.get("projects"))
+                .and_then(|p| p.get("Ünï x"))
+                .and_then(toml::Value::as_str),
+            Some("a \" b \\ c")
         );
-        assert_eq!(get(&loaded, "backup").unwrap().py_repr(), "{}");
+        assert_eq!(
+            toml_loads_value(&config_toml_value(&cfg, false).unwrap()).unwrap(),
+            cfg
+        );
+        let text = config_toml_value(&defaults_value(), true).unwrap();
+        let loaded = toml_loads_value(&text).unwrap();
+        assert_eq!(
+            loaded
+                .get("prompt_hook")
+                .and_then(|p| p.get("projects"))
+                .and_then(toml::Value::as_table)
+                .map(|t| t.len()),
+            Some(0)
+        );
+        assert_eq!(
+            loaded
+                .get("backup")
+                .and_then(toml::Value::as_table)
+                .map(|t| t.len()),
+            Some(0)
+        );
         let uncommented: Vec<&str> = text
             .lines()
             .map(|l| match l.strip_prefix("# ") {
@@ -990,51 +1260,30 @@ mod tests {
                 _ => l,
             })
             .collect();
-        assert_eq!(toml_loads(&uncommented.join("\n")).unwrap(), defaults());
-        let bad = dict(vec![("x", dict(vec![("when", PyValue::None)]))]);
+        assert_eq!(
+            toml_loads_value(&uncommented.join("\n")).unwrap(),
+            defaults_value()
+        );
+        let dt_val = toml_loads_value("t = 07:32\n").unwrap();
         assert!(
-            config_toml(&bad, false)
+            toml_value_str(dt_val.get("t").unwrap())
                 .unwrap_err()
                 .msg
-                .contains("no TOML form")
+                .contains("has no TOML form")
         );
     }
 
     #[test]
-    fn loads_raise_tomllibs_text_and_values_keep_their_python_form() {
-        // Python 3.15.1 probes: tomllib.loads and config._toml_value on the same input.
+    fn invalid_toml_raises_toml_decode_error() {
+        for bad in ["[backup\nkeep = 1\n", "x = 0x\n", "x = [0b]\n"] {
+            assert_eq!(toml_loads_value(bad).unwrap_err().class, "TOMLDecodeError");
+        }
         assert_eq!(
-            toml_loads("\u{feff}[backup]\nkeep = 1\n")
-                .unwrap_err()
-                .python_text(),
-            "TOMLDecodeError: Invalid statement (at line 1, column 1)"
-        );
-        assert_eq!(
-            toml_loads("x = 0x\n").unwrap_err().python_text(),
-            "TOMLDecodeError: Expected newline or end of document after a statement (at line 1, column 6)"
-        );
-        assert_eq!(
-            toml_loads("x = [0b]\n").unwrap_err().python_text(),
-            "TOMLDecodeError: Unclosed array (at line 1, column 7)"
-        );
-        assert_eq!(toml_loads("x = 0x0\n").unwrap().py_repr(), "{'x': 0}");
-        let t = toml_loads("t = 07:32\n").unwrap();
-        assert_eq!(t.py_repr(), "{'t': datetime.time(7, 32)}");
-        let PyValue::Dict(p) = t else {
-            panic!("a dict")
-        };
-        assert_eq!(
-            toml_value(&p[0].1).unwrap_err().python_text(),
-            "TypeError: config value datetime.time(7, 32) has no TOML form here"
-        );
-        let big = PyValue::Int("1".repeat(4301));
-        let limit = "ValueError: Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
-        assert_eq!(toml_value(&big).unwrap_err().python_text(), limit);
-        assert_eq!(
-            toml_value(&PyValue::List(vec![PyValue::Dict(vec![(s("a"), big)])]))
-                .unwrap_err()
-                .python_text(),
-            limit
+            toml_loads_value("x = 0x0\n")
+                .unwrap()
+                .get("x")
+                .and_then(toml::Value::as_integer),
+            Some(0)
         );
     }
 
@@ -1144,8 +1393,8 @@ mod tests {
         // Python 3.15.1: config.repo_roots(config.load_config(home)) for each `roots` below.
         let got = |toml: &str| {
             let h = home_with(&format!("[repos]\nroots = {toml}\n"));
-            match load_config(h.path().to_str()) {
-                Ok(cfg) => roots(&cfg).map_err(|e| e.python_text()),
+            match load_config_value(h.path().to_str()) {
+                Ok(cfg) => roots_val(&cfg).map_err(|e| e.python_text()),
                 Err(e) => Err(e.msg.replace(&h.path().display().to_string(), "<home>")),
             }
         };
@@ -1177,17 +1426,17 @@ mod tests {
 
     #[test]
     fn query_default_bias_round_trips_and_overrides() {
-        let text = config_toml(&defaults(), false).unwrap();
+        let text = config_toml_value(&defaults_value(), false).unwrap();
         assert!(
             text.contains("[query]\ndefault_bias = [\"recency\", \"fact\", \"decision\", \"learning\", \"executed\", \"verified\", \"decided\", \"client-stated\"]\n"),
             "{text}"
         );
         let h = home_with("[query]\ndefault_bias = [\"executed\", \"recency\"]\n");
-        let cfg = load_config(h.path().to_str()).unwrap();
-        let q = get(&cfg, "query").unwrap();
+        let cfg = load_config_value(h.path().to_str()).unwrap();
+        let q = cfg.get("query").unwrap();
         assert_eq!(
-            get(q, "default_bias").unwrap().py_repr(),
-            "['executed', 'recency']"
+            q.get("default_bias"),
+            Some(&toml::Value::Array(vec![tstr("executed"), tstr("recency")]))
         );
     }
 
@@ -1195,70 +1444,58 @@ mod tests {
     fn a_config_that_does_not_parse_names_the_file_the_place_and_the_next_step() {
         let got = |toml: &str| {
             let h = home_with(toml);
-            let msg = load_config(h.path().to_str()).unwrap_err().msg;
+            let msg = load_config_value(h.path().to_str()).unwrap_err().msg;
             msg.replace(&format!("{}/config.toml", h.path().display()), "<cfg>")
         };
-        assert_eq!(
-            got("[repos]\nroots = ~/code\n"),
-            "<cfg>: line 2, column 9: invalid value: text needs quotes and a list needs [ ]; fix the line, then run sm config"
-        );
-        assert_eq!(
-            got("[prompt_hook]\nlimit = 2\n[prompt_hook.projects]\n[prompt_hook.projects]\n"),
-            "<cfg>: line 4, column 22: [prompt_hook.projects] is declared twice; keep one header and put the keys under it; fix the line, then run sm config"
-        );
-        assert_eq!(
-            got("[backup]\nkeep = \"3\n"),
-            "<cfg>: line 2, column 10: Illegal character '\\n'; fix the line, then run sm config"
-        );
-        assert_eq!(
-            got("[backup]\nkeep = [1, 2"),
-            "<cfg>: the end of the file: Unclosed array; fix the line, then run sm config"
-        );
+        for (input, want_place) in [
+            ("[repos]\nroots = ~/code\n", "<cfg>: line 2, column 9:"),
+            (
+                "[prompt_hook]\nlimit = 2\n[prompt_hook.projects]\n[prompt_hook.projects]\n",
+                "<cfg>: line 4, column ",
+            ),
+            ("[backup]\nkeep = \"3\n", "<cfg>: line 2, column "),
+            ("[backup]\nkeep = [1, 2", "<cfg>: the end of the file:"),
+        ] {
+            let msg = got(input);
+            assert!(msg.starts_with(want_place), "{msg}");
+            assert!(msg.ends_with("; fix the line, then run sm config"), "{msg}");
+        }
     }
 
     #[test]
     fn every_list_key_reads_a_string_as_one_item_and_refuses_another_type_at_load() {
-        let PyValue::Dict(sections) = defaults() else {
-            panic!("defaults is a dict")
+        let toml::Value::Table(sections) = defaults_value() else {
+            panic!("defaults is a table")
         };
         let mut checked = Vec::new();
         for (section, values) in &sections {
-            let PyValue::Dict(values) = values else {
+            let toml::Value::Table(values) = values else {
                 continue;
             };
             for (key, default) in values {
-                if !matches!(default, PyValue::List(_)) {
+                if !matches!(default, toml::Value::Array(_)) {
                     continue;
                 }
-                let name = format!("{}.{}", section.py_str(), key.py_str());
-                let h = home_with(&format!(
-                    "[{}]\n{} = \"/a b\"\n",
-                    section.py_str(),
-                    key.py_str()
-                ));
+                let name = format!("{section}.{key}");
+                let h = home_with(&format!("[{section}]\n{key} = \"/a b\"\n"));
                 let cfg = format!("{}/config.toml", h.path().display());
                 if name == "query.default_bias" {
                     // the comma-separated string default_bias has always taken still loads
-                    let got = load_config(h.path().to_str()).unwrap();
+                    let got = load_config_value(h.path().to_str()).unwrap();
                     assert_eq!(
-                        get(get(&got, "query").unwrap(), "default_bias"),
-                        Some(&s("/a b"))
+                        got.get("query").and_then(|q| q.get("default_bias")),
+                        Some(&tstr("/a b"))
                     );
                 } else {
-                    // a string for a list key is read as a one-item list; the refusal of a string
-                    // stopped every command for a config that loaded before
-                    let got = load_config(h.path().to_str()).unwrap();
-                    let got = get(get(&got, &section.py_str()).unwrap(), &key.py_str());
-                    assert_eq!(got, Some(&PyValue::List(vec![s("/a b")])), "{cfg}");
+                    // a string for a list key is read as a one-item list
+                    let got = load_config_value(h.path().to_str()).unwrap();
+                    let got = got.get(section).and_then(|s| s.get(key));
+                    assert_eq!(got, Some(&toml::Value::Array(vec![tstr("/a b")])), "{cfg}");
                 }
                 for other in ["5", "true", "{ a = 1 }"] {
-                    let h = home_with(&format!(
-                        "[{}]\n{} = {other}\n",
-                        section.py_str(),
-                        key.py_str()
-                    ));
+                    let h = home_with(&format!("[{section}]\n{key} = {other}\n"));
                     assert_eq!(
-                        load_config(h.path().to_str()).unwrap_err().msg,
+                        load_config_value(h.path().to_str()).unwrap_err().msg,
                         format!(
                             "{}/config.toml: {name} must be a list, for example []",
                             h.path().display()
@@ -1266,8 +1503,8 @@ mod tests {
                     );
                 }
                 // the example in the message loads when pasted
-                let h = home_with(&format!("[{}]\n{} = []\n", section.py_str(), key.py_str()));
-                assert!(load_config(h.path().to_str()).is_ok(), "{name}");
+                let h = home_with(&format!("[{section}]\n{key} = []\n"));
+                assert!(load_config_value(h.path().to_str()).is_ok(), "{name}");
                 checked.push(name);
             }
         }
@@ -1282,7 +1519,7 @@ mod tests {
             ]
         );
         let h = home_with("[upkeep]\ntasklog_roots = []\nhandoff_dirs = [\"/x\"]\n");
-        assert!(load_config(h.path().to_str()).is_ok());
+        assert!(load_config_value(h.path().to_str()).is_ok());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Native `std::path::PathBuf` helpers for path normalization and tilde expansion.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::core::text::STAND_IN_BASE;
@@ -117,6 +119,223 @@ pub fn ensure_dir(path: &Path) -> Result<(), SmError> {
         return Err(SmError::from_io(&e, Some(path)));
     }
     Ok(())
+}
+
+/// File stem (name minus final `.suffix`, keeping leading dots like `.a` or `..md` intact).
+pub fn path_stem(path: &Path) -> &str {
+    let name = file_name_str(path);
+    match name.rfind('.') {
+        Some(i) if !name[..i].trim_start_matches('.').is_empty() => &name[..i],
+        _ => name,
+    }
+}
+
+/// File mtime in seconds (including nanoseconds), following symlinks.
+pub fn path_mtime(path: &Path) -> Result<f64, SmError> {
+    let md = std::fs::metadata(path).map_err(|e| SmError::from_io(&e, Some(path)))?;
+    Ok(md.mtime() as f64 + md.mtime_nsec() as f64 * 1e-9)
+}
+
+/// Sort paths by `/` segments (lexicographic component order).
+pub fn sorted_pathbufs(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by(|a, b| {
+        a.to_string_lossy()
+            .split('/')
+            .cmp(b.to_string_lossy().split('/'))
+    });
+    paths
+}
+
+/// Read a file strictly as UTF-8, normalizing `\r\n` and `\r` to `\n`.
+pub fn read_text_strict(path: &Path) -> Result<String, SmError> {
+    let bytes = std::fs::read(path).map_err(|e| SmError::from_io(&e, Some(path)))?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| SmError::unicode_decode(&bytes, e))?;
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Read a file as lossy UTF-8 (invalid bytes -> U+FFFD), normalizing `\r\n` and `\r` to `\n`.
+pub fn read_text_replace(path: &Path) -> Result<String, SmError> {
+    let bytes = std::fs::read(path).map_err(|e| SmError::from_io(&e, Some(path)))?;
+    Ok(String::from_utf8_lossy(&bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n"))
+}
+
+/// Resolve symlinks along `path` without requiring the final component to exist (posix realpath,
+/// strict=False). Preserves case on case-insensitive filesystems and stops on symlink loops.
+pub fn resolve_path(path: &Path) -> Result<PathBuf, SmError> {
+    let raw = path.to_string_lossy();
+    if raw.contains('\0') {
+        return Err(SmError::value("lstat: embedded null character in path"));
+    }
+    let abs = if raw.starts_with('/') {
+        raw.into_owned()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| SmError::from_io(&e, None))?;
+        format!("{}/{raw}", cwd.to_string_lossy())
+    };
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    let resolved = resolve_loop("", &abs, &mut seen)?;
+    Ok(normalize_path(&resolved))
+}
+
+fn resolve_loop(
+    base: &str,
+    rest: &str,
+    seen: &mut HashMap<String, Option<String>>,
+) -> Result<String, SmError> {
+    let mut path = base.to_string();
+    let mut parts: Vec<String> = rest.split('/').map(String::from).collect();
+    parts.reverse();
+    while let Some(name) = parts.pop() {
+        if name.is_empty() || name == "." {
+            continue;
+        }
+        if name == ".." {
+            if let Some(i) = path.rfind('/') {
+                path.truncate(i);
+            } else {
+                path.clear();
+            }
+            continue;
+        }
+        let next = format!("{path}/{name}");
+        let os = fs_path(&next);
+        let is_link = std::fs::symlink_metadata(&os)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            path = next;
+            continue;
+        }
+        if let Some(cached) = seen.get(&next) {
+            match cached {
+                Some(target) => {
+                    path = target.clone();
+                    continue;
+                }
+                None => {
+                    // Symlink loop: keep link path unexpanded.
+                    path = next;
+                    continue;
+                }
+            }
+        }
+        let target = match std::fs::read_link(&os) {
+            Ok(t) => t.to_string_lossy().into_owned(),
+            Err(_) => {
+                path = next;
+                continue;
+            }
+        };
+        seen.insert(next.clone(), None);
+        let resolved = if target.starts_with('/') {
+            resolve_loop("", &target, seen)?
+        } else {
+            resolve_loop(&path, &target, seen)?
+        };
+        seen.insert(next, Some(resolved.clone()));
+        path = if resolved == "/" {
+            String::new()
+        } else {
+            resolved
+        };
+    }
+    Ok(if path.is_empty() { "/".into() } else { path })
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match relative slash-separated glob segments (supporting `*` and `?`) below `root`.
+pub fn glob_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, SmError> {
+    let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let mut current = vec![root.to_path_buf()];
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
+        let has_wild = seg.contains('*') || seg.contains('?');
+        let mut next = Vec::new();
+        for dir in current {
+            if !dir.is_dir() {
+                continue;
+            }
+            if !has_wild {
+                let candidate = dir.join(seg);
+                let ok = if is_last {
+                    std::fs::symlink_metadata(&candidate).is_ok()
+                } else {
+                    candidate.is_dir()
+                };
+                if ok {
+                    next.push(candidate);
+                }
+            } else {
+                let rd = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(_) => continue,
+                };
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    let name_s = name.to_string_lossy();
+                    if wildcard_match(seg, &name_s) {
+                        let p = dir.join(&name);
+                        if is_last || p.is_dir() {
+                            next.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        current = next;
+    }
+    Ok(current)
+}
+
+/// Recursively find entries under `root` whose filename ends with `suffix` (does not follow
+/// directory symlinks, matching Python `Path.rglob`).
+pub fn rglob_suffix(root: &Path, suffix: &str) -> Result<Vec<PathBuf>, SmError> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let p = dir.join(&name);
+            if name.to_string_lossy().ends_with(suffix) {
+                out.push(p.clone());
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
