@@ -11,8 +11,10 @@
   - `1_000`, `1_000.5`, `1:30` and `0b101` stay as written. They were 1000, 1000.5, 90 and 5.
   - `017` and `0777` are decimal 17 and 777. They were octal 15 and 511. `0o17` is now 15; it was text.
   - A number with a decimal point and an exponent with no sign, such as `1.5e3`, is a number and prints as `1500.0`. It stayed as written.
+  - `+.5` and `-.5` are numbers and print as `0.5` and `-0.5`. They stayed as written.
   - A whole number too large for 64 bits keeps its digits as written, so `+12345678901234567890` keeps its `+`, and `0x1FFFFFFFFFFFFFFFFF` stays in hex. They were printed in decimal without the sign.
   - A date or time in a body or list stays as written. `2026-10-25T10:30:00Z` used to read `2026-10-25 10:30:00+00:00`. `as_of` and `modified` still read every date and time form YAML 1.1 read.
+  - An `as_of` or `modified` date or time in quotes, such as `as_of: "2026-10-25 10:30:00 +07:00"`, is read as that date. The file's modified time was used.
   - An impossible date such as `2026-13-01` is text, so the file imports. It was refused.
   - A tag outside the YAML 1.2 core schema refuses the file, as an unknown tag did before. This now includes `!!binary`, `!!set`, `!!omap`, `!!pairs` and `!!timestamp`, which used to import. A core tag on a value that does not fit it, such as `!!bool yes`, also refuses the file.
   - A mapping with two `<<` merge keys is refused. Put the mappings in one list: `<<: [*a, *b]`. One `<<` key still merges.
