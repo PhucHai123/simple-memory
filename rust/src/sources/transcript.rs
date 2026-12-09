@@ -3,57 +3,58 @@
 //! commit subjects, written paths and a bounded dialogue (start and end) of owner prompts and the
 //! agent's text replies.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::LazyLock;
 
+use regex::Regex;
+use serde_json::{Map, Value};
+
 use crate::core::item::parse_as_of_epoch;
+use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::path::{glob_pattern, path_stem, sorted_pathbufs};
+use crate::core::text::{char_slice, is_word};
 use crate::error::{Base, SmError};
-use crate::py::json::loads;
-use crate::py::path::PyPath;
-use crate::py::str::{PyRegex, slice, strip};
-use crate::py::value::{PyValue, type_name};
-use crate::sources::{TextLines, dict_get, get_attr, iterate, sorted_paths, truthy};
+use crate::sources::TextLines;
 
 // Owner-prompt rule from the 2026-11-04 ingestion audit: main-thread user rows
 // whose turnOrigin is absent or "human", minus meta, sidechain and compact summary rows, minus
 // task notices, system reminders and harness lines.
-static NOT_PROMPT_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(r"(?s)\s*(<task-notification>.*?</task-notification>|<system-reminder>.*?</system-reminder>)\s*").expect("not-prompt pattern")
+static NOT_PROMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)\s*(<task-notification>.*?</task-notification>|<system-reminder>.*?</system-reminder>)\s*")
+        .expect("not-prompt pattern")
 });
-static HARNESS_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(concat!(
+static HARNESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
         r"^\s*(<command-name>|<command-message>|<local-command-|<teammate-message|<bash-stdout>|<bash-stderr>",
         r"|Caveat: The messages below)"
     ))
     .expect("harness pattern")
 });
-// Python: `\bgit\b(?:\s+-C\s+\S+)?(?:\s+-c\s+\S+)*\s+commit\b`. Every way on after `git` starts
-// with `\s`, which is never a word char, so the inner `\b` always holds and is left out.
-pub(crate) static COMMIT_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(r"\bgit(?:\s+-C\s+\S+)?(?:\s+-c\s+\S+)*\s+commit\b").expect("commit pattern")
+// Outer word boundaries are enforced via `is_word` so Unicode superscripts and combining marks
+// match the audit rules without lookaround.
+static COMMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"git(?:\s+-C\s+\S+)?(?:\s+-c\s+\S+)*\s+commit").expect("commit pattern")
 });
-static SM_PUT_RE: LazyLock<PyRegex> =
-    LazyLock::new(|| PyRegex::new(r"(?:^|[\s;&|(`])sm\s+put\b").expect("sm put pattern"));
+static SM_PUT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\s\x1c-\x1f;&|(`])sm\s+put").expect("sm put pattern"));
 // A put that stores nothing in the default store (freshness audit D1, 2026-11-06): one that asks
 // for help, or one after an inline `HOME=` or `SIMPLE_MEMORY_HOME=` (a lane's scratch home).
-static HOME_SET_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(r"(?:^|[\s;&|(`])(?:SIMPLE_MEMORY_)?HOME=").expect("home pattern")
+static HOME_SET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s\x1c-\x1f;&|(`])(?:SIMPLE_MEMORY_)?HOME=").expect("home pattern")
 });
-static HELP_RE: LazyLock<PyRegex> =
-    LazyLock::new(|| PyRegex::new(r"(?:^|\s)(?:--help|-h)(?:\s|$)").expect("help pattern"));
-// Python: `^\[[^\]\n]*?\b([0-9a-f]{7,40})\] (.+)$` (MULTILINE). The `\b` before a hex digit
-// holds when the char before it is `[` or a non-word char, so the lazy run before the sha is
-// empty or ends on `[^\]\n\w]`. Both ways end the sha at the line's first `]`, and only one can
-// match (the empty way needs every char up to it to be hex), so `?` needs no lazy `??`.
-pub(crate) static COMMIT_LINE_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(r"(?m)^\[(?:[^\]\n]*?[^\]\n\w])?([0-9a-f]{7,40})\] (.+)$")
+static HELP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s\x1c-\x1f])(?:--help|-h)(?:[\s\x1c-\x1f]|$)").expect("help pattern")
+});
+static COMMIT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\[(?:[^\]\n]*?[^\]\n\p{Alphabetic}\p{Number}_])?([0-9a-f]{7,40})\] (.+)$")
         .expect("commit line pattern")
 });
-// Task id `<YYYYMMDD>-<HHMMSS>-<sid8>-<slug>-<4hex>`; the lookahead keeps a handoff name
-// (`<date>-<time>-<session uuid>`) from matching.
-pub(crate) static TASK_ID_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(r"\b\d{8}-\d{6}-[0-9a-f]{8}-[a-z0-9-]+-[0-9a-f]{4}(?![\w-])")
-        .expect("task id pattern")
+// Task id `<YYYYMMDD>-<HHMMSS>-<sid8>-<slug>-<4hex>`; trailing `is_word || '-'` check keeps a
+// handoff name (`<date>-<time>-<session uuid>`) from matching.
+static TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\d{8}-\d{6}-[0-9a-f]{8}-[a-z0-9-]+-[0-9a-f]{4}").expect("task id pattern")
 });
 const WRITE_TOOLS: [(&str, &str); 4] = [
     ("Write", "file_path"),
@@ -63,6 +64,52 @@ const WRITE_TOOLS: [(&str, &str); 4] = [
 ];
 pub(crate) const MAX_MESSAGE_CHARS: isize = 3000;
 const MAX_PATHS: usize = 200;
+
+fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
+    s[..byte_idx].chars().next_back()
+}
+
+fn next_char(s: &str, byte_idx: usize) -> Option<char> {
+    s[byte_idx..].chars().next()
+}
+
+pub(crate) fn has_commit_cmd(text: &str) -> bool {
+    COMMIT_RE.find_iter(text).any(|m| {
+        !prev_char(text, m.start()).is_some_and(is_word)
+            && !next_char(text, m.end()).is_some_and(is_word)
+    })
+}
+
+pub(crate) fn find_commit_lines(text: &str) -> Vec<(&str, &str)> {
+    COMMIT_LINE_RE
+        .captures_iter(text)
+        .map(|c| {
+            (
+                c.get(1).map_or("", |m| m.as_str()),
+                c.get(2).map_or("", |m| m.as_str()),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn find_task_ids(text: &str) -> Vec<&str> {
+    TASK_ID_RE
+        .find_iter(text)
+        .filter(|m| {
+            !prev_char(text, m.start()).is_some_and(is_word)
+                && !next_char(text, m.end()).is_some_and(|c| is_word(c) || c == '-')
+        })
+        .map(|m| m.as_str())
+        .collect()
+}
+
+fn find_sm_puts(text: &str) -> Vec<(usize, usize)> {
+    SM_PUT_RE
+        .find_iter(text)
+        .filter(|m| !next_char(text, m.end()).is_some_and(is_word))
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
 
 /// The `SessionScan` dataclass.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -94,54 +141,77 @@ pub struct SessionScan {
 }
 
 /// `value == "<s>"`: only a str equals a str.
-fn is_str(v: Option<&PyValue>, s: &str) -> bool {
-    matches!(v, Some(PyValue::Str(x)) if x == s)
+fn is_str(v: Option<&Value>, s: &str) -> bool {
+    matches!(v, Some(Value::String(x)) if x == s)
 }
 
 /// `str(value or "")`.
-fn str_or_empty(v: Option<&PyValue>) -> String {
+fn str_or_empty(v: Option<&Value>) -> String {
     match v {
-        Some(v) if truthy(v) => v.py_str(),
+        Some(v) if json_truthy(v) => json_py_str(v),
         _ => String::new(),
     }
 }
 
 /// The TypeError of `value in <set or dict of str>` for a value with no hash.
-fn unhashable(v: &PyValue, as_what: &str) -> Option<SmError> {
-    matches!(
-        v,
-        PyValue::List(_) | PyValue::Dict(_) | PyValue::Set(_) | PyValue::Cycle(_)
-    )
-    .then(|| {
-        let t = type_name(v);
+fn unhashable(v: &Value, as_what: &str) -> Option<SmError> {
+    matches!(v, Value::Array(_) | Value::Object(_)).then(|| {
+        let t = json_type_name(v);
         SmError::type_(format!(
             "cannot use '{t}' as {as_what} (unhashable type: '{t}')"
         ))
     })
 }
 
-/// `(value or {}).get(key)`.
-fn or_empty_get<'a>(v: Option<&'a PyValue>, key: &str) -> Result<Option<&'a PyValue>, SmError> {
+fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmError> {
     match v {
-        Some(v) if truthy(v) => get_attr(v, key),
+        Value::Object(d) => Ok(d.get(key)),
+        other => {
+            let tp = json_type_name(other);
+            Err(SmError::from_python(
+                "AttributeError",
+                format!("'{tp}' object has no attribute 'get'"),
+            ))
+        }
+    }
+}
+
+fn json_iterate(v: &Value) -> Result<Vec<Cow<'_, Value>>, SmError> {
+    let not_iterable = |name: &str| Err(SmError::type_(format!("'{name}' object is not iterable")));
+    match v {
+        Value::Array(a) => Ok(a.iter().map(Cow::Borrowed).collect()),
+        Value::Object(m) => Ok(m
+            .keys()
+            .map(|k| Cow::Owned(Value::String(k.clone())))
+            .collect()),
+        Value::String(s) => Ok(s
+            .chars()
+            .map(|c| Cow::Owned(Value::String(c.to_string())))
+            .collect()),
+        other => not_iterable(json_type_name(other)),
+    }
+}
+
+/// `(value or {}).get(key)`.
+fn or_empty_get<'a>(v: Option<&'a Value>, key: &str) -> Result<Option<&'a Value>, SmError> {
+    match v {
+        Some(v) if json_truthy(v) => json_get_attr(v, key),
         _ => Ok(None),
     }
 }
 
-fn texts(content: Option<&PyValue>) -> Result<Vec<String>, SmError> {
-    if let Some(PyValue::Str(s)) = content {
+fn texts(content: Option<&Value>) -> Result<Vec<String>, SmError> {
+    if let Some(Value::String(s)) = content {
         return Ok(vec![s.clone()]);
     }
     let blocks = match content {
-        Some(c) if truthy(c) => iterate(c)?,
+        Some(c) if json_truthy(c) => json_iterate(c)?,
         _ => Vec::new(),
     };
     Ok(blocks
         .iter()
         .filter_map(|b| match &**b {
-            PyValue::Dict(d) if is_str(dict_get(d, "type"), "text") => {
-                Some(str_or_empty(dict_get(d, "text")))
-            }
+            Value::Object(d) if is_str(d.get("type"), "text") => Some(str_or_empty(d.get("text"))),
             _ => None,
         })
         .collect())
@@ -149,31 +219,31 @@ fn texts(content: Option<&PyValue>) -> Result<Vec<String>, SmError> {
 
 /// The owner's prompt text of a main-thread row, or "" when the row
 /// is not one.
-fn owner_prompt_text(row: &[(PyValue, PyValue)]) -> Result<String, SmError> {
-    let flag = |k: &str| dict_get(row, k).is_some_and(truthy);
-    if !is_str(dict_get(row, "type"), "user") || flag("isMeta") || flag("isCompactSummary") {
+fn owner_prompt_text(row: &Map<String, Value>) -> Result<String, SmError> {
+    let flag = |k: &str| row.get(k).is_some_and(json_truthy);
+    if !is_str(row.get("type"), "user") || flag("isMeta") || flag("isCompactSummary") {
         return Ok(String::new());
     }
-    if let Some(origin) = dict_get(row, "turnOrigin")
-        && truthy(origin)
+    if let Some(origin) = row.get("turnOrigin")
+        && json_truthy(origin)
         && !is_str(Some(origin), "human")
     {
         return Ok(String::new());
     }
     let mut kept = Vec::new();
-    for text in texts(or_empty_get(dict_get(row, "message"), "content")?)? {
-        let cleaned = NOT_PROMPT_RE.sub(&text, " ", 0);
-        let cleaned = strip(&cleaned);
-        if !cleaned.is_empty() && HARNESS_RE.search(cleaned).is_none() {
+    for text in texts(or_empty_get(row.get("message"), "content")?)? {
+        let cleaned = NOT_PROMPT_RE.replace_all(&text, " ");
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() && !HARNESS_RE.is_match(cleaned) {
             kept.push(cleaned.to_string());
         }
     }
     Ok(kept.join("\n"))
 }
 
-fn result_text(block: &[(PyValue, PyValue)]) -> Result<String, SmError> {
-    let content = dict_get(block, "content");
-    if let Some(PyValue::Str(s)) = content {
+fn result_text(block: &Map<String, Value>) -> Result<String, SmError> {
+    let content = block.get("content");
+    if let Some(Value::String(s)) = content {
         return Ok(s.clone());
     }
     Ok(texts(content)?.join("\n"))
@@ -386,29 +456,27 @@ pub(crate) fn puts_to_store(command: &str) -> bool {
     let bare = blank_quotes(command);
     // a match that starts on a blanked byte touches a quote, which glues to its word (`"x"sm`)
     let unquoted = |at: usize| bare.as_bytes()[at] == command.as_bytes()[at];
-    SM_PUT_RE.finditer(&bare).iter().any(|m| {
-        let own = bare[m.end()..]
+    find_sm_puts(&bare).into_iter().any(|(start, end)| {
+        let own = bare[end..]
             .split([';', '&', '|', '\n'])
             .next()
             .unwrap_or("");
-        unquoted(m.start())
+        unquoted(start)
             && !HOME_SET_RE
-                .finditer(&bare[..m.start()])
-                .iter()
+                .find_iter(&bare[..start])
                 .any(|h| unquoted(h.start()))
-            && HELP_RE.search(own).is_none()
+            && !HELP_RE.is_match(own)
     })
 }
 
 /// The `tool_use_id` of a `tool_result` block that reports an error.
-fn errored_tool_id(block: &[(PyValue, PyValue)]) -> Option<&str> {
-    if !is_str(dict_get(block, "type"), "tool_result")
-        || !dict_get(block, "is_error").is_some_and(truthy)
+fn errored_tool_id(block: &Map<String, Value>) -> Option<&str> {
+    if !is_str(block.get("type"), "tool_result") || !block.get("is_error").is_some_and(json_truthy)
     {
         return None;
     }
-    match dict_get(block, "tool_use_id") {
-        Some(PyValue::Str(s)) => Some(s),
+    match block.get("tool_use_id") {
+        Some(Value::String(s)) => Some(s),
         _ => None,
     }
 }
@@ -533,7 +601,7 @@ fn utf8_surrogatepass(b: &[u8], skip: usize) -> Result<String, SmError> {
 
 /// `json.loads(raw)` of bytes: the text is decoded first (`detect_encoding`, surrogatepass), so a
 /// bad byte raises UnicodeDecodeError, which is not a JSONDecodeError.
-fn loads_bytes(b: &[u8]) -> Result<PyValue, SmError> {
+fn loads_bytes(b: &[u8]) -> Result<Value, SmError> {
     let text = match detect_encoding(b) {
         "utf-8" => utf8_surrogatepass(b, 0)?,
         "utf-8-sig" => utf8_surrogatepass(b, 3)?,
@@ -553,13 +621,11 @@ fn loads_bytes(b: &[u8]) -> Result<PyValue, SmError> {
             codec,
         )?,
     };
-    // A U+FEFF left after the codec (two BOMs) is "Expecting value" in Python and "Unexpected
-    // UTF-8 BOM" in `loads`; both are JSONDecodeError, which `row_of`, the only caller, skips.
-    loads(&text)
+    loads_lenient(&text)
 }
 
 /// `json.loads(raw)`, with a JSONDecodeError as None.
-pub(crate) fn row_of(raw: &[u8]) -> Result<Option<PyValue>, SmError> {
+pub(crate) fn row_of(raw: &[u8]) -> Result<Option<Value>, SmError> {
     match loads_bytes(raw) {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.python_name() == "JSONDecodeError" => Ok(None),
@@ -572,12 +638,12 @@ pub(crate) fn row_of(raw: &[u8]) -> Result<Option<PyValue>, SmError> {
 /// writes and the dialogue come only from rows whose timestamp, or the last one before them, is
 /// later; cwd, last_ts and puts still come from every row.
 pub fn scan_transcript(
-    path: &PyPath,
+    path: &Path,
     dialogue_chars: i64,
     after: Option<f64>,
 ) -> Result<SessionScan, SmError> {
     let mut scan = SessionScan {
-        session_id: path.stem().to_string(),
+        session_id: path_stem(path).to_string(),
         after,
         ..SessionScan::default()
     };
@@ -587,43 +653,43 @@ pub fn scan_transcript(
     // (tool id, time covered) of the puts that count, until a result shows an error
     let mut puts: Vec<(String, f64)> = Vec::new();
     let mut later = after.is_none();
-    let mut lines = TextLines::open(path)?;
+    let mut lines = TextLines::open_path(path)?;
     while let Some(raw) = lines.next_bytes()? {
         if !contains(&raw, br#""type":"user""#) && !contains(&raw, br#""type":"assistant""#) {
             continue;
         }
         let Some(row) = row_of(&raw)? else { continue };
-        let PyValue::Dict(row) = row else { continue };
-        if dict_get(&row, "isSidechain").is_some_and(truthy) {
+        let Value::Object(row) = row else { continue };
+        if row.get("isSidechain").is_some_and(json_truthy) {
             continue;
         }
         if scan.cwd.is_empty()
-            && let Some(cwd) = dict_get(&row, "cwd").filter(|v| truthy(v))
+            && let Some(cwd) = row.get("cwd").filter(|v| json_truthy(v))
         {
-            scan.cwd = cwd.py_str();
+            scan.cwd = json_py_str(cwd);
         }
-        if let Some(ts) = dict_get(&row, "timestamp").filter(|v| truthy(v)) {
-            scan.last_ts = ts.py_str();
+        if let Some(ts) = row.get("timestamp").filter(|v| json_truthy(v)) {
+            scan.last_ts = json_py_str(ts);
             if let Some(t) = after {
                 later = epoch_of(&scan.last_ts)?.is_some_and(|r| r > t);
             }
         }
-        let content = or_empty_get(dict_get(&row, "message"), "content")?;
-        let kind = dict_get(&row, "type");
+        let content = or_empty_get(row.get("message"), "content")?;
+        let kind = row.get("type");
         if is_str(kind, "user") {
-            if let Some(PyValue::List(blocks)) = content {
+            if let Some(Value::Array(blocks)) = content {
                 for block in blocks {
-                    let PyValue::Dict(block) = block else {
+                    let Value::Object(block) = block else {
                         continue;
                     };
                     if let Some(id) = errored_tool_id(block) {
                         puts.retain(|p| p.0 != id);
                     }
-                    if !is_str(dict_get(block, "type"), "tool_result") {
+                    if !is_str(block.get("type"), "tool_result") {
                         continue;
                     }
-                    let id = match dict_get(block, "tool_use_id") {
-                        Some(PyValue::Str(s)) if pending_commits.contains_key(s) => s.clone(),
+                    let id = match block.get("tool_use_id") {
+                        Some(Value::String(s)) if pending_commits.contains_key(s) => s.clone(),
                         Some(v) => match unhashable(v, "a set element") {
                             Some(e) => return Err(e),
                             None => continue,
@@ -632,7 +698,7 @@ pub fn scan_transcript(
                     };
                     let at = pending_commits.remove(&id).unwrap_or_default();
                     let result = result_text(block)?;
-                    if dict_get(block, "is_error").is_some_and(truthy)
+                    if block.get("is_error").is_some_and(json_truthy)
                         || result.contains("nothing to commit")
                         || result.contains("no changes added")
                     {
@@ -640,9 +706,9 @@ pub fn scan_transcript(
                     }
                     scan.commits += 1;
                     scan.commit_times.push(at);
-                    for m in COMMIT_LINE_RE.finditer(&result) {
-                        add_unique(&mut scan.shas, m.group(1).unwrap_or(""));
-                        add_unique(&mut scan.commit_subjects, strip(m.group(2).unwrap_or("")));
+                    for (sha, subject) in find_commit_lines(&result) {
+                        add_unique(&mut scan.shas, sha);
+                        add_unique(&mut scan.commit_subjects, subject.trim());
                     }
                 }
             }
@@ -654,60 +720,58 @@ pub fn scan_transcript(
                 if scan.first_prompt.is_empty() {
                     scan.first_prompt = prompt.clone();
                 }
-                for m in TASK_ID_RE.finditer(&prompt) {
-                    add_unique(&mut scan.task_ids, m.as_str());
+                for id in find_task_ids(&prompt) {
+                    add_unique(&mut scan.task_ids, id);
                 }
                 dialogue.add(format!(
                     "Owner: {}",
-                    slice(&prompt, None, Some(MAX_MESSAGE_CHARS))
+                    char_slice(&prompt, None, Some(MAX_MESSAGE_CHARS))
                 ));
             }
         } else if is_str(kind, "assistant")
-            && let Some(PyValue::List(blocks)) = content
+            && let Some(Value::Array(blocks)) = content
         {
             for block in blocks {
-                let PyValue::Dict(block) = block else {
+                let Value::Object(block) = block else {
                     continue;
                 };
-                let btype = dict_get(block, "type");
+                let btype = block.get("type");
                 if !later && !is_str(btype, "tool_use") {
                     continue;
                 }
-                if is_str(btype, "text")
-                    && !strip(&str_or_empty(dict_get(block, "text"))).is_empty()
-                {
-                    let full = dict_get(block, "text")
-                        .map(PyValue::py_str)
-                        .unwrap_or_default();
-                    let text = strip(&full);
-                    for m in TASK_ID_RE.finditer(text) {
-                        add_unique(&mut scan.task_ids, m.as_str());
+                if is_str(btype, "text") && !str_or_empty(block.get("text")).trim().is_empty() {
+                    let full = block.get("text").map(json_py_str).unwrap_or_default();
+                    let text = full.trim();
+                    for id in find_task_ids(text) {
+                        add_unique(&mut scan.task_ids, id);
                     }
                     dialogue.add(format!(
                         "Agent: {}",
-                        slice(text, None, Some(MAX_MESSAGE_CHARS))
+                        char_slice(text, None, Some(MAX_MESSAGE_CHARS))
                     ));
                 } else if is_str(btype, "tool_use") {
-                    let input = dict_get(block, "input").filter(|v| truthy(v));
-                    let name = dict_get(block, "name");
+                    let input = block.get("input").filter(|v| json_truthy(v));
+                    let name = block.get("name");
                     if is_str(name, "Bash") {
                         let command = str_or_empty(
-                            input.map(|i| get_attr(i, "command")).transpose()?.flatten(),
+                            input
+                                .map(|i| json_get_attr(i, "command"))
+                                .transpose()?
+                                .flatten(),
                         );
-                        if later
-                            && COMMIT_RE.search(&command).is_some()
-                            && !command.contains("--dry-run")
-                        {
+                        if later && has_commit_cmd(&command) && !command.contains("--dry-run") {
                             pending_commits.insert(
-                                dict_get(block, "id")
-                                    .map_or_else(|| "None".to_string(), PyValue::py_str),
+                                block
+                                    .get("id")
+                                    .map_or_else(|| "None".to_string(), json_py_str),
                                 epoch_of(&scan.last_ts)?.unwrap_or(0.0),
                             );
                         }
                         if puts_to_store(&command) {
                             puts.push((
-                                dict_get(block, "id")
-                                    .map_or_else(|| "None".to_string(), PyValue::py_str),
+                                block
+                                    .get("id")
+                                    .map_or_else(|| "None".to_string(), json_py_str),
                                 epoch_of(&scan.last_ts)?.unwrap_or(f64::INFINITY),
                             ));
                         }
@@ -717,12 +781,15 @@ pub fn scan_transcript(
                         if let Some(e) = unhashable(name, "a dict key") {
                             return Err(e);
                         }
-                        let PyValue::Str(name) = name else { continue };
+                        let Value::String(name) = name else {
+                            continue;
+                        };
                         let Some((_, key)) = WRITE_TOOLS.iter().find(|(t, _)| t == name) else {
                             continue;
                         };
-                        let target =
-                            str_or_empty(input.map(|i| get_attr(i, key)).transpose()?.flatten());
+                        let target = str_or_empty(
+                            input.map(|i| json_get_attr(i, key)).transpose()?.flatten(),
+                        );
                         add_unique(&mut scan.files_written, &target);
                     }
                 }
@@ -742,14 +809,18 @@ pub(crate) fn newest(puts: &[(String, f64)]) -> Option<f64> {
 /// `lanes_put_until(path)`: the newest time a counting `sm put` in a lane of this session
 /// (`<project>/<session id>/subagents/*.jsonl`) covers it up to, as `SessionScan::put_until`
 /// (a put row with no time of its own covers it all).
-pub fn lanes_put_until(path: &PyPath) -> Result<Option<f64>, SmError> {
-    let lane_dir = path.parent().join(path.stem()).join("subagents");
+pub fn lanes_put_until(path: &Path) -> Result<Option<f64>, SmError> {
+    let lane_dir = path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(path_stem(path))
+        .join("subagents");
     if !lane_dir.is_dir() {
         return Ok(None);
     }
     let mut until: Option<f64> = None;
-    for lane in sorted_paths(lane_dir.glob("*.jsonl")?) {
-        let mut lines = TextLines::open(&lane)?;
+    for lane in sorted_pathbufs(glob_pattern(&lane_dir, "*.jsonl")?) {
+        let mut lines = TextLines::open_path(&lane)?;
         let mut puts: Vec<(String, f64)> = Vec::new();
         while let Some(raw) = lines.next_bytes()? {
             let put_row = contains(&raw, b"sm put") && contains(&raw, br#""type":"assistant""#);
@@ -759,30 +830,33 @@ pub fn lanes_put_until(path: &PyPath) -> Result<Option<f64>, SmError> {
                 continue;
             }
             let Some(row) = row_of(&raw)? else { continue };
-            let message = match get_attr(&row, "message")? {
-                Some(m) if truthy(m) => get_attr(m, "content")?,
+            let message = match json_get_attr(&row, "message")? {
+                Some(m) if json_truthy(m) => json_get_attr(m, "content")?,
                 _ => None,
             };
             let blocks = match message {
-                Some(c) if truthy(c) => iterate(c)?,
+                Some(c) if json_truthy(c) => json_iterate(c)?,
                 _ => Vec::new(),
             };
             for block in &blocks {
-                let PyValue::Dict(b) = &**block else { continue };
+                let Value::Object(b) = &**block else { continue };
                 if let Some(id) = errored_tool_id(b) {
                     puts.retain(|p| p.0 != id);
                 }
-                if !is_str(dict_get(b, "type"), "tool_use") || !is_str(dict_get(b, "name"), "Bash")
-                {
+                if !is_str(b.get("type"), "tool_use") || !is_str(b.get("name"), "Bash") {
                     continue;
                 }
-                let input = dict_get(b, "input").filter(|v| truthy(v));
-                let command =
-                    str_or_empty(input.map(|i| get_attr(i, "command")).transpose()?.flatten());
+                let input = b.get("input").filter(|v| json_truthy(v));
+                let command = str_or_empty(
+                    input
+                        .map(|i| json_get_attr(i, "command"))
+                        .transpose()?
+                        .flatten(),
+                );
                 if puts_to_store(&command) {
-                    let ts = str_or_empty(get_attr(&row, "timestamp")?);
+                    let ts = str_or_empty(json_get_attr(&row, "timestamp")?);
                     puts.push((
-                        dict_get(b, "id").map_or_else(|| "None".to_string(), PyValue::py_str),
+                        b.get("id").map_or_else(|| "None".to_string(), json_py_str),
                         epoch_of(&ts)?.unwrap_or(f64::INFINITY),
                     ));
                 }
@@ -797,22 +871,34 @@ pub fn lanes_put_until(path: &PyPath) -> Result<Option<f64>, SmError> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap()
     }
 
-    fn write(dir: &std::path::Path, rel: &str, data: &[u8]) -> PyPath {
+    fn write(dir: &Path, rel: &str, data: &[u8]) -> PathBuf {
         let p = dir.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, data).unwrap();
-        PyPath::new(p.to_str().unwrap())
+        p
     }
 
-    fn all(re: &PyRegex, text: &str) -> Vec<String> {
-        re.finditer(text)
-            .iter()
-            .map(|m| m.as_str().to_string())
+    fn commit_matches(text: &str) -> Vec<&str> {
+        COMMIT_RE
+            .find_iter(text)
+            .filter(|m| {
+                !prev_char(text, m.start()).is_some_and(is_word)
+                    && !next_char(text, m.end()).is_some_and(is_word)
+            })
+            .map(|m| m.as_str())
+            .collect()
+    }
+
+    fn sm_put_strs(text: &str) -> Vec<&str> {
+        find_sm_puts(text)
+            .into_iter()
+            .map(|(s, e)| &text[s..e])
             .collect()
     }
 
@@ -821,24 +907,18 @@ mod tests {
     #[test]
     fn rewritten_patterns_match_like_the_originals() {
         assert_eq!(
-            all(&COMMIT_RE, "git -C /r -c a=b commit -m x"),
+            commit_matches("git -C /r -c a=b commit -m x"),
             ["git -C /r -c a=b commit"]
         );
-        assert!(all(&COMMIT_RE, "gitcommit").is_empty());
-        assert_eq!(all(&COMMIT_RE, "git\u{3000}commit"), ["git\u{3000}commit"]);
-        assert!(all(&COMMIT_RE, "\u{b2}git commit").is_empty());
-        assert_eq!(all(&COMMIT_RE, "git commit\u{301}"), ["git commit"]);
-        assert!(all(&COMMIT_RE, "git -C commit").is_empty());
+        assert!(commit_matches("gitcommit").is_empty());
+        assert_eq!(commit_matches("git\u{3000}commit"), ["git\u{3000}commit"]);
+        assert!(commit_matches("\u{b2}git commit").is_empty());
+        assert_eq!(commit_matches("git commit\u{301}"), ["git commit"]);
+        assert!(commit_matches("git -C commit").is_empty());
         let lines = |t: &str| -> Vec<(String, String)> {
-            COMMIT_LINE_RE
-                .finditer(t)
-                .iter()
-                .map(|m| {
-                    (
-                        m.group(1).unwrap_or("").to_string(),
-                        m.group(2).unwrap_or("").to_string(),
-                    )
-                })
+            find_commit_lines(t)
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect()
         };
         assert_eq!(
@@ -852,17 +932,17 @@ mod tests {
 
     #[test]
     fn sm_put_and_task_id_edges() {
-        assert_eq!(all(&SM_PUT_RE, "a;sm put"), [";sm put"]);
-        assert!(all(&SM_PUT_RE, "xsm put").is_empty());
-        assert_eq!(all(&SM_PUT_RE, "sm put\u{301}"), ["sm put"]);
-        assert_eq!(all(&SM_PUT_RE, "\u{1c}sm put"), ["\u{1c}sm put"]);
+        assert_eq!(sm_put_strs("a;sm put"), [";sm put"]);
+        assert!(sm_put_strs("xsm put").is_empty());
+        assert_eq!(sm_put_strs("sm put\u{301}"), ["sm put"]);
+        assert_eq!(sm_put_strs("\u{1c}sm put"), ["\u{1c}sm put"]);
         let id = "20261104-123456-abcdef12-my-slug-1a2b";
-        assert_eq!(all(&TASK_ID_RE, id), [id]);
+        assert_eq!(find_task_ids(id), [id]);
         assert_eq!(
-            all(&TASK_ID_RE, "20261104-123456-abcdef12-s-1a2b\u{301}"),
+            find_task_ids("20261104-123456-abcdef12-s-1a2b\u{301}"),
             ["20261104-123456-abcdef12-s-1a2b"]
         );
-        assert!(all(&TASK_ID_RE, "x20261104-123456-abcdef12-s-1a2b").is_empty());
+        assert!(find_task_ids("x20261104-123456-abcdef12-s-1a2b").is_empty());
     }
 
     #[test]
@@ -1123,8 +1203,6 @@ mod tests {
             "]".repeat(9000)
         );
         let path = write(d.path(), "deep.jsonl", row.as_bytes());
-        // On an 8 MiB thread, the main thread's stack (py/json.rs depth tests): the test thread's
-        // 2 MiB cannot drop a value this deep. Before `iterate` borrowed, its deep clone aborted here.
         let scan = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(8 << 20)
@@ -1201,7 +1279,7 @@ mod tests {
         );
         // 2027-01-15T08:00:00Z is epoch 1800000000
         let two = write(d.path(), "two.jsonl", puts.as_bytes());
-        let until = |p: &PyPath| scan_transcript(p, 30000, None).unwrap().put_until;
+        let until = |p: &Path| scan_transcript(p, 30000, None).unwrap().put_until;
         assert_eq!(until(&two), Some(1_800_003_600.0));
         let one = write(
             d.path(),
@@ -1214,7 +1292,7 @@ mod tests {
     // json.loads(bytes) under Python 3.15.1 (probe 2026-11-05) gives each right side
     #[test]
     fn loads_bytes_decodes_as_json_loads_does() {
-        let text = |x: &str| PyValue::Str(x.into());
+        let text = |x: &str| Value::String(x.into());
         let err = |b: &[u8]| loads_bytes(b).unwrap_err().python_text();
         // utf-8-sig: the BOM goes, and a bad byte counts from after it
         assert_eq!(loads_bytes(b"\xef\xbb\xbf\"a\"").unwrap(), text("a"));

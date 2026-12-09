@@ -616,16 +616,17 @@ enum Origin {
 
 impl Origin {
     fn scan(self, path: &PyPath, chars: i64, after: Option<f64>) -> Result<SessionScan, SmError> {
+        let p = path.to_os();
         match self {
-            Origin::Claude => scan_transcript(path, chars, after),
-            Origin::Agy => scan_agy(path, chars, after),
+            Origin::Claude => scan_transcript(&p, chars, after),
+            Origin::Agy => scan_agy(&p, chars, after),
         }
     }
 
     fn session_id(self, path: &PyPath) -> String {
         match self {
             Origin::Claude => path.stem().to_string(),
-            Origin::Agy => conversation_id(path),
+            Origin::Agy => conversation_id(&path.to_os()),
         }
     }
 }
@@ -879,7 +880,7 @@ fn decide(
     if work_after(cover) {
         cover = cover
             .into_iter()
-            .chain(lanes_put_until(path)?)
+            .chain(lanes_put_until(&path.to_os())?)
             .reduce(f64::max);
     }
     let Some(t) = cover else {
@@ -971,7 +972,7 @@ pub fn capture_sessions(
         r => Some(PyPath::new(&r).expanduser()?).filter(PyPath::is_dir),
     };
     let dispatched: HashSet<String> = match &agy_root {
-        Some(_) => dispatched_ids(&PyPath::new(agy::LEDGER).expanduser()?)?,
+        Some(_) => dispatched_ids(&PyPath::new(agy::LEDGER).expanduser()?.to_os())?,
         None => HashSet::new(),
     };
     let repo_roots = match &agy_root {

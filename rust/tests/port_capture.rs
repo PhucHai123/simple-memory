@@ -320,7 +320,7 @@ fn sources(home: &Path) -> Vec<String> {
 
 fn scan(dir: &Path, rows: &[Value]) -> SessionScan {
     let path = write_rows(&dir.join("p").join(format!("{SID_A}.jsonl")), rows, NOW);
-    scan_transcript(&PyPath::new(path.to_str().unwrap()), 30000, None).unwrap()
+    scan_transcript(&path, 30000, None).unwrap()
 }
 
 // ---------------------------------------------------------------- scan_transcript
@@ -430,7 +430,7 @@ fn dialogue_keeps_start_and_end_within_the_cap() {
         &rows,
         NOW,
     );
-    let s = scan_transcript(&PyPath::new(path.to_str().unwrap()), 500, None).unwrap();
+    let s = scan_transcript(&path, 500, None).unwrap();
     let heads: Vec<String> = s
         .dialogue
         .iter()

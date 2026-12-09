@@ -8,6 +8,7 @@ pub mod transcript;
 use std::borrow::Cow;
 use std::io::BufRead;
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::core::item::Item;
 use crate::error::{Base, SmError};
@@ -35,6 +36,38 @@ pub(crate) fn file_error(path: &str, e: SmError) -> SmError {
 }
 
 /// The files of a folder scan with their items, and `<path>: <reason>` for each file the parser
+/// refused (native `PathBuf` form).
+pub type PathScan = (Vec<(PathBuf, Item)>, Vec<String>);
+
+/// `parse` on each file of a folder: an error raised while reading, parsing or converting one
+/// file skips that file, never the rest of the folder.
+pub(crate) fn parse_each_paths(
+    files: Vec<PathBuf>,
+    parse: impl Fn(&Path) -> Result<Item, SmError>,
+) -> PathScan {
+    let (mut parsed, mut skipped) = (Vec::new(), Vec::new());
+    for f in files {
+        match parse(&f) {
+            Ok(item) => parsed.push((f, item)),
+            Err(e) => {
+                let f_str = f.to_string_lossy();
+                let msg = file_error(&f_str, e)
+                    .msg
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                skipped.push(if msg.starts_with(f_str.as_ref()) {
+                    msg
+                } else {
+                    format!("{f_str}: {msg}")
+                });
+            }
+        }
+    }
+    (parsed, skipped)
+}
+
+/// The files of a folder scan with their items, and `<path>: <reason>` for each file the parser
 /// refused.
 pub type Scan = (Vec<SourceFile>, Vec<String>);
 
@@ -49,7 +82,11 @@ pub(crate) fn parse_each(
         match parse(&f) {
             Ok(item) => parsed.push((f, item)),
             Err(e) => {
-                let msg = crate::py::str::split(&file_error(f.as_str(), e).msg).join(" ");
+                let msg = file_error(f.as_str(), e)
+                    .msg
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 skipped.push(if msg.starts_with(f.as_str()) {
                     msg
                 } else {
@@ -83,17 +120,21 @@ pub(crate) struct TextLines {
 }
 
 impl TextLines {
-    /// `open()`: an OSError names the path; a folder is IsADirectoryError, as Python checks at
-    /// open time.
-    pub(crate) fn open(p: &PyPath) -> Result<TextLines, SmError> {
-        let os = p.to_os();
-        let file = std::fs::File::open(&os).map_err(|e| SmError::from_io(&e, Some(&os)))?;
+    /// Native `Path` open: an OSError names the path; a folder is IsADirectoryError.
+    pub(crate) fn open_path(p: &Path) -> Result<TextLines, SmError> {
+        let file = std::fs::File::open(p).map_err(|e| SmError::from_io(&e, Some(p)))?;
         if file.metadata().is_ok_and(|m| m.is_dir()) {
-            return Err(SmError::is_a_directory(&os));
+            return Err(SmError::is_a_directory(p));
         }
         Ok(TextLines {
             reader: std::io::BufReader::new(file),
         })
+    }
+
+    /// `open()`: an OSError names the path; a folder is IsADirectoryError, as Python checks at
+    /// open time.
+    pub(crate) fn open(p: &PyPath) -> Result<TextLines, SmError> {
+        Self::open_path(&p.to_os())
     }
 
     /// The next line of `open(path, encoding="utf-8", errors="replace")`, `\n` included when it

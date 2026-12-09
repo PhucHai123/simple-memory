@@ -271,7 +271,14 @@ pub fn run_import(
     };
     let items = match kind.as_str() {
         "tasklog" => scanned(load_tasklogs(path)?),
-        "handoff" => scanned(load_handoffs(path, Some(&repo_roots(&cfg)?))?),
+        "handoff" => {
+            let (files, refused) = load_handoffs(path, Some(&repo_roots(&cfg)?))?;
+            let files = files
+                .into_iter()
+                .map(|(p, it)| (PyPath::new(&p.to_string_lossy()), it))
+                .collect();
+            scanned((files, refused))
+        }
         "proposal" => {
             let (items, n) = load_proposals_with_rejects(path)?;
             rejected = n as i64;
