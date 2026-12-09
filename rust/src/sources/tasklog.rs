@@ -108,10 +108,22 @@ fn is_leading_zero_non_octal(s: &str) -> bool {
 
 /// Plain decimal integer outside the i64 range: saphyr reads it as a float, so
 /// `12345678901234567890` became `12345678901234567000.0`. YAML 1.1 read it as a whole number
-/// and printed every digit; it stays text as written.
+/// and printed every digit; it stays text as written (see `big_int`).
 fn is_int_past_i64(s: &str) -> bool {
     let body = s.strip_prefix(['+', '-']).unwrap_or(s);
     !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_err()
+}
+
+/// A whole number past 64 bits: its text as written, under the core `int` tag so that inside a
+/// list or mapping it prints bare like any number (`[12345678901234567890]`), not quoted.
+fn big_int(raw: String) -> YamlOwned {
+    YamlOwned::Tagged(
+        Tag {
+            handle: "tag:yaml.org,2002:".into(),
+            suffix: "int".into(),
+        },
+        Box::new(YamlOwned::Value(ScalarOwned::String(raw))),
+    )
 }
 
 /// The name of a tag as the YAML 1.1 loader printed it: `!foo`, `tag:yaml.org,2002:binary`.
@@ -158,7 +170,6 @@ fn resolve_tagged_scalar(
     let guess = || ScalarOwned::parse_from_cow(Cow::Borrowed(&raw));
     let read = match kind {
         "str" => Some(ScalarOwned::String(raw.clone())),
-        "int" if is_int_past_i64(&raw) => Some(ScalarOwned::String(raw.clone())),
         "int" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Integer(_))),
         "bool" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Boolean(_))),
         "null" if raw.is_empty() => Some(ScalarOwned::Null),
@@ -232,13 +243,17 @@ fn resolve_mapping(m: MappingOwned) -> Result<YamlOwned, String> {
 fn resolve_yaml_node(node: YamlOwned) -> Result<YamlOwned, String> {
     Ok(match node {
         YamlOwned::Representation(raw, style, tag) => {
+            if style == ScalarStyle::Plain
+                && tag.as_ref().is_none_or(|t| core_kind(t) == Some("int"))
+                && is_int_past_i64(&raw)
+            {
+                return Ok(big_int(raw));
+            }
             if let Some(tag) = tag {
                 return Ok(YamlOwned::Value(resolve_tagged_scalar(raw, style, &tag)?));
             }
             if style == ScalarStyle::Plain
-                && (is_dotless_exponent(&raw)
-                    || is_leading_zero_non_octal(&raw)
-                    || is_int_past_i64(&raw))
+                && (is_dotless_exponent(&raw) || is_leading_zero_non_octal(&raw))
             {
                 return Ok(YamlOwned::Value(ScalarOwned::String(raw)));
             }
@@ -548,6 +563,8 @@ fn quote_py_str(s: &str) -> String {
 fn yaml_repr(v: &YamlOwned) -> String {
     match v {
         YamlOwned::Value(ScalarOwned::String(s)) => quote_py_str(s),
+        // `big_int`: a number, printed bare
+        YamlOwned::Tagged(tag, inner) if core_kind(tag) == Some("int") => yaml_to_str(inner),
         YamlOwned::Tagged(_, inner) => yaml_repr(inner),
         other => yaml_to_str(other),
     }
@@ -815,6 +832,8 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
                     | ScalarOwned::Integer(_)
                     | ScalarOwned::FloatingPoint(_),
                 ) => vec![v],
+                // `big_int`
+                YamlOwned::Tagged(_, inner) if is_scalar(inner) => vec![v],
                 YamlOwned::Sequence(xs) => xs.iter().collect(),
                 YamlOwned::Mapping(m) => m.keys().collect(),
                 YamlOwned::Value(ScalarOwned::Boolean(_)) => {
@@ -1287,6 +1306,41 @@ mod tests {
             load_yaml_single("12345678901234567890.5").unwrap(),
             YamlOwned::Value(ScalarOwned::FloatingPoint(12345678901234567890.5.into())),
             "a long number with a decimal point is still a float"
+        );
+    }
+
+    #[test]
+    fn integers_past_64_bits_print_bare_in_a_list_or_mapping() {
+        // expected values: the 0.7.0 import (YAML 1.1 loader) of the same file
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "i.yaml",
+            b"id: 12345678901234567890\ntitle: [12345678901234567890]\nresults:\n  \
+              - {a: 12345678901234567890, b: 5, 12345678901234567890: c}\n  \
+              - [99999999999999999999, x, !!int 99999999999999999999]\n  \
+              - 12345678901234567890: d\ncommits: 12345678901234567890\n",
+        ))
+        .unwrap();
+        assert_eq!(it.source, "task:12345678901234567890");
+        assert_eq!(it.title, "[12345678901234567890]");
+        assert_eq!(
+            it.body,
+            "Results:\n- {'a': 12345678901234567890, 'b': 5, 12345678901234567890: 'c'}\n\
+             - [99999999999999999999, 'x', 99999999999999999999]\n- 12345678901234567890: d"
+        );
+        assert_eq!(
+            it.evidence, "12345678901234567890",
+            "one number is one commit id"
+        );
+        assert_eq!(
+            load_yaml_single(
+                "['12345678901234567890', \"99999999999999999999\", !!str 99999999999999999999]"
+            )
+            .map(|v| yaml_to_str(&v))
+            .unwrap(),
+            "['12345678901234567890', '99999999999999999999', '99999999999999999999']",
+            "quoted or `!!str` digits stay text"
         );
     }
 
