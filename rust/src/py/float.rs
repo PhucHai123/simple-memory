@@ -154,11 +154,6 @@ pub fn format_fixed(x: f64, prec: usize) -> String {
     }
 }
 
-/// Python `format(x, ".{prec}%")`: `x * 100` in float arithmetic, then fixed, then `%`.
-pub fn format_percent(x: f64, prec: usize) -> String {
-    format!("{}%", format_fixed(x * 100.0, prec))
-}
-
 /// Python `format(x, "g")`: 6 significant digits, trailing zeros dropped.
 pub fn format_g(x: f64) -> String {
     const P: i32 = 6;
@@ -379,7 +374,6 @@ mod tests {
         );
         assert!(round_ndigits(f64::INFINITY, -400).unwrap().is_infinite());
         assert_eq!(format_fixed(-0.04, 1), "-0.0");
-        assert_eq!(format_percent(0.125, 0), "12%");
     }
 
     #[test]

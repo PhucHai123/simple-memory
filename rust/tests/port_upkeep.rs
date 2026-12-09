@@ -1,16 +1,16 @@
 //! Ports of the Python upkeep tests that no Rust unit test plays with the
-//! same inputs: the dedup rules, the `sm put` overlap warning and the two `sm upkeep` CLI
+//! same inputs: the dedup rules, the `sm put` near-duplicate case and the two `sm upkeep` CLI
 //! tests. Each Python test keeps its name (snake_case); every sm process gets HOME and
 //! SIMPLE_MEMORY_HOME in scratch. Expected values are the Python tests' literals. The other
 //! upkeep tests are covered by the unit tests of src/service/upkeep.rs (rows in the
-//! lane report). The put-overlap and report tests use the real clock, as Python does.
+//! lane report). The near-duplicate put and report tests use the real clock, as Python does.
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::sm;
-use simple_memory::core::dedup::{idf, near_duplicate_score, normalize_title, word_overlap};
+use simple_memory::core::dedup::{idf, near_duplicate_score, normalize_title};
 use simple_memory::core::item::{Item, epoch_to_as_of};
 use simple_memory::store::connect::connect;
 use simple_memory::store::items::{get_item, put_item};
@@ -97,17 +97,7 @@ fn normalize_title_and_near_duplicate_rules() {
 }
 
 #[test]
-fn word_overlap_share() {
-    assert_eq!(
-        word_overlap("alpha beta gamma delta", "beta alpha zeta"),
-        0.5
-    );
-    assert_eq!(word_overlap("Đorđe café", "dorde cafe finished"), 1.0);
-    assert_eq!(word_overlap("", "anything"), 0.0);
-}
-
-#[test]
-fn put_overlap_warns_and_still_stores() {
+fn a_near_duplicate_put_prints_no_overlap_line_and_an_exact_one_dedupes() {
     let (_d, tmp) = tmpdir();
     let home = tmp.join("home");
     let t = now();
@@ -167,7 +157,7 @@ fn put_overlap_warns_and_still_stores() {
     }
 
     // new item: alpha beta gamma delta epsilon theta -> 5 of 6 words in m_fact_recent (83%),
-    // 4 of 6 in m_task_recent (67%), 1 of 6 in m_handoff_low (17%)
+    // 4 of 6 in m_task_recent (67%); the overlap warning was removed in 0.7.0, so stderr is empty
     let args = [
         "put",
         "--repo",
@@ -183,16 +173,7 @@ fn put_overlap_warns_and_still_stores() {
         get_item(&db(&home), &new_id).unwrap().unwrap().body,
         "alpha beta gamma delta epsilon theta"
     );
-    assert_eq!(
-        err,
-        format!(
-            "sm put: {new_id} shares 83% of its words with fact m_fact_recent ({h}): alpha beta gamma delta epsilon fact; \
-             if it replaces that item, run sm supersede m_fact_recent {new_id}\n\
-             sm put: {new_id} shares 67% of its words with task m_task_recent ({h}): alpha beta gamma delta; \
-             if it replaces that item, run sm supersede m_task_recent {new_id}\n",
-            h = &hour_ago[..16]
-        )
-    );
+    assert_eq!(err, "");
     // the same text again dedupes to the stored item: no new item, no warning
     let (code, out, err) = sm(&home, &args);
     assert_eq!((code, out.trim(), err.as_str()), (0, new_id.as_str(), ""));

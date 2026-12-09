@@ -466,12 +466,8 @@ fn put_query_show_round_trip_scoped_to_the_cwd_repo() {
     );
     let put = payload(&out[1]);
     assert_eq!(
-        (
-            put["created"].clone(),
-            put["overlaps"].clone(),
-            out[1]["result"]["isError"].clone()
-        ),
-        (json!(true), json!([]), json!(false))
+        (put["created"].clone(), out[1]["result"]["isError"].clone()),
+        (json!(true), json!(false))
     );
     let found = payload(&out[2]);
     assert_eq!(found["scope"], json!({"repo": "alpha", "all_repos": false}));
@@ -905,7 +901,7 @@ fn default_repo_maps_a_project_key_cwd_and_a_marker_folder_by_git() {
 }
 
 #[test]
-fn put_reports_overlap_with_a_recent_task() {
+fn a_near_duplicate_put_returns_no_overlaps_field() {
     let fx = Fx::new();
     let repo = fx.repo_dir();
     let (out, _) = fx.conv(
@@ -917,22 +913,9 @@ fn put_reports_overlap_with_a_recent_task() {
         &repo,
     );
     let (task, fact) = (payload(&out[1]), payload(&out[2]));
-    assert_eq!(task["overlaps"], json!([]));
-    let lines = fact["overlaps"].as_array().unwrap();
-    assert_eq!(lines.len(), 1);
-    let line = lines[0].as_str().unwrap();
-    assert!(
-        line.starts_with(&format!("sm put: {} shares ", fact["id"].as_str().unwrap())),
-        "{line}"
-    );
-    assert!(
-        line.ends_with(&format!(
-            "; if it replaces that item, run sm supersede {} {}",
-            task["id"].as_str().unwrap(),
-            fact["id"].as_str().unwrap()
-        )),
-        "{line}"
-    );
+    assert_ne!(task["id"], fact["id"]);
+    // the overlap warning was removed in 0.7.0: the reply holds only the id and created
+    assert_eq!(fact, json!({"id": fact["id"].clone(), "created": true}));
 }
 
 #[test]

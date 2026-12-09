@@ -6,7 +6,6 @@ use crate::py::argparse::Namespace;
 use crate::py::io::Out;
 use crate::py::str::strip;
 use crate::service::put::{PutArgs, run_put};
-use crate::service::upkeep::put_overlaps;
 
 const STDIN_HINT: &str =
     "sm put does not read stdin: give the text as an argument, as in sm put --tag <tag> \"<text>\"";
@@ -23,7 +22,7 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     if body_args.is_empty() {
         out.eprint(STDIN_HINT)?;
     }
-    let (item_id, created) = run_put(
+    let (item_id, _) = run_put(
         body,
         &PutArgs {
             tag: ns.get_str("tag"),
@@ -41,10 +40,5 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
         },
     )?;
     out.print(&item_id)?;
-    if created {
-        for line in put_overlaps(&item_id, None, None)? {
-            out.eprint(&line)?;
-        }
-    }
     Ok(0)
 }

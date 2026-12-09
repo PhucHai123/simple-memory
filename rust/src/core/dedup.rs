@@ -1,18 +1,15 @@
-//! Duplicate signals: normalized titles, IDF-weighted title cosine with a rare-token veto, and
-//! word overlap for the `sm put` warning.
+//! Duplicate signals: normalized titles and IDF-weighted title cosine with a rare-token veto.
 
 use std::collections::{BTreeSet, HashSet};
 
 use unicode_normalization::UnicodeNormalization;
 
 use crate::core::fold::fold;
-use crate::core::terms::folded_words;
 use crate::py;
 
 pub const COSINE_THRESHOLD: f64 = 0.8;
 pub const VETO_DF: usize = 10;
 pub const MIN_SHARED_TOKENS: usize = 2;
-pub const OVERLAP_WARN_SHARE: f64 = 0.5;
 
 /// `normalize_title(title)`: folded, punctuation and `_` to spaces (`[^\w\s]|_`), spaces collapsed.
 pub fn normalize_title(title: Option<&str>) -> String {
@@ -128,19 +125,10 @@ pub fn near_duplicate_score(
     (score >= COSINE_THRESHOLD && !veto_fires(a, b, &mut idf_of, theta)).then_some(score)
 }
 
-/// `word_overlap(new_text, other_text)`: share of the new text's distinct words the other holds.
-pub fn word_overlap(new_text: &str, other_text: &str) -> f64 {
-    let new_words: HashSet<String> = folded_words(new_text);
-    if new_words.is_empty() {
-        return 0.0;
-    }
-    let other: HashSet<String> = folded_words(other_text);
-    new_words.intersection(&other).count() as f64 / new_words.len() as f64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::terms::folded_words;
 
     fn table<'a>(pairs: &'a [(&'a str, f64)]) -> impl Fn(&str) -> f64 + 'a {
         move |t| pairs.iter().find(|(k, _)| *k == t).unwrap().1
@@ -159,8 +147,6 @@ mod tests {
             .collect();
         words.sort();
         assert_eq!(words, vec!["cafe", "dorde", "x_y"]);
-        assert_eq!(word_overlap("a b c d", "c d e"), 0.5);
-        assert_eq!(word_overlap("", "c d e"), 0.0);
     }
 
     #[test]

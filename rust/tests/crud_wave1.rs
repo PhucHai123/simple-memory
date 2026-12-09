@@ -2,7 +2,6 @@
 //! - Migration 0002 (fresh, v1 -> v2 upgrade, EXPLAIN QUERY PLAN index use)
 //! - `sm retire` (reasons, redaction, show output, errors, catch-up non-resurrection)
 //! - Append-only `sm amend` (fields, redaction, source detachment, legacy/turn, dedupe, no-op, errors)
-//! - Widened `put_overlaps` (durable items, boundary inputs, ordering and cap)
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -10,16 +9,14 @@ use std::path::{Path, PathBuf};
 use common::{git, open, put, scratch, sm, write};
 use rusqlite::Connection;
 use serde_json::json;
-use simple_memory::core::item::{Item, epoch_to_as_of, parse_as_of_epoch, validate_as_of};
+use simple_memory::core::item::{Item, validate_as_of};
 use simple_memory::error::SmError;
 use simple_memory::service::doctor::{import_lag, run_doctor};
 use simple_memory::service::import_::{run_automemory_import, run_import};
-use simple_memory::service::upkeep::put_overlaps;
 use simple_memory::store::connect::connect;
 use simple_memory::store::items::{
     AmendPatch, amend_item, get_item, put_item, retire_item, retire_item_with_reason,
 };
-use simple_memory::store::upkeep::durable_overlap_candidates;
 
 const FAKE_AWS_KEY_A: &str = "AKIAQQQQQQQQQQQQQQQQ";
 const FAKE_AWS_KEY_B: &str = "AKIAZZZZZZZZZZZZZZZZ";
@@ -553,7 +550,7 @@ fn catchup_does_not_resurrect_manually_retired_tasklog_handoff_or_automemory() {
 #[test]
 fn cli_amend_metadata_body_title_refs_tags_and_redaction() {
     let (_d, home) = scratch();
-    // Seed an existing active durable item in repo alpha to verify overlap warning on body amend.
+    // Seed an existing active durable item in repo alpha: a body amend that overlaps it prints nothing.
     let _peer = put(
         &home,
         &[
@@ -631,8 +628,8 @@ fn cli_amend_metadata_body_title_refs_tags_and_redaction() {
     assert_eq!(v2.title, "Initial line one");
     assert_eq!(v2.body, "Initial line one\nSecond detail line");
 
-    // 2) Body amend when old.title == default_title(&old.body) recomputes title AND triggers
-    //    put_overlaps warning on stderr!
+    // 2) Body amend when old.title == default_title(&old.body) recomputes title; it prints no
+    //    overlap warning (removed in 0.7.0).
     let (code, out, err) = sm(
         &home,
         &[
@@ -642,14 +639,8 @@ fn cli_amend_metadata_body_title_refs_tags_and_redaction() {
             "quartz basalt granite marble obsidian",
         ],
     );
-    assert_eq!(code, 0);
+    assert_eq!((code, err.as_str()), (0, ""));
     let v3_id = out.trim().to_string();
-    assert!(
-        err.contains(&format!(
-            "sm put: {v3_id} shares 80% of its words with fact"
-        )),
-        "expected overlap warning on stderr, got: {err}"
-    );
     let v3 = get_item(&conn, &v3_id).unwrap().unwrap();
     assert_eq!(v3.title, "quartz basalt granite marble obsidian");
     assert_eq!(v3.body, "quartz basalt granite marble obsidian");
@@ -1135,238 +1126,6 @@ fn amend_dedupe_collision_noop_formatting_preservation_and_errors() {
             .unwrap_err()
         ),
         "ValueError: Cannot amend retired item m_b"
-    );
-}
-
-// ------------------------------------------------------------------ Widened put_overlaps
-
-#[test]
-fn put_overlaps_widened_durable_items_boundaries_ordering_and_cap() {
-    let (_d, home) = scratch();
-    let h = home.to_str().unwrap();
-    let conn = open(&home);
-    let now = parse_as_of_epoch(Some("2026-11-20T12:00:00+00:00")).unwrap();
-    let two_years_ago = "2024-05-10T09:00:00+00:00";
-
-    // Seed old durable items (fact, decision, learning) plus non-matching kinds/repos/statuses.
-    for (id, repo, kind, as_of, text) in [
-        (
-            "m_d1",
-            "alpha",
-            "decision",
-            "2024-05-10T09:00:00+00:00",
-            "cedar birch maple spruce willow walnut",
-        ),
-        (
-            "m_d2",
-            "alpha",
-            "learning",
-            "2025-01-01T09:00:00+00:00",
-            "cedar birch maple spruce pine",
-        ),
-        (
-            "m_d3",
-            "alpha",
-            "fact",
-            "2025-06-01T09:00:00+00:00",
-            "cedar birch maple spruce oak",
-        ),
-        (
-            "m_d4",
-            "alpha",
-            "fact",
-            "2025-06-01T09:00:00+00:00",
-            "cedar birch maple spruce elm",
-        ),
-        (
-            "m_d5",
-            "alpha",
-            "fact",
-            two_years_ago,
-            "cedar birch maple alder beech",
-        ),
-        (
-            "m_d6",
-            "alpha",
-            "fact",
-            "2024-01-01T09:00:00+00:00",
-            "cedar birch maple aspen ash",
-        ),
-        (
-            "m_d7",
-            "alpha",
-            "learning",
-            "2023-01-01T09:00:00+00:00",
-            "cedar birch maple larch fir",
-        ),
-        // Excluded: episode kind, other repo, superseded durable item, prefix-only match.
-        (
-            "m_ep",
-            "alpha",
-            "episode",
-            &epoch_to_as_of(now - 600.0).unwrap(),
-            "cedar birch maple spruce willow episode",
-        ),
-        (
-            "m_other_repo",
-            "beta",
-            "fact",
-            two_years_ago,
-            "cedar birch maple spruce willow",
-        ),
-        (
-            "m_sup_fact",
-            "alpha",
-            "fact",
-            two_years_ago,
-            "cedar birch maple spruce willow extra",
-        ),
-        (
-            "m_prefix_only",
-            "alpha",
-            "fact",
-            two_years_ago,
-            "cedars birches maples spruces willows",
-        ),
-    ] {
-        put_item(
-            &conn,
-            &Item {
-                as_of: as_of.into(),
-                ..Item::bare(id, repo, kind, text, text, "decided")
-            }
-            .post_init(),
-            None,
-        )
-        .unwrap();
-    }
-    retire_item_with_reason(&conn, "m_sup_fact", "old").unwrap();
-
-    let target = Item {
-        as_of: "2026-11-20T12:00:00+00:00".into(),
-        ..Item::bare(
-            "m_target",
-            "alpha",
-            "fact",
-            "cedar birch maple spruce willow",
-            "cedar birch maple spruce willow",
-            "decided",
-        )
-    }
-    .post_init();
-    assert_eq!(
-        put_item(&conn, &target, None).unwrap(),
-        ("m_target".to_string(), true)
-    );
-
-    // Prefix-only item is NOT returned by exact-quoted FTS5 durable_overlap_candidates.
-    let cand_ids: Vec<String> = durable_overlap_candidates(&conn, &target, 10)
-        .unwrap()
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert!(
-        !cand_ids.contains(&"m_prefix_only".to_string()),
-        "{cand_ids:?}"
-    );
-    assert!(!cand_ids.contains(&"m_ep".to_string()), "{cand_ids:?}");
-    assert!(
-        !cand_ids.contains(&"m_other_repo".to_string()),
-        "{cand_ids:?}"
-    );
-    assert!(
-        !cand_ids.contains(&"m_sup_fact".to_string()),
-        "{cand_ids:?}"
-    );
-
-    // Ordering: share DESC (100%: m_d1; 80%: m_d3 & m_d4 tied on 2025-06-01 -> id ASC, then m_d2 2025-01-01;
-    // 60%: m_d5 2024-05-10), capped at 5 (m_d6 and m_d7 dropped).
-    let lines = put_overlaps("m_target", Some(h), Some(now)).unwrap();
-    assert_eq!(lines.len(), 5, "{lines:?}");
-    let expected_order = [
-        ("100%", "decision", "m_d1"),
-        ("80%", "fact", "m_d3"),
-        ("80%", "fact", "m_d4"),
-        ("80%", "learning", "m_d2"),
-        ("60%", "fact", "m_d5"),
-    ];
-    for (line, (pct, kind, id)) in lines.iter().zip(expected_order) {
-        let want = format!("sm put: m_target shares {pct} of its words with {kind} {id} (");
-        assert!(line.starts_with(&want), "got: {line}\nwant prefix: {want}");
-    }
-
-    // Boundary 1: Symbol-only body does NOT fail with FTS5 MATCH '' error.
-    let sym = sample_item("m_sym", "alpha", "fact", "!!! --- ???", "decided");
-    put_item(&conn, &sym, None).unwrap();
-    assert_eq!(
-        put_overlaps("m_sym", Some(h), Some(now)).unwrap(),
-        Vec::<String>::new()
-    );
-
-    // Boundary 2: Stopword-only / 1-char-only body falls back to all deduped word_runs.
-    put_item(
-        &conn,
-        &sample_item("m_stop_a", "gamma", "fact", "the and to a", "decided"),
-        None,
-    )
-    .unwrap();
-    put_item(
-        &conn,
-        &sample_item("m_stop_b", "gamma", "fact", "the and to b", "decided"),
-        None,
-    )
-    .unwrap();
-    let stop_lines = put_overlaps("m_stop_b", Some(h), Some(now)).unwrap();
-    assert_eq!(stop_lines.len(), 1, "{stop_lines:?}");
-    assert!(
-        stop_lines[0].contains("shares 75% of its words with fact m_stop_a"),
-        "{}",
-        stop_lines[0]
-    );
-
-    // Boundary 3: FTS5 operator keywords + quotes + parens + Unicode accents work cleanly.
-    put_item(
-        &conn,
-        &sample_item(
-            "m_uni_a",
-            "delta",
-            "decision",
-            "dorde cafe NOT NEAR quote parens",
-            "decided",
-        ),
-        None,
-    )
-    .unwrap();
-    put_item(
-        &conn,
-        &sample_item(
-            "m_uni_b",
-            "delta",
-            "fact",
-            "Đorđe café \"NOT\" (NEAR) *quote*",
-            "decided",
-        ),
-        None,
-    )
-    .unwrap();
-    let uni_lines = put_overlaps("m_uni_b", Some(h), Some(now)).unwrap();
-    assert_eq!(uni_lines.len(), 1, "{uni_lines:?}");
-    assert!(
-        uni_lines[0].contains("shares 100% of its words with decision m_uni_a"),
-        "{}",
-        uni_lines[0]
-    );
-
-    // Boundary 4: non-positive limit returns empty rather than SQLite LIMIT -1 (unbounded).
-    assert!(
-        durable_overlap_candidates(&conn, &target, 0)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        durable_overlap_candidates(&conn, &target, -1)
-            .unwrap()
-            .is_empty()
     );
 }
 

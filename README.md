@@ -127,7 +127,7 @@ sm put --kind decision --tag decided --supersedes m_01M7R3512K8Q9V4X7B2N6M3P1R \
   "Raise HTTP connection pool to 24 sockets per worker after read-replica split"
 ```
 
-`sm put` refuses writes without `--tag`, and requires `--evidence` for `executed` and `verified` items. Duplicate active bodies in the same repo return the existing item ID. When a new item overlaps active work items (`task`, `handoff`) from the last 24 hours or active durable items (`fact`, `decision`, `learning`) in the same repo, `sm put` prints a warning to stderr.
+`sm put` refuses writes without `--tag`, and requires `--evidence` for `executed` and `verified` items. Duplicate active bodies in the same repo return the existing item ID; near-duplicates are stored as new items, and `sm upkeep --report` lists them for review.
 
 ## Agent integrations
 
@@ -177,7 +177,7 @@ Speaks JSON-RPC 2.0 over stdio (`MCP 2026-07-28` stateless metadata and `2024-11
 | `memory_list` | optional `limit`, `offset`, `kind`, `tag`, `source`, `since`, `until`, `status`, `include_history`, `all_repos`, `repo`, `in` | Browse items newest-first without a query |
 | `memory_show` | `ids` (non-empty array) | Full body, refs, and provenance per ID |
 | `memory_related` | `id`; optional `limit` | Supersede chain, shared refs, same session |
-| `memory_put` | `text`, `tag`; optional `kind`, `evidence`, `refs`, `supersedes`, `repo` | Store item, redact secrets, warn on overlaps |
+| `memory_put` | `text`, `tag`; optional `kind`, `evidence`, `refs`, `supersedes`, `repo` | Store item, redact secrets |
 | `memory_amend` | `id`; optional `text`, `title`, `kind`, `tag`, `evidence`, `repo`, `add_refs`, `remove_refs`, `refs`, `add_tags`, `remove_tags`, `tags`, `as_of` | Append-only update (creates a new item and supersedes `id`) |
 | `memory_retire` | `id`; optional `reason` | Soft-retire an active item with no replacement |
 | `memory_supersede` | `old_id`, `new_id` | Retire `old_id` in favor of `new_id` |

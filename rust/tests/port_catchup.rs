@@ -448,12 +448,7 @@ fn amending_two_task_items_with_one_body_keeps_both_through_catchup() {
         let mut argv = vec!["amend", id];
         argv.extend_from_slice(args);
         let (code, out, err) = sm(&e.home, &argv);
-        // a new body may print the overlap hint for the other item; nothing else
-        assert_eq!(code, 0, "{args:?}: {err}");
-        assert!(
-            err.is_empty() || err.contains(" shares "),
-            "{args:?}: {err}"
-        );
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}");
         out.trim().to_string()
     };
     let a = amend(

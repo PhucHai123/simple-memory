@@ -24,7 +24,6 @@ use crate::service::related::{DEFAULT_RELATED_LIMIT, related_json, run_related};
 use crate::service::retire::run_retire;
 use crate::service::show::run_show_many;
 use crate::service::supersede::run_supersede;
-use crate::service::upkeep::put_overlaps;
 use crate::service::usage::log_usage;
 use crate::sources::{dict, s, value_get};
 use crate::store::items::AmendPatch;
@@ -504,15 +503,7 @@ impl Server {
             ..Default::default()
         };
         let (item_id, created) = run_put(str_arg(a, "text"), &p)?;
-        let overlaps = if created {
-            put_overlaps(&item_id, self.home.as_deref(), None)?
-        } else {
-            Vec::new()
-        };
-        Ok((
-            json!({"id": item_id, "created": created, "overlaps": overlaps}),
-            false,
-        ))
+        Ok((json!({"id": item_id, "created": created}), false))
     }
 
     fn supersede(&self, a: &Args) -> Result<(Value, bool), SmError> {
@@ -622,11 +613,6 @@ impl Server {
             as_of: opt_str(a, "as_of"),
         };
         let (new_id, body_changed) = run_amend(id, &patch, home)?;
-        let overlaps = if body_changed {
-            put_overlaps(&new_id, home, None)?
-        } else {
-            Vec::new()
-        };
         let old_id = py::str::strip(id);
         log_usage(
             "amend",
@@ -640,7 +626,6 @@ impl Server {
                 "old_id": old_id,
                 "id": new_id,
                 "body_changed": body_changed,
-                "overlaps": overlaps,
             }),
             false,
         ))

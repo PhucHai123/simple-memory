@@ -8,7 +8,7 @@
 |---|---|---|
 | Write path | Single transaction via `sm put`, `sm amend`, `sm retire`, or batch importers (`tasklog`, `handoff`, `automemory`, `capture`), redacting secrets before SQLite write | Agents must supply an evidence `--tag` (and `--evidence` for `executed` / `verified`); `sm amend` is append-only (new ULID + supersede in one transaction) |
 | Retrieval | Exact ref match > word-boundary phrase > accented hit > BM25 scaled by (bias + recency), active-first under `--include-history`, match-centered snippets (`rust/src/core/rank.rs` `match_snippet`), absolute or relative `--since`/`--until` (`sm_epoch`), `--source` prefix ranges (`items_source`), and newest-first `sm list` | No vector index and no synonym expansion: a query finds the words it holds |
-| Maintenance | Detached one-pass `sm import catch-up` launched by `sm hook prompt` every `[catch_up] interval_minutes` (default `10`), plus explicit `sm doctor` / `sm upkeep` | Near-duplicate prose stays until `sm supersede`, `sm retire`, or `sm upkeep --report` review; `put_overlaps` warns on 24 h `task`/`handoff` items and top-10 same-repo durable items (`fact`/`decision`/`learning`) |
+| Maintenance | Detached one-pass `sm import catch-up` launched by `sm hook prompt` every `[catch_up] interval_minutes` (default `10`), plus explicit `sm doctor` / `sm upkeep` | Near-duplicate prose stays until `sm supersede`, `sm retire`, or `sm upkeep --report` review; `sm put` returns the existing ID for an exact duplicate body and warns on nothing else |
 
 ## Storage and dual FTS5 indexes
 

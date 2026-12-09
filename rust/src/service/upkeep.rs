@@ -3,25 +3,18 @@ use std::collections::{HashMap, HashSet};
 use indexmap::IndexMap;
 
 use crate::config::{get_db_path, get_home, load_config};
-use crate::core::dedup::{
-    OVERLAP_WARN_SHARE, VETO_DF, idf, near_duplicate_score, normalize_title, word_overlap,
-};
+use crate::core::dedup::{VETO_DF, idf, near_duplicate_score, normalize_title};
 use crate::core::item::parse_as_of_epoch;
 use crate::error::SmError;
-use crate::py::float::{format_percent, round_ndigits};
+use crate::py::float::round_ndigits;
 use crate::py::path::PyPath;
-use crate::py::str::{slice, split};
+use crate::py::str::split;
 use crate::store::connect::connect;
-use crate::store::items::get_item;
 use crate::store::upkeep::{
-    HandoffCounts, TagRow, TitleRow, WorkRow, active_rows_with_tags, active_title_rows,
-    durable_overlap_candidates, handoff_claims, recent_active_work_items,
+    HandoffCounts, TagRow, TitleRow, active_rows_with_tags, active_title_rows, handoff_claims,
     supersede_session_handoffs,
 };
 
-pub const OVERLAP_WINDOW_SECONDS: f64 = 24.0 * 3600.0;
-pub const DURABLE_OVERLAP_LIMIT: i64 = 10;
-pub const MAX_OVERLAP_WARNINGS: usize = 5;
 /// A token in more titles than this seeds no candidate pair (it still weighs in the cosine).
 pub const PAIR_SEED_MAX_DF: usize = 300;
 /// An active item with one of these tags older than STALE_DAYS is a stale plan or guess.
@@ -217,72 +210,12 @@ pub fn run_report(home: Option<&str>, now: Option<f64>) -> Result<Report, SmErro
     })
 }
 
-/// `put_overlaps(item_id, home=..., now=...)`: warning lines for the repo's recent active task and
-/// handoff items (24h) and active durable items (`fact`, `decision`, `learning`) that hold at
-/// least half of the new item's distinct words, sorted best/newest first and capped at
-/// `MAX_OVERLAP_WARNINGS`.
-pub fn put_overlaps(
-    item_id: &str,
-    home: Option<&str>,
-    now: Option<f64>,
-) -> Result<Vec<String>, SmError> {
-    let since = now.unwrap_or_else(crate::clock::now_epoch) - OVERLAP_WINDOW_SECONDS;
-    let (item, others) = {
-        let conn = connect(get_db_path(home)?.as_str(), None)?;
-        let item = get_item(&conn, item_id)?
-            .ok_or_else(|| SmError::key(&format!("Item not found: {item_id}")))?;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut others: Vec<WorkRow> = Vec::new();
-        for o in recent_active_work_items(&conn, &item.repo, since, &item.id)? {
-            if seen.insert(o.id.clone()) {
-                others.push(o);
-            }
-        }
-        for o in durable_overlap_candidates(&conn, &item, DURABLE_OVERLAP_LIMIT)? {
-            if seen.insert(o.id.clone()) {
-                others.push(o);
-            }
-        }
-        (item, others)
-    };
-    let new_text = format!("{}\n{}", item.title, item.body);
-    let mut hits: Vec<(f64, f64, WorkRow)> = Vec::new();
-    for o in others {
-        let share = word_overlap(&new_text, &format!("{}\n{}", o.title, o.body));
-        if share >= OVERLAP_WARN_SHARE {
-            let epoch = parse_as_of_epoch(Some(&o.as_of))?;
-            hits.push((share, epoch, o));
-        }
-    }
-    hits.sort_by(|(sa, ea, a), (sb, eb, b)| {
-        sb.total_cmp(sa)
-            .then_with(|| eb.total_cmp(ea))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    hits.truncate(MAX_OVERLAP_WARNINGS);
-    let mut lines = Vec::with_capacity(hits.len());
-    for (share, _, o) in hits {
-        let title = split(&o.title).join(" ");
-        lines.push(format!(
-            "sm put: {} shares {} of its words with {} {} ({}): {}; if it replaces that item, run sm supersede {} {}",
-            item.id,
-            format_percent(share, 0),
-            o.kind,
-            o.id,
-            slice(&o.as_of, None, Some(16)),
-            slice(&title, None, Some(80)),
-            o.id,
-            item.id
-        ));
-    }
-    Ok(lines)
-}
-
 #[cfg(test)]
 mod tests {
     // Each home in a tempdir.
     use super::*;
-    use crate::core::item::{Item, epoch_to_as_of};
+    use crate::core::item::Item;
+    use crate::store::items::get_item;
     use crate::store::items::put_item;
     use crate::store::upkeep::HandoffCounts;
 
@@ -946,130 +879,6 @@ mod tests {
             .map(|p| (p.a.as_str(), p.b.as_str()))
             .collect();
         assert_eq!(pairs, vec![("m_p1", "m_p2")]);
-    }
-
-    #[test]
-    fn put_overlap_warns_on_recent_active_work_items_of_the_repo() {
-        let (_d, h) = tmp();
-        let now = epoch("2026-11-02T12:00:00+00:00");
-        let hour_ago = epoch_to_as_of(now - 3600.0).unwrap();
-        let day_and_minute_ago = epoch_to_as_of(now - 24.0 * 3600.0 - 60.0).unwrap();
-        for (id, repo, kind, as_of, text) in [
-            (
-                "m_task_recent",
-                "a",
-                "task",
-                &hour_ago,
-                "alpha beta gamma delta",
-            ),
-            (
-                "m_task_old",
-                "a",
-                "task",
-                &day_and_minute_ago,
-                "alpha beta gamma delta epsilon",
-            ),
-            (
-                "m_task_other_repo",
-                "b",
-                "task",
-                &hour_ago,
-                "alpha beta gamma delta epsilon",
-            ),
-            (
-                "m_fact_recent",
-                "a",
-                "fact",
-                &hour_ago,
-                "alpha beta gamma delta epsilon fact",
-            ),
-            (
-                "m_task_done",
-                "a",
-                "task",
-                &hour_ago,
-                "alpha beta gamma delta epsilon done",
-            ),
-            ("m_handoff_low", "a", "handoff", &hour_ago, "alpha zeta"),
-            (
-                "m_new",
-                "a",
-                "fact",
-                &epoch_to_as_of(now).unwrap(),
-                "alpha beta gamma delta epsilon theta",
-            ),
-        ] {
-            put(
-                &h,
-                Item {
-                    as_of: as_of.clone(),
-                    ..Item::bare(id, repo, kind, text, text, "assumed")
-                },
-            );
-        }
-        db(&h)
-            .execute(
-                "UPDATE items SET status = 'superseded' WHERE id = 'm_task_done'",
-                [],
-            )
-            .unwrap();
-        assert_eq!(
-            put_overlaps("m_new", Some(&h), Some(now)).unwrap(),
-            vec![
-                format!(
-                    "sm put: m_new shares 83% of its words with fact m_fact_recent ({}): alpha beta gamma delta epsilon fact; \
-                     if it replaces that item, run sm supersede m_fact_recent m_new",
-                    &hour_ago[..16]
-                ),
-                format!(
-                    "sm put: m_new shares 67% of its words with task m_task_recent ({}): alpha beta gamma delta; \
-                     if it replaces that item, run sm supersede m_task_recent m_new",
-                    &hour_ago[..16]
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn put_overlap_window_and_share_boundaries() {
-        let (_d, h) = tmp();
-        let now = epoch("2026-11-02T12:00:00+00:00");
-        put(
-            &h,
-            Item {
-                as_of: "2026-11-01T12:00:00+00:00".into(),
-                ..Item::bare("m_edge_time", "a", "handoff", "t", "one two", "assumed")
-            },
-        );
-        put(
-            &h,
-            Item {
-                as_of: "2026-11-02T12:00:00+00:00".into(),
-                ..Item::bare(
-                    "m_new",
-                    "a",
-                    "task",
-                    "one two three four",
-                    "one two three four",
-                    "assumed",
-                )
-            },
-        );
-        // exactly 24 hours old and exactly half of the words: both on the warning side of the line
-        let lines = put_overlaps("m_new", Some(&h), Some(now)).unwrap();
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0]
-                .contains("shares 50% of its words with handoff m_edge_time (2026-11-01T12:00)"),
-            "{}",
-            lines[0]
-        );
-        assert_eq!(
-            put_overlaps("m_new", Some(&h), Some(now + 1.0)).unwrap(),
-            Vec::<String>::new()
-        );
-        let e = put_overlaps("m_missing", Some(&h), Some(now)).unwrap_err();
-        assert_eq!(e.python_text(), "KeyError: 'Item not found: m_missing'");
     }
 
     #[test]
