@@ -239,6 +239,9 @@ fn resolve_yaml_node(node: YamlOwned) -> Result<YamlOwned, String> {
                 .collect::<Result<_, _>>()?,
         ),
         YamlOwned::Mapping(m) => resolve_mapping(m)?,
+        // The loader wraps a list or mapping whose tag is not a core tag; `YamlGuard` lets only
+        // the non-specific `!` through, which the YAML 1.1 loader read as no tag at all.
+        YamlOwned::Tagged(_, inner) => resolve_yaml_node(*inner)?,
         other => other,
     })
 }
@@ -1514,6 +1517,41 @@ mod tests {
             "YAML document expands to too many nodes (its aliases copy more than 750000 nodes and \
              scalar bytes)",
             "40 merges cost 960,080, where the aliases alone cost 480,040"
+        );
+    }
+
+    #[test]
+    fn a_non_specific_tag_on_a_list_or_mapping_reads_its_contents() {
+        // expected values: the 0.7.0 import (YAML 1.1 loader) of the same files
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "a.yaml",
+            b"a: &a {p: 1}\nid: t\ntitle: ! [x]\nresults:\n  - ! {x: 1, y: [1, 2]}\n  - ! [a, b]\n  \
+              - ! {<<: *a, q: 2}\n  - ! {x: [! {y: 1}]}\ncommits: ! [abc, 08047812]\n",
+        ))
+        .unwrap();
+        assert_eq!(it.title, "['x']");
+        assert_eq!(
+            it.body,
+            "Results:\n- {'x': 1, 'y': [1, 2]}\n- ['a', 'b']\n- {'p': 1, 'q': 2}\n- {'x': [{'y': 1}]}",
+            "a `<<` inside a `!` mapping merges"
+        );
+        assert_eq!(
+            it.evidence, "abc, 08047812",
+            "a `!` list of commits is iterated"
+        );
+        let it = parse_tasklog_file(&write(d.path(), "b.yaml", b"--- !\nid: t\nresults: [a]\n"))
+            .unwrap();
+        assert_eq!(
+            (it.source.as_str(), it.body.as_str()),
+            ("task:t", "Results:\n- a"),
+            "a document tagged `!` is a mapping of task log fields"
+        );
+        assert_eq!(
+            load_yaml_single("! [yes, 1.0e-7, 12, \"q\"]").unwrap(),
+            load_yaml_single("[yes, 1.0e-7, 12, \"q\"]").unwrap(),
+            "the scalars inside read as if the list had no tag"
         );
     }
 
