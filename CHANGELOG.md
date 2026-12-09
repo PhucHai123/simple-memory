@@ -17,6 +17,7 @@
   - An `as_of` or `modified` date or time in quotes, such as `as_of: "2026-10-25 10:30:00 +07:00"`, is read as that date. The file's modified time was used.
   - An impossible date or time such as `2026-13-01` or `2026-10-25 25:30:00` is text, so the file imports. It was refused.
   - A tag outside the YAML 1.2 core schema refuses the file, as an unknown tag did before. This now includes `!!binary`, `!!set`, `!!omap`, `!!pairs` and `!!timestamp`, which used to import. A core tag on a value that does not fit it, such as `!!bool yes`, also refuses the file.
+  - A value tagged with a bare `!`, such as `! 12` or `! yes`, is text, as YAML 1.2 resolves it. It was read as if it had no tag, so `! 12` was 12. A list or mapping tagged `!` reads as before.
   - A mapping with two `<<` merge keys is refused. Put the mappings in one list: `<<: [*a, *b]`. One `<<` key still merges.
   - A plain `<<` or `=` that is not a merge key is text, and `commits: 2026-10-25` is one commit id. Each was refused.
   - A list or mapping used as a mapping key, such as `{? [a] : 1}`, imports and prints as `{['a']: 1}`. It was refused.
