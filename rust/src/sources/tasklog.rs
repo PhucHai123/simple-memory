@@ -53,12 +53,22 @@ fn is_leading_zero_non_octal(s: &str) -> bool {
         && body.bytes().any(|b| b == b'8' || b == b'9')
 }
 
+/// Plain decimal integer outside the i64 range: saphyr reads it as a float, so
+/// `12345678901234567890` became `12345678901234567000.0`. YAML 1.1 read it as a whole number
+/// and printed every digit; it stays text as written.
+fn is_int_past_i64(s: &str) -> bool {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_err()
+}
+
 fn resolve_yaml_node(node: YamlOwned) -> YamlOwned {
     match node {
         YamlOwned::Representation(raw, style, tag) => {
             if tag.is_none()
                 && style == ScalarStyle::Plain
-                && (is_dotless_exponent(&raw) || is_leading_zero_non_octal(&raw))
+                && (is_dotless_exponent(&raw)
+                    || is_leading_zero_non_octal(&raw)
+                    || is_int_past_i64(&raw))
             {
                 return YamlOwned::Value(ScalarOwned::String(raw));
             }
@@ -998,6 +1008,38 @@ mod tests {
             load_yaml_single("id: a\n...\n").unwrap(),
             load_yaml_single("id: a\n").unwrap(),
             "an end marker with no document after it is one document"
+        );
+    }
+
+    #[test]
+    fn integers_past_64_bits_keep_every_digit() {
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let nines = "9".repeat(4300);
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "big.yaml",
+            format!(
+                "id: 12345678901234567890\ntitle: {nines}\ncommits: [18446744073709551616, 7]\n\
+                 results:\n  - -9223372036854775809\n  - 9223372036854775807\n"
+            )
+            .as_bytes(),
+        ))
+        .unwrap();
+        assert_eq!(it.source, "task:12345678901234567890");
+        assert_eq!(it.title, nines);
+        assert_eq!(it.evidence, "18446744073709551616, 7");
+        assert_eq!(
+            it.body, "Results:\n- -9223372036854775809\n- 9223372036854775807",
+            "one past i64::MIN stays text; i64::MAX is still a number"
+        );
+        assert_eq!(
+            load_yaml_single("9223372036854775807").unwrap(),
+            YamlOwned::Value(ScalarOwned::Integer(i64::MAX))
+        );
+        assert_eq!(
+            load_yaml_single("12345678901234567890.5").unwrap(),
+            YamlOwned::Value(ScalarOwned::FloatingPoint(12345678901234567890.5.into())),
+            "a long number with a decimal point is still a float"
         );
     }
 

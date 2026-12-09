@@ -608,6 +608,22 @@ mod tests {
     }
 
     #[test]
+    fn a_field_integer_past_64_bits_keeps_every_digit() {
+        let d = tmp();
+        let digits = "1".repeat(4301);
+        let mf = parse_memory_file(&write(
+            d.path(),
+            "p/memory/big.md",
+            &format!("---\nname: {digits}\ndescription: 98765432109876543210\n---\nB\n"),
+        ))
+        .unwrap();
+        assert_eq!(
+            (mf.name.as_str(), mf.title.as_str(), mf.yaml_error),
+            (digits.as_str(), "98765432109876543210", false)
+        );
+    }
+
+    #[test]
     fn parse_horizontal_rule_without_frontmatter_keeps_whole_text() {
         let d = tmp();
         let mf = parse_memory_file(&write(
