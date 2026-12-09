@@ -392,37 +392,37 @@ fn argparse_root_cases() {
     assert_err(
         vec![Arg::Text("qury".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'qury', maybe you meant 'query'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'qury', maybe you meant 'query'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 18
     assert_err(
         vec![Arg::Text("quer".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'quer', maybe you meant 'query'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'quer', maybe you meant 'query'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 19
     assert_err(
         vec![Arg::Text("Put".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'Put', maybe you meant 'put'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'Put', maybe you meant 'put'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 20
     assert_err(
         vec![Arg::Text("impor".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'impor', maybe you meant 'import'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'impor', maybe you meant 'import'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 21
     assert_err(
         vec![Arg::Text("hook2".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'hook2', maybe you meant 'hook'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'hook2', maybe you meant 'hook'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 22
     assert_err(
         vec![Arg::Text("-".to_string())],
         2,
-        "sm: error: argument command: invalid choice: '-' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '-' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 23
     assert_err(
@@ -438,67 +438,67 @@ fn argparse_root_cases() {
             Arg::Text("put".to_string()),
         ],
         2,
-        "sm: error: argument command: invalid choice: '--' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '--' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 26
     assert_err(
         vec![Arg::Text("".to_string())],
         2,
-        "sm: error: argument command: invalid choice: '' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 27
     assert_err(
         vec![Arg::Text("".to_string()), Arg::Text("x".to_string())],
         2,
-        "sm: error: argument command: invalid choice: '' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 28
     assert_err(
         vec![Arg::Text(S("x").repeat(250))],
         2,
-        "sm: error: argument command: invalid choice: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 29
     assert_err(
         vec![Arg::Text(format!("qu{}", S("e").repeat(300)))],
         2,
-        "sm: error: argument command: invalid choice: 'queeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'queeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 30
     assert_err(
         vec![Arg::Text(S("querx").repeat(50))],
         2,
-        "sm: error: argument command: invalid choice: 'querxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerx' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'querxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerxquerx' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 31
     assert_err(
         vec![Arg::Text("\u{65e5}\u{672c}".to_string())],
         2,
-        "sm: error: argument command: invalid choice: '\u{65e5}\u{672c}' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '\u{65e5}\u{672c}' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 32
     assert_err(
         vec![Arg::Bytes(vec![0xff])],
         2,
-        "sm: error: argument command: invalid choice: '\\udcff' (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: '\\udcff' (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 33
     assert_err(
         vec![Arg::Bytes(vec![0x71, 0x75, 0xff, 0x65, 0x72, 0x79])],
         2,
-        "sm: error: argument command: invalid choice: 'qu\\udcffery', maybe you meant 'query'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'qu\\udcffery', maybe you meant 'query'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 34
     assert_err(
         vec![Arg::Text("acp".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'acp', maybe you meant 'mcp'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'acp', maybe you meant 'mcp'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 35
     assert_err(
         vec![Arg::Text("bcp".to_string())],
         2,
-        "sm: error: argument command: invalid choice: 'bcp', maybe you meant 'mcp'? (choose from 'put', 'query', 'search', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
+        "sm: error: argument command: invalid choice: 'bcp', maybe you meant 'mcp'? (choose from 'put', 'query', 'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', 'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', 'update')",
     );
     // case 36
     assert_err(
@@ -2901,39 +2901,6 @@ fn argparse_query_cases() {
         ],
         2,
         "sm query: error: argument --in: not allowed with argument --repo",
-    );
-    assert_ok_fields(
-        vec![
-            Arg::Text("search".to_string()),
-            Arg::Text("alpha".to_string()),
-            Arg::Text("beta".to_string()),
-            Arg::Text("--limit".to_string()),
-            Arg::Text("3".to_string()),
-        ],
-        base_query(),
-        vec![
-            ("command", V::Str("search".to_string())),
-            (
-                "query",
-                V::List(vec![
-                    V::Str("alpha".to_string()),
-                    V::Str("beta".to_string()),
-                ]),
-            ),
-            ("limit", V::Int(3)),
-        ],
-    );
-    assert_err(
-        vec![
-            Arg::Text("search".to_string()),
-            Arg::Text("x".to_string()),
-            Arg::Text("--in".to_string()),
-            Arg::Text("acme".to_string()),
-            Arg::Text("--repo".to_string()),
-            Arg::Text("anvil".to_string()),
-        ],
-        2,
-        "sm search: error: argument --repo: not allowed with argument --in",
     );
     // wave2: --source (repeatable comma list), --since, --until
     assert_ok_fields(

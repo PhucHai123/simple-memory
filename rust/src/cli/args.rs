@@ -306,9 +306,6 @@ pub fn build_parser() -> Parser {
     );
     add_query_args(p_query);
 
-    let p_search = sub.add_parser("search", "Alias for `sm query`");
-    add_query_args(p_search);
-
     let p_show = sub.add_parser(
         "show",
         "Show full body and provenance of items, in the order given",

@@ -89,7 +89,7 @@ fn version_flags_print_060() {
 }
 
 #[test]
-fn query_unquoted_multi_word_search_alias_and_in_repo_conflict() {
+fn query_unquoted_multi_word_and_in_repo_conflict() {
     let fx = Fx::new();
     let id = fx.put(&[
         "--repo",
@@ -112,29 +112,34 @@ fn query_unquoted_multi_word_search_alias_and_in_repo_conflict() {
         "query", "cobalt", "rollout", "--repo", "anvil", "--format", "json",
     ]);
     assert_eq!(c2, 0, "{e2}");
-    let (c3, alias, e3) = fx.sm(&[
-        "search", "cobalt", "rollout", "--repo", "anvil", "--format", "json",
-    ]);
-    assert_eq!(c3, 0, "{e3}");
 
     let v1: Value = serde_json::from_str(&quoted).unwrap();
     let v2: Value = serde_json::from_str(&unquoted).unwrap();
-    let v3: Value = serde_json::from_str(&alias).unwrap();
     assert_eq!(v1, v2);
-    assert_eq!(v1, v3);
     assert_eq!(v1["results"][0]["id"], id);
 
-    // --in and --repo are mutually exclusive (exit 2) on both query and search.
+    // --in and --repo are mutually exclusive (exit 2).
     let (code, _, err) = fx.sm(&["query", "cobalt", "--in", "acme", "--repo", "anvil"]);
     assert_eq!(code, 2);
     assert!(
         err.contains("sm query: error: argument --repo: not allowed with argument --in"),
         "{err}"
     );
-    let (code, _, err) = fx.sm(&["search", "cobalt", "--repo", "anvil", "--in", "acme"]);
-    assert_eq!(code, 2);
-    assert!(
-        err.contains("sm search: error: argument --in: not allowed with argument --repo"),
+}
+
+#[test]
+fn search_was_removed_and_is_an_invalid_command() {
+    let fx = Fx::new();
+    let (code, out, err) = fx.sm(&["search", "cobalt", "--repo", "anvil"]);
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert_eq!(
+        err.lines().last(),
+        Some(
+            "sm: error: argument command: invalid choice: 'search' (choose from 'put', 'query', \
+             'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', \
+             'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', \
+             'update')"
+        ),
         "{err}"
     );
 }
@@ -185,7 +190,7 @@ fn query_brief_includes_repo_and_superseded_or_retired_markers() {
 
     let (code, out, err) = fx.sm_env(
         &[
-            "search",
+            "query",
             "cobalt",
             "cache",
             "--repo",

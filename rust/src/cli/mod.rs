@@ -81,7 +81,7 @@ fn report_error(e: &SmError, out: &mut Out) -> i32 {
 fn dispatch(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     match ns.get_str("command") {
         "put" => put::run(ns, out),
-        "query" | "search" => query::run(ns, out),
+        "query" => query::run(ns, out),
         "show" => show::run(ns, out),
         "related" => related::run(ns, out),
         "supersede" => supersede::run(ns, out),
