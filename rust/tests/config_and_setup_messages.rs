@@ -347,7 +347,8 @@ fn unknown_sections_and_keys_are_named_by_config_and_doctor_only() {
     let want = format!(
         "warning: {p}: unknown section [upkep]; sm config prints the keys in effect\n\
          warning: {p}: unknown key upkeep.tasklog_root; sm config prints the keys in effect\n\
-         warning: {p}: unknown key prompt_hook.limt; sm config prints the keys in effect\n"
+         warning: {p}: unknown key prompt_hook.limt; sm config prints the keys in effect\n\
+         warning: {p}: unknown section [keyword_aliases]; sm config prints the keys in effect\n"
     );
     let (code, out, err) = sm(&home, &["config"]);
     assert_eq!((code, err.as_str()), (0, want.as_str()));

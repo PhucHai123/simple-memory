@@ -1322,13 +1322,8 @@ fn default_bias_favors_recency_durable_kinds_and_strong_evidence_and_respects_co
 
 /// A store where one-term rows fill the OR pool: 300 short `a` rows, 300 short `b` rows, then
 /// `long` rows (id, body, as_of) whose longer bodies rank them below every short row.
-fn alias_pool_case(aliases: &str, a: &str, b: &str, long: &[(String, String, &str)]) -> Cli {
+fn pool_case(a: &str, b: &str, long: &[(String, String, &str)]) -> Cli {
     let c = Cli::new();
-    std::fs::write(
-        c.dir.path().join("config.toml"),
-        format!("[keyword_aliases]\n{aliases}\n"),
-    )
-    .unwrap();
     let conn = connect(&format!("{}/memory.db", c.dir.path().display()), None).unwrap();
     let mut rows: Vec<(String, String, &str)> = Vec::new();
     for i in 0..300 {
@@ -1385,59 +1380,46 @@ fn found(c: &Cli, query: &str, extra: &[&str], want: &[String]) -> usize {
     want.iter().filter(|w| ids.contains(&w.as_str())).count()
 }
 
-/// 5 newer items hold the alias target and the other word, 3 older ones hold the alias key.
-fn k8s_case() -> (Cli, Vec<String>) {
-    let mut long = long_rows(
+#[test]
+fn a_two_word_query_keeps_every_item_with_both_words_past_a_full_or_pool() {
+    // the OR pool fills with one-term rows; only the AND rows reach the long items
+    let long = long_rows(
         "m_tgt",
         "kubernetes deployq",
         5,
         "2026-11-01T00:00:00+00:00",
     );
-    long.extend(long_rows(
-        "m_key",
-        "k8s deployq",
-        3,
-        "2026-01-01T00:00:00+00:00",
-    ));
     let want: Vec<String> = (0..5).map(|i| format!("m_tgt{i}")).collect();
-    (
-        alias_pool_case("\"k8s\" = \"kubernetes\"", "deployq", "kubernetes", &long),
-        want,
-    )
-}
-
-#[test]
-fn query_naming_an_alias_keeps_every_item_with_the_target_and_the_other_word() {
-    // the OR pool fills with one-term rows; only the AND rows reach the long target items
-    let (c, want) = k8s_case();
+    let c = pool_case("deployq", "kubernetes", &long);
     assert_eq!(found(&c, "kubernetes deployq", &[], &want), 5);
-    assert_eq!(found(&c, "k8s deployq", &[], &want), 5);
-}
-
-#[test]
-fn multi_word_alias_key_and_target_keep_the_target_items_in_both_and_paths() {
-    let mut long = long_rows(
+    let long = long_rows(
         "m_tgt",
         "ops-monitor statusq",
         3,
         "2026-11-01T00:00:00+00:00",
     );
-    long.extend(long_rows(
-        "m_key",
-        "teams poll statusq",
-        2,
-        "2026-01-01T00:00:00+00:00",
-    ));
-    let c = alias_pool_case(
-        "\"teams poll\" = \"ops-monitor\"",
-        "statusq",
-        "ops-monitor",
-        &long,
-    );
     let want: Vec<String> = (0..3).map(|i| format!("m_tgt{i}")).collect();
+    let c = pool_case("statusq", "ops-monitor", &long);
     assert_eq!(found(&c, "ops-monitor statusq", &[], &want), 3);
-    assert_eq!(found(&c, "teams poll statusq", &[], &want), 3);
-    // the key items stay: the group holds the key words too
-    let key: Vec<String> = (0..2).map(|i| format!("m_key{i}")).collect();
-    assert_eq!(found(&c, "teams poll statusq", &[], &key), 2);
+}
+
+#[test]
+fn keyword_aliases_was_removed_so_config_warns_and_the_key_does_not_expand() {
+    let c = Cli::new();
+    let cfg = c.dir.path().join("config.toml");
+    std::fs::write(&cfg, "[keyword_aliases]\nk8s = \"kubernetes\"\n").unwrap();
+    let id = c.put("kubernetes rollout checklist", &["--tag", "decided"]);
+    let o = c.ok(&["config"]);
+    assert_eq!(
+        o.err,
+        format!(
+            "warning: {}: unknown section [keyword_aliases]; sm config prints the keys in effect\n",
+            cfg.display()
+        )
+    );
+    assert!(!o.out.contains("keyword_aliases"), "{}", o.out);
+    let hit = c.ok(&["query", "kubernetes", "--repo", "a", "--format", "json"]);
+    assert_eq!(hit.json()["results"][0]["id"], json!(id));
+    let miss = c.ok(&["query", "k8s", "--repo", "a", "--format", "json"]);
+    assert_eq!(miss.json()["results"], json!([]), "{}", miss.out);
 }

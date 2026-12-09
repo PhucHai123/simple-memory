@@ -338,7 +338,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
             bias: &["scope:acme/GLX".to_string()],
             scope_biases: &dup_scopes,
             explain: None,
-            aliases: None,
         },
     )
     .unwrap();
@@ -372,7 +371,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
             bias: &["scope:acme/GLX".to_string()],
             scope_biases: &[("scope:acme/GLX".to_string(), repo_m.clone())],
             explain: None,
-            aliases: None,
         },
     )
     .unwrap();
@@ -426,7 +424,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         "nebula",
         &f,
         &SearchOpts {
-            aliases: None,
             bias: &rec_bias,
             scope_biases: &[],
         },
@@ -448,7 +445,6 @@ fn scope_matcher_parity_score_dedup_and_pool_widening() {
         "nebula",
         &f,
         &SearchOpts {
-            aliases: None,
             bias: &rec_bias,
             scope_biases: &scope_b,
         },

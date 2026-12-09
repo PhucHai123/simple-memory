@@ -1,14 +1,12 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::clock;
 use crate::core::fold::{fold, has_accents};
 use crate::core::item::{Item, parse_as_of_epoch};
 use crate::core::refs::{RefsArg, extract_refs, split_refs};
 use crate::core::tags::{VALID_KINDS, VALID_TAGS};
-use crate::core::terms::{
-    Aliases, expand_aliases, folded_words, search_word_literal, stands_as_word, word_runs,
-};
+use crate::core::terms::{folded_words, search_word_literal, stands_as_word, word_runs};
 use crate::error::SmError;
 use crate::py;
 
@@ -216,47 +214,6 @@ pub fn strip_bool_words(query: &str) -> String {
     tokens.join(" ")
 }
 
-/// Map each folded query term covered by an active alias key to the folded alias target words
-/// that differ from that key's own words.
-pub fn term_alias_targets(
-    query: &str,
-    aliases: Option<&Aliases>,
-) -> Result<HashMap<String, Vec<String>>, SmError> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let Some(aliases) = aliases.filter(|a| !query.is_empty() && !a.is_empty()) else {
-        return Ok(map);
-    };
-    for entry in aliases {
-        let single = vec![entry.clone()];
-        let exps = expand_aliases(query, Some(&single))?;
-        if exps.is_empty() {
-            continue;
-        }
-        let key_words: Vec<String> = folded_words(py::str::strip(&entry.0));
-        let mut target_words: Vec<String> = Vec::new();
-        for exp in exps {
-            let exp_folded = fold(Some(&exp));
-            for w in word_runs(&exp_folded) {
-                if !key_words.iter().any(|kw| kw == w) && !target_words.iter().any(|tw| tw == w) {
-                    target_words.push(w.to_string());
-                }
-            }
-        }
-        if target_words.is_empty() {
-            continue;
-        }
-        for kw in key_words {
-            let slot = map.entry(kw).or_default();
-            for tw in &target_words {
-                if !slot.contains(tw) {
-                    slot.push(tw.clone());
-                }
-            }
-        }
-    }
-    Ok(map)
-}
-
 fn haystack_words(item: &Item) -> Vec<String> {
     folded_words(&format!(
         "{} {} {} {}",
@@ -289,22 +246,13 @@ fn word_matches(qw: &str, haystack: &[String]) -> bool {
     simple_word_matches(qw, &sub_haystack)
 }
 
-/// `terms_held(item, terms, alias_map)`: prefix for ASCII words of 4+ letters, snake_case
-/// sub-parts matching FTS5 unicode61, or active alias target words.
-fn terms_held(
-    item: &Item,
-    terms: &[String],
-    alias_map: &HashMap<String, Vec<String>>,
-) -> Vec<String> {
+/// `terms_held(item, terms)`: prefix for ASCII words of 4+ letters, or snake_case sub-parts
+/// matching FTS5 unicode61.
+fn terms_held(item: &Item, terms: &[String]) -> Vec<String> {
     let haystack = haystack_words(item);
     terms
         .iter()
-        .filter(|t| {
-            word_matches(t, &haystack)
-                || alias_map
-                    .get(t.as_str())
-                    .is_some_and(|targets| targets.iter().any(|w| word_matches(w, &haystack)))
-        })
+        .filter(|t| word_matches(t, &haystack))
         .cloned()
         .collect()
 }
@@ -366,7 +314,6 @@ pub struct ScoreOpts<'a> {
     /// Only the first `explain` results get terms_matched and terms_missing; None: all. A
     /// negative value slices from the end, as `scored[:explain]` does.
     pub explain: Option<i64>,
-    pub aliases: Option<&'a Aliases>,
 }
 
 /// Python's `<` on two floats of a key tuple: equal unless one is less (nan is never less).
@@ -386,7 +333,6 @@ pub fn score_candidates(
         return Ok(Vec::new());
     }
     let terms = query_terms(query);
-    let alias_map = term_alias_targets(query, opts.aliases)?;
     let now_ts = opts.now_epoch.unwrap_or_else(clock::now_epoch);
     let use_recency = opts.bias.iter().any(|b| b == BIAS_RECENCY);
     let q_refs: Vec<String> = match opts.query_refs {
@@ -467,7 +413,7 @@ pub fn score_candidates(
 
         let matches_all_accented_words = q_accented_words
             .iter()
-            .all(|w| search_word_literal(w, &raw_fields, false));
+            .all(|w| search_word_literal(w, &raw_fields));
         let fold_phrase_hit = py::str::len(&q_folded_phrase) >= 2
             && title_body_fold.contains(&q_phrase_needle)
             && matches_all_accented_words;
@@ -475,7 +421,7 @@ pub fn score_candidates(
         let matches_accented_word = !q_accented_words.is_empty()
             && q_accented_words
                 .iter()
-                .any(|w| search_word_literal(w, &raw_fields, false));
+                .any(|w| search_word_literal(w, &raw_fields));
         let has_raw_accent_match = cand.raw_bm25.is_some() && matches_accented_word;
         let accent_hit = q_has_accents && has_raw_accent_match;
 
@@ -564,17 +510,11 @@ pub fn score_candidates(
     Ok(explain_terms(
         keyed.into_iter().map(|(_, s)| s).collect(),
         &terms,
-        &alias_map,
         opts.explain,
     ))
 }
 
-fn explain_terms(
-    mut scored: Vec<Scored>,
-    terms: &[String],
-    alias_map: &HashMap<String, Vec<String>>,
-    explain: Option<i64>,
-) -> Vec<Scored> {
+fn explain_terms(mut scored: Vec<Scored>, terms: &[String], explain: Option<i64>) -> Vec<Scored> {
     let n = scored.len() as i64;
     let upto = match explain {
         None => n,
@@ -582,7 +522,7 @@ fn explain_terms(
         Some(e) => e.min(n),
     } as usize;
     for s in scored.iter_mut().take(upto) {
-        s.why.terms_matched = terms_held(&s.item, terms, alias_map);
+        s.why.terms_matched = terms_held(&s.item, terms);
         s.why.terms_missing = terms
             .iter()
             .filter(|t| !s.why.terms_matched.contains(t) && is_hint_term(t))
@@ -813,7 +753,6 @@ mod tests {
             bias,
             scope_biases: &[],
             explain: None,
-            aliases: None,
         }
     }
 
@@ -1677,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn word_matches_snake_case_and_alias_explain_terms() {
+    fn word_matches_snake_case_explain_terms() {
         let ts = "2026-10-25T10:00:00+00:00";
         // snake_case query term matches exact, extended snake_case, and space-separated tokens.
         for body in [
@@ -1698,67 +1637,5 @@ mod tests {
         let partial = item("m_p", "a", "note", "uses foo only", "derived", ts);
         assert!(!word_matches("foo_bar", &haystack_words(&partial)));
         assert!(!word_matches("___", &haystack_words(&partial)));
-
-        // Alias-aware explain_terms: k8s -> kubernetes, db -> [sqlite, fts5], queue lag -> queue-worker.
-        let aliases: Aliases = vec![
-            (
-                "k8s".into(),
-                crate::py::value::PyValue::Str("kubernetes".into()),
-            ),
-            (
-                "db".into(),
-                crate::py::value::PyValue::List(vec![
-                    crate::py::value::PyValue::Str("sqlite".into()),
-                    crate::py::value::PyValue::Str("fts5".into()),
-                ]),
-            ),
-            (
-                "queue lag".into(),
-                crate::py::value::PyValue::Str("queue-worker".into()),
-            ),
-        ];
-        let b = bias(&["recency"]);
-        let o = ScoreOpts {
-            aliases: Some(&aliases),
-            ..opts(&b)
-        };
-        let k8s_item = item(
-            "m_k",
-            "a",
-            "kubernetes deploy",
-            "sqlite cluster",
-            "derived",
-            ts,
-        );
-        let why = score_candidates(&[cand(k8s_item, -1.0, None)], "k8s db deploy", &o)
-            .unwrap()
-            .remove(0)
-            .why;
-        assert_eq!(why.terms_matched, vec!["k8s", "db", "deploy"]);
-        assert!(why.terms_missing.is_empty());
-
-        // Multi-word alias: "queue" alone does NOT falsely satisfy "lag"; "queue-worker" does.
-        let q_only = item("m_q", "a", "queue tuning", "queue settings", "derived", ts);
-        let why_q = score_candidates(&[cand(q_only, -1.0, None)], "queue lag", &o)
-            .unwrap()
-            .remove(0)
-            .why;
-        assert_eq!(why_q.terms_matched, vec!["queue"]);
-        assert_eq!(why_q.terms_missing, vec!["lag"]);
-
-        let q_worker = item(
-            "m_qw",
-            "a",
-            "queue-worker",
-            "handles retries",
-            "derived",
-            ts,
-        );
-        let why_qw = score_candidates(&[cand(q_worker, -1.0, None)], "queue lag", &o)
-            .unwrap()
-            .remove(0)
-            .why;
-        assert_eq!(why_qw.terms_matched, vec!["queue", "lag"]);
-        assert!(why_qw.terms_missing.is_empty());
     }
 }

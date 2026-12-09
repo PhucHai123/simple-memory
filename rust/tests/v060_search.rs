@@ -1,7 +1,7 @@
 //! Integration and boundary tests for v0.6.0 search, ranking, date bounds, and hook features:
 //! 1. Leading-dash words (`sm query -- -R6`, `-term` is an unknown option) and uppercase `OR`/`AND` stripping
 //! 2. Active-first history ranking (`--include-history`)
-//! 3. Snake_case & alias-aware `why=` / `missing:` + circular self-hint suppression
+//! 3. Snake_case `why=` / `missing:` + circular self-hint suppression
 //! 4. Additive `--bias scope:<path>`
 //! 5. Relative `--since` / `--until` shorthands (`m`/`h`/`d`/`w`, bounds `1..=36500`)
 //! 6. `[prompt_hook] local_min_idf` config knob (default `8.0`, `0.0` disables, invalid fails loud)
@@ -321,15 +321,11 @@ fn include_history_ranks_active_items_ahead_of_superseded_and_retired() {
     assert_eq!(nh_ids, vec!["m_act"]);
 }
 
-// ---------------------------------------------------------------- 3. Honest why= and missing: (snake_case, aliases, self-hint)
+// ---------------------------------------------------------------- 3. Honest why= and missing: (snake_case, self-hint)
 
 #[test]
-fn snake_case_aliases_and_circular_self_hint_suppression() {
+fn snake_case_and_circular_self_hint_suppression() {
     let (_d, home) = scratch();
-    write(
-        &home.join("config.toml"),
-        "[keyword_aliases]\nk8s = \"kubernetes\"\n\"queue lag\" = \"queue-worker\"\n",
-    );
     seed_item(
         &home,
         "m_snake",
@@ -354,31 +350,6 @@ fn snake_case_aliases_and_circular_self_hint_suppression() {
         "",
         TS,
     );
-    seed_item(
-        &home,
-        "m_k8s",
-        "anvil",
-        "fact",
-        "kubernetes rollout",
-        "kubernetes deploy steps",
-        "decided",
-        "",
-        "",
-        TS,
-    );
-    seed_item(
-        &home,
-        "m_deploy_only",
-        "anvil",
-        "decision",
-        "R9 deploy note",
-        "deploy note without cluster",
-        "executed",
-        "R9",
-        "",
-        "2026-11-15T10:00:00+00:00",
-    );
-
     // 1) snake_case query `foo_bar` matches `foo_bar_baz` in why= with no bogus `missing: foo_bar=1`.
     let (code, out_snake, err) = sm(
         &home,
@@ -398,37 +369,7 @@ fn snake_case_aliases_and_circular_self_hint_suppression() {
     assert!(out_emb.contains("[m_embed]"), "{out_emb}");
     assert!(!out_emb.contains("missing: zorx="), "{out_emb}");
 
-    // 3) Alias `k8s` -> `kubernetes`: when hit holds `kubernetes`, `why=` counts `k8s` as matched.
-    let (code, out_k8s, err) = sm(
-        &home,
-        &["query", "k8s deploy", "--repo", "anvil", "--format", "json"],
-    );
-    assert_eq!(code, 0, "{err}");
-    let vk: Value = serde_json::from_str(&out_k8s).unwrap();
-    let hit_k8s = vk["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == "m_k8s")
-        .unwrap();
-    assert_eq!(hit_k8s["why"]["terms_matched"], json!(["k8s", "deploy"]));
-    assert_eq!(hit_k8s["why"]["terms_missing"], json!([]));
-    assert_eq!(vk["missing"], json!([]));
-
-    // 4) Alias-expanded `missing:` count: with `--limit 1`, R9 ranks `m_deploy_only` first, so
-    //    `k8s` is missing from shown hits; its `in_scope` count MUST include `m_k8s` via alias!
-    let (code, out_miss, err) = sm(
-        &home,
-        &[
-            "query", "R9 k8s", "--repo", "anvil", "--limit", "1", "--format", "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let vm: Value = serde_json::from_str(&out_miss).unwrap();
-    assert_eq!(vm["results"][0]["id"], json!("m_deploy_only"));
-    assert_eq!(vm["missing"], json!([{"term": "k8s", "in_scope": 1}]));
-
-    // 5) Zero-hit single-term query STILL emits `missing: nonexistent=0` (no `-> sm query` hint).
+    // 3) Zero-hit single-term query STILL emits `missing: nonexistent=0` (no `-> sm query` hint).
     let (code, out_zero, err) = sm(&home, &["query", "nonexistent", "--repo", "anvil"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out_zero, "missing: nonexistent=0\n");

@@ -19,7 +19,7 @@ use crate::core::fold::{fold, has_accents};
 use crate::core::item::Item;
 use crate::core::rank::{is_hint_term, query_terms};
 use crate::core::redact::redact_text;
-use crate::core::terms::{expand_aliases, quote_fts_term, stands_as_word, word_runs};
+use crate::core::terms::{quote_fts_term, stands_as_word, word_runs};
 use crate::error::{Base, SmError};
 use crate::py;
 use crate::py::io::fs_path;
@@ -31,8 +31,8 @@ use crate::py::value::PyValue;
 use crate::service::capture::timeout_expired;
 use crate::service::capture::{Completed, Run, Stdio as TraceStdio, run_process, trace_spawn};
 use crate::service::query::{
-    LocalFound, QueryArgs, StrList, default_bias_from_cfg, keyword_aliases, prefix_overlaps,
-    resolve_scope_biases, run_local_query, run_query, scope_df,
+    LocalFound, QueryArgs, StrList, default_bias_from_cfg, prefix_overlaps, resolve_scope_biases,
+    run_local_query, run_query, scope_df,
 };
 use crate::sources::{s, value_get};
 use crate::store::connect::connect;
@@ -1440,9 +1440,7 @@ fn haiku_search_and_floor(
         ..Default::default()
     };
     let conn = connect(get_db_path(home)?.as_str(), Some(deadline))?;
-    let ka = keyword_aliases(cfg);
     let opts = SearchOpts {
-        aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,
     };
@@ -1463,12 +1461,6 @@ fn haiku_search_and_floor(
     };
     for t in query_terms(query) {
         push_term(&t);
-    }
-    for exp in expand_aliases(query, ka.as_ref())? {
-        let folded = fold(Some(&exp));
-        for w in word_runs(&folded) {
-            push_term(w);
-        }
     }
     let df = scope_df(&conn, &raw_terms, &f)?;
     let mut indexed: Vec<(usize, &str, i64)> = raw_terms

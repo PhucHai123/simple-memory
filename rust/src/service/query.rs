@@ -14,7 +14,7 @@ use crate::core::item::{Item, validate_date_range};
 pub use crate::core::rank::parse_bias;
 use crate::core::rank::{
     BIAS_SCOPE_PREFIX, DEFAULT_QUERY_LIMIT, Scored, is_hint_term, is_pure_relevance, match_snippet,
-    parse_bias_list, parse_scope_bias_path, query_terms, strip_bool_words, term_alias_targets,
+    parse_bias_list, parse_scope_bias_path, query_terms, strip_bool_words,
 };
 use crate::core::refs::{RefsArg, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
@@ -26,8 +26,8 @@ use crate::service::recall::{HAIKU_FLOOR_MIN_SCOPE, is_stopword};
 use crate::sources::value_get;
 use crate::store::connect::connect;
 use crate::store::search::{
-    Filters, KeywordAliases, SearchOpts, count_matches, count_scope, head, head_cap, ids_matching,
-    search, search_pool, search_scored,
+    Filters, SearchOpts, count_matches, count_scope, head, head_cap, ids_matching, search,
+    search_pool, search_scored,
 };
 
 pub const MAX_MISSING_TERMS: usize = 5;
@@ -141,15 +141,6 @@ impl Default for QueryArgs<'_> {
             cwd: None,
         }
     }
-}
-
-/// `cfg.get("keyword_aliases")` in the form `build_fts_query` takes: each target as the value
-/// tomllib gave, so a target Python cannot iterate raises its TypeError there.
-pub fn keyword_aliases(cfg: &PyValue) -> Option<KeywordAliases> {
-    let PyValue::Dict(pairs) = value_get(cfg, "keyword_aliases")? else {
-        return None;
-    };
-    Some(pairs.iter().map(|(k, v)| (k.py_str(), v.clone())).collect())
 }
 
 /// `[query] default_bias`: override the built-in default bias list from config.toml.
@@ -327,9 +318,8 @@ pub fn run_query(
     a: &QueryArgs,
     deadline: Option<Instant>,
 ) -> Result<Vec<Item>, SmError> {
-    let (filters, bias_list, scope_biases, cfg) = prepare(a, deadline)?;
+    let (filters, bias_list, scope_biases, _) = prepare(a, deadline)?;
     let conn = open(a.home, deadline)?;
-    let ka = keyword_aliases(&cfg);
     let f = Filters {
         include_history: a.include_history,
         ..filters
@@ -339,7 +329,6 @@ pub fn run_query(
         query_text,
         &f,
         &SearchOpts {
-            aliases: ka.as_ref(),
             bias: &bias_list,
             scope_biases: &scope_biases,
         },
@@ -548,9 +537,7 @@ fn local_query_at<S: AsRef<str>>(
         return Ok((String::new(), Vec::new(), None));
     }
     let query = units.join(" ");
-    let ka = keyword_aliases(&cfg);
     let o = SearchOpts {
-        aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,
     };
@@ -718,10 +705,8 @@ fn identifier_term(tok: &str) -> &str {
 }
 
 pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
-    let (filters, bias_list, scope_biases, cfg) = prepare(a, None)?;
-    let ka = keyword_aliases(&cfg);
+    let (filters, bias_list, scope_biases, _) = prepare(a, None)?;
     let o = SearchOpts {
-        aliases: ka.as_ref(),
         bias: &bias_list,
         scope_biases: &scope_biases,
     };
@@ -737,22 +722,11 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     // its terms, not only the first `limit`
     let drop_filler = has_content && terms.iter().any(|t| is_stopword(t));
     let explain = if drop_filler { None } else { Some(a.limit) };
-    let alias_map = term_alias_targets(&positive_query, ka.as_ref())?;
-    let term_fts = |t: &str| {
-        let mut fts_parts = vec![quote_fts_term(t)];
-        for w in alias_map.get(t).into_iter().flatten() {
-            let q = quote_fts_term(w);
-            if !fts_parts.contains(&q) {
-                fts_parts.push(q);
-            }
-        }
-        fts_parts.join(" OR ")
-    };
     let topic_fts = drop_filler.then(|| {
         terms
             .iter()
             .filter(|t| is_hint_term(t) && !is_stopword(t))
-            .map(|t| term_fts(t))
+            .map(|t| quote_fts_term(t))
             .collect::<Vec<_>>()
             .join(" OR ")
     });
@@ -787,7 +761,7 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     }
     let mut missing = Vec::new();
     for t in footer_terms {
-        let fts = term_fts(&t);
+        let fts = quote_fts_term(&t);
         let n = count_matches(&conn, &fts, &f)?;
         if n > 0 && (t == full_folded || t == pos_folded) {
             continue;
@@ -1303,51 +1277,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b_empty_list, vec!["decided".to_string()]);
-    }
-
-    #[test]
-    fn keyword_aliases_from_config() {
-        let cfg = crate::config::toml_loads(
-            "[keyword_aliases]\ncdn = \"edge cache\"\nab = [\"x\", 2, 07:32]\nd = 1979-05-27\nt = 07:32\nn = 99999999999999999999\n",
-        )
-        .unwrap();
-        let mut root = crate::config::defaults();
-        if let PyValue::Dict(p) = &mut root {
-            for (k, v) in p.iter_mut() {
-                if matches!(k, PyValue::Str(s) if s == "keyword_aliases") {
-                    *v = value_get(&cfg, "keyword_aliases").unwrap().clone();
-                }
-            }
-        }
-        let ka = keyword_aliases(&root).unwrap();
-        let expand =
-            |q: &str| crate::core::terms::expand_aliases(q, Some(&ka)).map_err(|e| e.python_text());
-        // Python 3.15.1: expand_aliases(q, load_config(home)["keyword_aliases"]) on this file.
-        assert_eq!(
-            expand("cdn ab"),
-            Ok(vec![
-                "edge cache".to_string(),
-                "x".into(),
-                "2".into(),
-                "07:32:00".into()
-            ])
-        );
-        assert_eq!(
-            expand("d"),
-            Err("TypeError: 'datetime.date' object is not iterable".to_string())
-        );
-        assert_eq!(
-            expand("t"),
-            Err("TypeError: 'datetime.time' object is not iterable".to_string())
-        );
-        assert_eq!(
-            expand("n"),
-            Err("TypeError: 'int' object is not iterable".to_string())
-        );
-        assert_eq!(
-            keyword_aliases(&crate::config::defaults()),
-            Some(Vec::new())
-        );
     }
 
     #[test]

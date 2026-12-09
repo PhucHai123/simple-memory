@@ -45,7 +45,6 @@ pub fn defaults() -> PyValue {
     dict(vec![
         ("repos", dict(vec![("roots", PyValue::List(vec![]))])),
         ("repo_aliases", empty()),
-        ("keyword_aliases", empty()),
         (
             "prompt_hook",
             dict(vec![
@@ -130,10 +129,6 @@ pub const NOTES: &[(&str, &str)] = &[
     (
         "repo_aliases",
         "Repo name -> the name to store, for example \"my-repo-wt\" = \"my-repo\".",
-    ),
-    (
-        "keyword_aliases",
-        "Query phrase -> the word to search, for example \"k8s\" = \"kubernetes\".",
     ),
     (
         "prompt_hook",
@@ -793,7 +788,9 @@ mod tests {
     #[test]
     fn defaults_round_trip_through_config_toml() {
         let text = config_toml(&defaults(), false).unwrap();
-        assert!(text.starts_with("[repos]\nroots = []\n\n[repo_aliases]\n\n[keyword_aliases]\n\n[prompt_hook]\nenabled = true\n"));
+        assert!(text.starts_with(
+            "[repos]\nroots = []\n\n[repo_aliases]\n\n[prompt_hook]\nenabled = true\n"
+        ));
         assert!(text.contains(
             "timeout = 8.0\nlimit = 4\nclaude_bin = \"\"\nextra_stopwords = []\nmin_idf = 3.0\nlocal_min_idf = 8.0\n\n[prompt_hook.projects]\n\n[catch_up]"
         ));
@@ -868,10 +865,8 @@ mod tests {
             get(&cfg, "repo_aliases").unwrap().py_repr(),
             "{'anvil-wt': 'anvil'}"
         );
-        assert_eq!(
-            get(&cfg, "keyword_aliases").unwrap().py_repr(),
-            "{'queue lag': 'queue-worker'}"
-        );
+        // [keyword_aliases] was removed in 0.7.0: load_config drops it as an unknown section
+        assert!(get(&cfg, "keyword_aliases").is_none());
         assert_eq!(
             get(&cfg, "prompt_hook").unwrap().py_repr(),
             "{'enabled': True, 'model': 'haiku', 'timeout': 8.0, 'limit': 4, 'claude_bin': '', \

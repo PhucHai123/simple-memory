@@ -16,9 +16,6 @@ use crate::core::terms::build_fts_query;
 use crate::error::SmError;
 use crate::store::items::{ITEM_COLUMNS, row_to_item};
 
-/// `keyword_aliases` as `build_fts_query` takes them.
-pub type KeywordAliases = crate::core::terms::Aliases;
-
 /// Status filter for `Filters::status_filter` (`sm list --status ...`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusFilter {
@@ -404,7 +401,6 @@ fn py_float(x: f64) -> String {
 /// The query options every ranked search takes past the scope.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchOpts<'a> {
-    pub aliases: Option<&'a KeywordAliases>,
     pub bias: &'a [String],
     pub scope_biases: &'a [(String, Vec<String>)],
 }
@@ -432,9 +428,9 @@ fn gather(
     if !q_clean.contains(' ') && !query_refs.iter().any(|r| r == q_clean) {
         query_refs.push(q_clean.to_string());
     }
-    let fold_q_and = build_fts_query(Some(&positive_query), o.aliases, true, "AND")?;
+    let fold_q_and = build_fts_query(Some(&positive_query), true, "AND");
     let raw_q_and = if has_accents(Some(&positive_query)) {
-        build_fts_query(Some(&positive_query), o.aliases, false, "AND")?
+        build_fts_query(Some(&positive_query), false, "AND")
     } else {
         String::new()
     };
@@ -443,9 +439,9 @@ fn gather(
     } else {
         FTS_CANDIDATE_LIMIT
     };
-    let fold_q = build_fts_query(Some(&positive_query), o.aliases, true, "OR")?;
+    let fold_q = build_fts_query(Some(&positive_query), true, "OR");
     let raw_q = if has_accents(Some(&positive_query)) {
-        build_fts_query(Some(&positive_query), o.aliases, false, "OR")?
+        build_fts_query(Some(&positive_query), false, "OR")
     } else {
         String::new()
     };
@@ -490,7 +486,6 @@ fn score_opts<'a>(
         bias: o.bias,
         scope_biases: o.scope_biases,
         explain,
-        aliases: o.aliases,
     }
 }
 
@@ -763,7 +758,6 @@ mod tests {
 
     fn opts(b: &[String]) -> SearchOpts<'_> {
         SearchOpts {
-            aliases: None,
             bias: b,
             scope_biases: &[],
         }
