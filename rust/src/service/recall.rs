@@ -1534,6 +1534,8 @@ pub fn run_prompt_hook_json(
         (sid, sess)
     };
     let first = session.as_ref().is_some_and(|s| s.pos == "first");
+    // this session's own live item holds the turns it already has: never inject it back
+    let own_live = format!("{}{session_id}", crate::service::capture::LIVE_PREFIX);
     let model = match hook_cfg.get("model") {
         Some(v) if toml_truthy(v) => toml_py_str(v),
         _ => "haiku".to_string(),
@@ -1742,7 +1744,7 @@ pub fn run_prompt_hook_json(
                     .collect();
                 let kept: Vec<Item> = fetched
                     .into_iter()
-                    .filter(|it| !injected.contains(&it.id))
+                    .filter(|it| !injected.contains(&it.id) && it.source != own_live)
                     .collect();
                 finish(
                     row,
@@ -1908,7 +1910,7 @@ pub fn run_prompt_hook_json(
         .collect();
     let kept: Vec<Item> = fetched
         .into_iter()
-        .filter(|it| !injected.contains(&it.id))
+        .filter(|it| !injected.contains(&it.id) && it.source != own_live)
         .collect();
     finish(
         &mut row,
