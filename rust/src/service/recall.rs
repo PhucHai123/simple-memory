@@ -1423,13 +1423,14 @@ fn haiku_search_and_floor(
     if fetch_limit <= 0 {
         return Err(SmError::value("--limit must be at least 1"));
     }
-    let bias_list = default_bias_from_cfg(cfg)?;
+    let cfg_toml = crate::config::load_config_value(home)?;
+    let bias_list = default_bias_from_cfg(&cfg_toml)?;
     let extra_scope = if matched_scopes.is_empty() {
         None
     } else {
         Some(scope_matchers(&scopes(cfg)?, matched_scopes)?)
     };
-    let scope_biases = resolve_scope_biases(cfg, &bias_list, matched_scopes)?;
+    let scope_biases = resolve_scope_biases(&cfg_toml, &bias_list, matched_scopes)?;
     let resolved = resolve_repo_until(Some(cwd), &aliases(cfg), &roots(cfg)?, Some(deadline))?;
     let f = Filters {
         repo: Some(resolved),
@@ -1566,8 +1567,9 @@ pub fn run_prompt_hook(
     }];
     // Every store query reads this value and resolves its scope words, so a refused one turns
     // recall off.
-    let bias = default_bias_from_cfg(&cfg).and_then(|b| {
-        resolve_scope_biases(&cfg, &b, &[])
+    let cfg_toml = crate::config::load_config_value(home)?;
+    let bias = default_bias_from_cfg(&cfg_toml).and_then(|b| {
+        resolve_scope_biases(&cfg_toml, &b, &[])
             .map_err(|e| SmError::value(format!("[query] default_bias: {}", e.msg)))
     });
     if let Err(e) = bias {

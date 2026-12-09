@@ -461,7 +461,6 @@ pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
         Some(toml::Value::Array(items)) => items.clone(),
         _ => Vec::new(),
     };
-    let raw_py = toml_to_py(&raw);
     for word in words {
         let bias = match &word {
             toml::Value::String(w) => crate::core::rank::parse_bias(w).ok(),
@@ -470,7 +469,7 @@ pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
         match bias {
             // A scope word must name a [scopes] path, as a query resolves it.
             Some(b) => {
-                if let Err(e) = crate::service::query::resolve_scope_biases(&raw_py, &b, &[]) {
+                if let Err(e) = crate::service::query::resolve_scope_biases(&raw, &b, &[]) {
                     lines.push(format!(
                         "warning: {}: query.default_bias: {}",
                         path.display(),

@@ -2,19 +2,20 @@
 //! Reads memory.db, hook.log, usage.log and catchup.log; writes nothing.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use indexmap::IndexMap;
+use serde_json::{Map, Value, json};
 
-use crate::config::{get_db_path, get_home, load_config, scope_matchers, scopes};
+use crate::config::{db_path_for, home_dir_for, load_config_value, scope_matchers, scopes_val};
+use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::path::read_text_replace;
+use crate::core::text::{format_float, round_ndigits, splitlines};
 use crate::error::SmError;
-use crate::py::float::{repr as float_repr, round_ndigits};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{splitlines, strip};
 use crate::py::value::PyValue;
 use crate::service::backup::{auto_backups, backup_age_hours};
 use crate::service::upkeep::{STALE_DAYS, STALE_TAGS, run_stale};
 use crate::service::usage::USAGE_LOG;
-use crate::sources::{dict_get, get_attr, iterate, s, truthy, value_get};
 use crate::store::connect::connect;
 use crate::store::search::{Filters, count_scope};
 use crate::store::stats::{item_labels, store_counts};
@@ -33,8 +34,8 @@ const US_PER_DAY: i64 = 86_400_000_000;
 
 /// The `ts` of a log row as sm writes it: RFC 3339 (`+00:00` or `Z`, any fraction), or with no
 /// offset, read as UTC; None for any other value.
-fn ts_of(value: Option<&PyValue>) -> Option<Ts> {
-    let Some(PyValue::Str(s)) = value else {
+fn ts_of(value: Option<&Value>) -> Option<Ts> {
+    let Some(Value::String(s)) = value else {
         return None;
     };
     chrono::DateTime::parse_from_rfc3339(s).ok().or_else(|| {
@@ -57,22 +58,22 @@ fn isoformat(t: &Ts) -> String {
 
 // ---------------------------------------------------------------- logs
 
-type Rows = Vec<(Ts, PyValue)>;
+type Rows = Vec<(Ts, Value)>;
 
 /// (rows with a readable ts, oldest first as written; count of lines that are
 /// not such a row).
-pub fn read_rows(path: &PyPath) -> Result<(Rows, i64), SmError> {
+pub fn read_rows(path: &Path) -> Result<(Rows, i64), SmError> {
     if !path.is_file() {
         return Ok((Vec::new(), 0));
     }
     let mut rows = Vec::new();
     let mut bad = 0;
-    let text = path.read_text(Errors::Replace)?;
+    let text = read_text_replace(path)?;
     for line in splitlines(&text, false) {
-        if strip(line).is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let row = match crate::py::json::loads(line) {
+        let row = match loads_lenient(line) {
             Ok(r) => r,
             Err(e) if e.class == "JSONDecodeError" => {
                 bad += 1;
@@ -80,10 +81,7 @@ pub fn read_rows(path: &PyPath) -> Result<(Rows, i64), SmError> {
             }
             Err(e) => return Err(e),
         };
-        let ts = match &row {
-            PyValue::Dict(d) => ts_of(dict_get(d, "ts")),
-            _ => None,
-        };
+        let ts = row.as_object().and_then(|d| ts_of(d.get("ts")));
         match ts {
             Some(ts) => rows.push((ts, row)),
             None => bad += 1,
@@ -92,29 +90,35 @@ pub fn read_rows(path: &PyPath) -> Result<(Rows, i64), SmError> {
     Ok((rows, bad))
 }
 
-fn is_str(v: Option<&PyValue>, s: &str) -> bool {
-    matches!(v, Some(PyValue::Str(x)) if x == s)
+fn is_str(v: Option<&Value>, s: &str) -> bool {
+    matches!(v, Some(Value::String(x)) if x == s)
 }
 
-fn truthy_opt(v: Option<&PyValue>) -> bool {
-    v.is_some_and(truthy)
+fn truthy_opt(v: Option<&Value>) -> bool {
+    v.is_some_and(json_truthy)
 }
 
 /// `str(v)` of `r.get(key)`.
-fn str_get(r: &PyValue, key: &str) -> String {
-    value_get(r, key).map_or_else(|| "None".to_string(), PyValue::py_str)
+fn str_get(r: &Value, key: &str) -> String {
+    r.get(key).map_or_else(|| "None".to_string(), json_py_str)
 }
 
 /// `for i in r.get(key) or []`, each as `str(i)`.
-fn ids_of(r: &PyValue, key: &str) -> Result<Vec<String>, SmError> {
-    match value_get(r, key).filter(|v| truthy(v)) {
+fn ids_of(r: &Value, key: &str) -> Result<Vec<String>, SmError> {
+    match r.get(key).filter(|v| json_truthy(v)) {
         None => Ok(Vec::new()),
-        Some(v) => Ok(iterate(v)?.iter().map(|x| x.py_str()).collect()),
+        Some(Value::Array(a)) => Ok(a.iter().map(json_py_str).collect()),
+        Some(Value::Object(m)) => Ok(m.keys().cloned().collect()),
+        Some(Value::String(s)) => Ok(s.chars().map(String::from).collect()),
+        Some(other) => Err(SmError::type_(format!(
+            "'{}' object is not iterable",
+            json_type_name(other)
+        ))),
     }
 }
 
-fn path_of(r: &PyValue) -> &'static str {
-    if is_str(value_get(r, "path"), "local") {
+fn path_of(r: &Value) -> &'static str {
+    if is_str(r.get("path"), "local") {
         "local"
     } else {
         "haiku"
@@ -124,11 +128,11 @@ fn path_of(r: &PyValue) -> &'static str {
 const PATHS: [&str; 2] = ["haiku", "local"];
 
 /// `round(n / d, 3)`, or None when `d` is 0.
-fn share(n: usize, d: usize) -> Result<Option<f64>, SmError> {
+fn share(n: usize, d: usize) -> Option<f64> {
     if d == 0 {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(round_ndigits(n as f64 / d as f64, 3)?))
+    Some(round_ndigits(n as f64 / d as f64, 3))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,18 +177,20 @@ fn sorted_most_first(m: IndexMap<String, i64>) -> IndexMap<String, i64> {
 }
 
 /// (recall counts, injections per id never opened).
-fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), SmError> {
+fn recall(home: &Path, since: i64) -> Result<(Recall, IndexMap<String, i64>), SmError> {
     let (hook_rows, hook_bad) = read_rows(&home.join("hook.log"))?;
     let (usage_all, usage_bad) = read_rows(&home.join(USAGE_LOG))?;
-    let usage_rows: Vec<&(Ts, PyValue)> = usage_all
+    let usage_rows: Vec<&(Ts, Value)> = usage_all
         .iter()
         .filter(|(t, _)| t.timestamp_micros() >= since)
         .collect();
-    let runs: Vec<&(Ts, PyValue)> = hook_rows
+    let runs: Vec<&(Ts, Value)> = hook_rows
         .iter()
         .filter(|(t, r)| {
             t.timestamp_micros() >= since
-                && !matches!(r, PyValue::Dict(d) if dict_get(d, "catch_up_error").is_some())
+                && !r
+                    .as_object()
+                    .is_some_and(|d| d.contains_key("catch_up_error"))
         })
         .collect();
     let mut injections: Vec<(i64, String, &'static str)> = Vec::new();
@@ -195,11 +201,11 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
     }
     let mut failed: IndexMap<String, i64> = IndexMap::new();
     for (_, r) in &runs {
-        let path_in = matches!(r, PyValue::Dict(d) if dict_get(d, "path").is_some());
-        if is_str(value_get(r, "path"), "error")
-            || (!path_in && truthy_opt(value_get(r, "error")) && !truthy_opt(value_get(r, "ids")))
+        let path_in = r.as_object().is_some_and(|d| d.contains_key("path"));
+        if is_str(r.get("path"), "error")
+            || (!path_in && truthy_opt(r.get("error")) && !truthy_opt(r.get("ids")))
         {
-            let e = value_get(r, "error");
+            let e = r.get("error");
             bump(
                 &mut failed,
                 if is_str(e, "budget") || is_str(e, "lock") {
@@ -211,8 +217,8 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
         }
     }
     for (_, r) in &runs {
-        if truthy_opt(value_get(r, "local_error")) {
-            let e = value_get(r, "local_error");
+        if truthy_opt(r.get("local_error")) {
+            let e = r.get("local_error");
             bump(
                 &mut failed,
                 if is_str(e, "budget") || is_str(e, "lock") {
@@ -225,7 +231,7 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
     }
     let mut fallback: IndexMap<String, i64> = IndexMap::new();
     for (_, r) in &runs {
-        if is_str(value_get(r, "path"), "local") {
+        if is_str(r.get("path"), "local") {
             bump(&mut fallback, str_get(r, "fallback"));
         }
     }
@@ -237,7 +243,7 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
     }
     let mut shown: HashMap<String, Vec<i64>> = HashMap::new();
     for (t, r) in &usage_rows {
-        if is_str(value_get(r, "cmd"), "show") {
+        if is_str(r.get("cmd"), "show") {
             for i in ids_of(r, "ids")? {
                 shown.entry(i).or_default().push(t.timestamp_micros());
             }
@@ -276,11 +282,11 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
             PathCounts {
                 with_injection: runs
                     .iter()
-                    .filter(|(_, r)| truthy_opt(value_get(r, "ids")) && path_of(r) == path)
+                    .filter(|(_, r)| truthy_opt(r.get("ids")) && path_of(r) == path)
                     .count() as i64,
                 tracked_ids: tracked.len() as i64,
                 opened_ids: n_opened as i64,
-                opened_share: share(n_opened, tracked.len())?,
+                opened_share: share(n_opened, tracked.len()),
             },
         );
     }
@@ -295,7 +301,7 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
             hook_runs: runs.len() as i64,
             with_injection: runs
                 .iter()
-                .filter(|(_, r)| truthy_opt(value_get(r, "ids")))
+                .filter(|(_, r)| truthy_opt(r.get("ids")))
                 .count() as i64,
             injections: injections.len() as i64,
             injected_ids: injected.len() as i64,
@@ -303,7 +309,7 @@ fn recall(home: &PyPath, since: i64) -> Result<(Recall, IndexMap<String, i64>), 
             tracked_since: tracked_since.map(isoformat),
             tracked_ids: first_tracked.len() as i64,
             opened_ids: opened.len() as i64,
-            opened_share: share(opened.len(), first_tracked.len())?,
+            opened_share: share(opened.len(), first_tracked.len()),
             failed_runs: sorted_by_key(failed),
             fallback_runs: sorted_by_key(fallback),
             by_path,
@@ -323,34 +329,34 @@ pub struct CatchUp {
     pub bad_rows: i64,
 }
 
-fn catch_up(home: &PyPath, since: i64) -> Result<CatchUp, SmError> {
+fn catch_up(home: &Path, since: i64) -> Result<CatchUp, SmError> {
     let (rows, bad) = read_rows(&home.join("catchup.log"))?;
-    let recent: Vec<&(Ts, PyValue)> = rows
+    let recent: Vec<&(Ts, Value)> = rows
         .iter()
         .filter(|(t, _)| t.timestamp_micros() >= since)
         .collect();
     let mut parts: IndexMap<String, i64> = IndexMap::new();
     for (_, r) in &recent {
-        let Some(p) = value_get(r, "parts").filter(|v| truthy(v)) else {
+        let Some(p) = r.get("parts").filter(|v| json_truthy(v)) else {
             continue;
         };
-        let PyValue::Dict(items) = p else {
+        let Value::Object(items) = p else {
             return Err(SmError::from_python(
                 "AttributeError",
-                format!(
-                    "'{}' object has no attribute 'items'",
-                    crate::py::value::type_name(p)
-                ),
+                format!("'{}' object has no attribute 'items'", json_type_name(p)),
             ));
         };
         for (name, part) in items {
-            let ok = matches!(part, PyValue::Dict(_)) && get_attr(part, "ok")?.is_some_and(truthy);
+            let ok = part
+                .as_object()
+                .and_then(|d| d.get("ok"))
+                .is_some_and(json_truthy);
             if !ok {
-                bump(&mut parts, name.py_str());
+                bump(&mut parts, name.clone());
             }
         }
     }
-    let is_true = |r: &PyValue| matches!(value_get(r, "ok"), Some(PyValue::Bool(true)));
+    let is_true = |r: &Value| matches!(r.get("ok"), Some(Value::Bool(true)));
     Ok(CatchUp {
         runs: recent.len() as i64,
         failed: recent.iter().filter(|(_, r)| !is_true(r)).count() as i64,
@@ -392,7 +398,7 @@ fn days_text(days: f64) -> String {
     if days.is_finite() {
         days.to_string()
     } else {
-        float_repr(days)
+        format_float(days)
     }
 }
 
@@ -412,7 +418,8 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
             days_text(days)
         )));
     }
-    let h = get_home(home)?;
+    let h = home_dir_for(home)?;
+    let h_str = h.to_string_lossy().into_owned();
     let now_arg = now;
     let now_dt = match now {
         None => crate::clock::now_utc(),
@@ -430,9 +437,9 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
         .collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top.truncate(NEVER_OPENED_TOP);
-    let conn = connect(get_db_path(Some(h.as_str()))?.as_str(), None)?;
+    let conn = connect(&db_path_for(Some(&h_str))?.to_string_lossy(), None)?;
     let store = store_counts(&conn)?;
-    let paths = scopes(&load_config(Some(h.as_str()))?)?;
+    let paths = scopes_val(&load_config_value(Some(&h_str))?)?;
     let active_in = |p: &[&str]| -> Result<i64, SmError> {
         let f = Filters {
             scope: Some(scope_matchers(&paths, p)?),
@@ -453,8 +460,8 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
     let ids: Vec<&String> = top.iter().map(|(i, _)| i).collect();
     let labels = item_labels(&conn, &ids)?;
     drop(conn);
-    let age = backup_age_hours(Some(h.as_str()))?;
-    let stale = run_stale(Some(h.as_str()), now_arg)?;
+    let age = backup_age_hours(Some(&h_str))?;
+    let stale = run_stale(Some(&h_str), now_arg)?;
     let mut repos: IndexMap<String, i64> = IndexMap::new();
     for r in &stale {
         bump(&mut repos, r.repo.clone());
@@ -469,7 +476,7 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
         })
         .collect();
     let catch_up = catch_up(&h, since_us)?;
-    let count = auto_backups(Some(h.as_str()))?.len() as i64;
+    let count = auto_backups(Some(&h_str))?.len() as i64;
     Ok(Stats {
         days,
         since: since.format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
@@ -479,144 +486,121 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
         recall,
         never_opened,
         catch_up,
-        backups: (count, age.map(|a| round_ndigits(a, 1)).transpose()?),
+        backups: (count, age.map(|a| round_ndigits(a, 1))),
         scopes: scope_counts,
     })
 }
 
-fn counts_value<K: AsRef<str>>(m: &IndexMap<K, i64>) -> PyValue {
-    PyValue::Dict(
-        m.iter()
-            .map(|(k, v)| (s(k.as_ref()), PyValue::int(*v)))
-            .collect(),
-    )
-}
-
-fn opt_float(x: Option<f64>) -> PyValue {
-    x.map_or(PyValue::None, PyValue::Float)
-}
-
-fn opt_str(x: &Option<String>) -> PyValue {
-    x.as_deref().map_or(PyValue::None, s)
+fn counts_json<K: AsRef<str>>(m: &IndexMap<K, i64>) -> Value {
+    let mut obj = Map::new();
+    for (k, v) in m {
+        obj.insert(k.as_ref().to_string(), json!(*v));
+    }
+    Value::Object(obj)
 }
 
 impl Stats {
-    /// The dict Python's `run_stats` returns, for `json.dumps(st, ensure_ascii=False)`.
-    pub fn value(&self) -> PyValue {
+    /// Native `serde_json::Value` form of `run_stats` for `sm stats --format json`.
+    pub fn json_value(&self) -> Value {
         let st = &self.store;
-        let store = PyValue::Dict(vec![
-            (s("status"), counts_value(&st.status_breakdown())),
-            (s("active"), PyValue::int(st.active)),
-            (s("repos"), counts_value(&st.repos)),
-            (s("repo_count"), PyValue::int(st.repo_count)),
-            (s("kinds"), counts_value(&st.kinds)),
-            (s("tags"), counts_value(&st.tags)),
-            (s("unassigned"), PyValue::int(st.unassigned)),
-            (s("legacy"), PyValue::int(st.legacy)),
-        ]);
-        let stale = PyValue::Dict(vec![
-            (s("older_than_days"), PyValue::int(STALE_DAYS)),
-            (
-                s("tags"),
-                PyValue::List(STALE_TAGS.iter().map(|t| s(t)).collect()),
-            ),
-            (s("total"), PyValue::int(self.stale_total)),
-            (s("repos"), counts_value(&self.stale_repos)),
-        ]);
+        let store = json!({
+            "status": counts_json(&st.status_breakdown()),
+            "active": st.active,
+            "repos": counts_json(&st.repos),
+            "repo_count": st.repo_count,
+            "kinds": counts_json(&st.kinds),
+            "tags": counts_json(&st.tags),
+            "unassigned": st.unassigned,
+            "legacy": st.legacy,
+        });
+        let stale = json!({
+            "older_than_days": STALE_DAYS,
+            "tags": STALE_TAGS,
+            "total": self.stale_total,
+            "repos": counts_json(&self.stale_repos),
+        });
         let r = &self.recall;
-        let by_path = PyValue::Dict(
-            r.by_path
-                .iter()
-                .map(|(p, b)| {
-                    (
-                        s(p),
-                        PyValue::Dict(vec![
-                            (s("with_injection"), PyValue::int(b.with_injection)),
-                            (s("tracked_ids"), PyValue::int(b.tracked_ids)),
-                            (s("opened_ids"), PyValue::int(b.opened_ids)),
-                            (s("opened_share"), opt_float(b.opened_share)),
-                        ]),
-                    )
+        let mut by_path = Map::new();
+        for (p, b) in &r.by_path {
+            by_path.insert(
+                (*p).to_string(),
+                json!({
+                    "with_injection": b.with_injection,
+                    "tracked_ids": b.tracked_ids,
+                    "opened_ids": b.opened_ids,
+                    "opened_share": b.opened_share,
+                }),
+            );
+        }
+        let recall = json!({
+            "hook_runs": r.hook_runs,
+            "with_injection": r.with_injection,
+            "injections": r.injections,
+            "injected_ids": r.injected_ids,
+            "usage_rows": r.usage_rows,
+            "tracked_since": r.tracked_since,
+            "tracked_ids": r.tracked_ids,
+            "opened_ids": r.opened_ids,
+            "opened_share": r.opened_share,
+            "failed_runs": counts_json(&r.failed_runs),
+            "fallback_runs": counts_json(&r.fallback_runs),
+            "by_path": Value::Object(by_path),
+            "bad_rows": {
+                "hook.log": r.bad_rows.0,
+                USAGE_LOG: r.bad_rows.1,
+            },
+        });
+        let never: Vec<Value> = self
+            .never_opened
+            .iter()
+            .map(|(i, n, repo, kind, status)| {
+                json!({
+                    "id": i,
+                    "injections": n,
+                    "repo": repo,
+                    "kind": kind,
+                    "status": status,
                 })
-                .collect(),
-        );
-        let recall = PyValue::Dict(vec![
-            (s("hook_runs"), PyValue::int(r.hook_runs)),
-            (s("with_injection"), PyValue::int(r.with_injection)),
-            (s("injections"), PyValue::int(r.injections)),
-            (s("injected_ids"), PyValue::int(r.injected_ids)),
-            (s("usage_rows"), PyValue::int(r.usage_rows)),
-            (s("tracked_since"), opt_str(&r.tracked_since)),
-            (s("tracked_ids"), PyValue::int(r.tracked_ids)),
-            (s("opened_ids"), PyValue::int(r.opened_ids)),
-            (s("opened_share"), opt_float(r.opened_share)),
-            (s("failed_runs"), counts_value(&r.failed_runs)),
-            (s("fallback_runs"), counts_value(&r.fallback_runs)),
-            (s("by_path"), by_path),
-            (
-                s("bad_rows"),
-                PyValue::Dict(vec![
-                    (s("hook.log"), PyValue::int(r.bad_rows.0)),
-                    (s(USAGE_LOG), PyValue::int(r.bad_rows.1)),
-                ]),
-            ),
-        ]);
-        let never = PyValue::List(
-            self.never_opened
-                .iter()
-                .map(|(i, n, repo, kind, status)| {
-                    PyValue::Dict(vec![
-                        (s("id"), s(i)),
-                        (s("injections"), PyValue::int(*n)),
-                        (s("repo"), opt_str(repo)),
-                        (s("kind"), opt_str(kind)),
-                        (s("status"), s(status)),
-                    ])
-                })
-                .collect(),
-        );
+            })
+            .collect();
         let c = &self.catch_up;
         let last = match &c.last {
-            Some((ts, ok)) => PyValue::Dict(vec![(s("ts"), s(ts)), (s("ok"), PyValue::Bool(*ok))]),
-            None => PyValue::None,
+            Some((ts, ok)) => json!({"ts": ts, "ok": ok}),
+            None => Value::Null,
         };
-        let catch_up = PyValue::Dict(vec![
-            (s("runs"), PyValue::int(c.runs)),
-            (s("failed"), PyValue::int(c.failed)),
-            (s("part_failures"), counts_value(&c.part_failures)),
-            (s("last"), last),
-            (s("bad_rows"), PyValue::int(c.bad_rows)),
-        ]);
-        let backups = PyValue::Dict(vec![
-            (s("count"), PyValue::int(self.backups.0)),
-            (s("newest_age_hours"), opt_float(self.backups.1)),
-        ]);
-        let mut out = vec![
-            (s("days"), PyValue::Float(self.days)),
-            (s("since"), s(&self.since)),
-            (s("store"), store),
-            (s("stale"), stale),
-            (s("recall"), recall),
-            (s("never_opened"), never),
-            (s("catch_up"), catch_up),
-            (s("backups"), backups),
-        ];
+        let catch_up = json!({
+            "runs": c.runs,
+            "failed": c.failed,
+            "part_failures": counts_json(&c.part_failures),
+            "last": last,
+            "bad_rows": c.bad_rows,
+        });
+        let backups = json!({
+            "count": self.backups.0,
+            "newest_age_hours": self.backups.1,
+        });
+        let mut out = Map::new();
+        out.insert("days".into(), json!(self.days));
+        out.insert("since".into(), json!(self.since));
+        out.insert("store".into(), store);
+        out.insert("stale".into(), stale);
+        out.insert("recall".into(), recall);
+        out.insert("never_opened".into(), Value::Array(never));
+        out.insert("catch_up".into(), catch_up);
+        out.insert("backups".into(), backups);
         if let Some((paths, outside)) = &self.scopes {
-            let paths = paths
+            let paths: Vec<Value> = paths
                 .iter()
-                .map(|(p, n)| {
-                    PyValue::Dict(vec![(s("path"), s(p)), (s("active"), PyValue::int(*n))])
-                })
+                .map(|(p, n)| json!({"path": p, "active": n}))
                 .collect();
-            out.push((
-                s("scopes"),
-                PyValue::Dict(vec![
-                    (s("paths"), PyValue::List(paths)),
-                    (s("outside"), PyValue::int(*outside)),
-                ]),
-            ));
+            out.insert("scopes".into(), json!({"paths": paths, "outside": outside}));
         }
-        PyValue::Dict(out)
+        Value::Object(out)
+    }
+
+    /// Stream C boundary wrapper for `cli/stats.rs`.
+    pub fn value(&self) -> PyValue {
+        crate::py::json::from_json(&self.json_value())
     }
 }
 
@@ -647,14 +631,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("hook.log");
         std::fs::write(&p, "{\"ts\": \"2026-01-01T00:00:00+00:00\", \"ids\": [\"a\"]}\n\nnot json\n[1]\n{\"ts\": 5}\n{\"ts\": \"2026-01-01T00:00:00.250000Z\"}\n").unwrap();
-        let (rows, bad) = read_rows(&PyPath::new(p.to_str().unwrap())).unwrap();
+        let (rows, bad) = read_rows(&p).unwrap();
         assert_eq!((rows.len(), bad), (2, 3));
         assert_eq!(isoformat(&rows[1].0), "2026-01-01T00:00:00.250000+00:00");
     }
 
     #[test]
     fn ts_reads_the_forms_sm_writes_and_skips_the_rest() {
-        let ts = |x: &str| ts_of(Some(&PyValue::Str(x.into())));
+        let ts = |x: &str| ts_of(Some(&Value::String(x.into())));
         // 2026-01-01T00:00:00Z is epoch 1767225600 (2025-01-01 is 1735689600, plus 365 days)
         for (text, us, iso) in [
             (
@@ -704,7 +688,7 @@ mod tests {
         ] {
             assert_eq!(ts(bad), None, "{bad}");
         }
-        assert_eq!(ts_of(Some(&PyValue::int(20_260_101))), None);
+        assert_eq!(ts_of(Some(&json!(20_260_101))), None);
         assert_eq!(ts_of(None), None);
     }
 
@@ -722,9 +706,7 @@ mod tests {
         drop(conn);
 
         let st = run_stats(7.0, Some(home), None).unwrap();
-        let json_str =
-            crate::py::json::dumps(&st.value(), &crate::py::json::Opts::unicode()).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let v = st.json_value();
         assert_eq!(
             v["store"]["status"],
             serde_json::json!({"active": 1, "superseded": 0, "retired": 1})

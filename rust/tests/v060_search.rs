@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use common::{git, open, scratch, sm, write};
 use serde_json::{Value, json};
 use simple_memory::clock;
-use simple_memory::config::{config_toml, defaults, load_config};
+use simple_memory::config::{config_toml, defaults, load_config_value};
 use simple_memory::core::item::{Item, epoch_to_as_of};
 use simple_memory::py::path::PyPath;
 use simple_memory::py::value::PyValue;
@@ -750,7 +750,7 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
                 "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\nlocal_min_idf = {bad}\n"
             ),
         );
-        let cfg = load_config(home.to_str()).unwrap();
+        let cfg = load_config_value(home.to_str()).unwrap();
         let err = local_min_idf_from_cfg(&cfg).unwrap_err();
         assert_eq!(
             err.msg, "[prompt_hook] local_min_idf must be a finite number >= 0",

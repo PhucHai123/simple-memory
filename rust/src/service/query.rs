@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use crate::cli::query::shlex_quote;
 use crate::config::{
-    aliases, get_db_path, load_config, resolve_repo_until, roots, scope_matchers, scopes,
+    aliases_val, db_path_for, load_config_value, resolve_repo_until, roots_val, scope_matchers,
+    scopes_val,
 };
 use crate::core::fold::fold;
 use crate::core::item::{Item, validate_date_range};
@@ -19,11 +20,9 @@ use crate::core::rank::{
 use crate::core::refs::{RefsArg, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
 use crate::core::terms::quote_fts_term;
+use crate::core::text::{format_float, is_word};
 use crate::error::SmError;
-use crate::py;
-use crate::py::value::PyValue;
 use crate::service::recall::{HAIKU_FLOOR_MIN_SCOPE, is_stopword};
-use crate::sources::value_get;
 use crate::store::connect::connect;
 use crate::store::search::{
     Filters, SearchOpts, count_matches, count_scope, head, head_cap, ids_matching, search,
@@ -94,7 +93,7 @@ pub fn split_list(values: StrList) -> Vec<String> {
     };
     parts
         .into_iter()
-        .map(py::str::strip)
+        .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(String::from)
         .collect()
@@ -144,24 +143,24 @@ impl Default for QueryArgs<'_> {
 }
 
 /// `[query] default_bias`: override the built-in default bias list from config.toml.
-pub fn default_bias_from_cfg(cfg: &PyValue) -> Result<Vec<String>, SmError> {
-    let Some(query_val) = value_get(cfg, "query") else {
+pub fn default_bias_from_cfg(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
+    let Some(query_val) = cfg.get("query") else {
         return parse_bias_list(None);
     };
-    let PyValue::Dict(_) = query_val else {
+    let toml::Value::Table(query_tbl) = query_val else {
         return Err(SmError::value("[query]: expected a table"));
     };
-    let Some(raw) = value_get(query_val, "default_bias") else {
+    let Some(raw) = query_tbl.get("default_bias") else {
         return parse_bias_list(None);
     };
     match raw {
-        PyValue::Str(v) => {
+        toml::Value::String(v) => {
             parse_bias(v).map_err(|e| SmError::value(format!("[query] default_bias: {}", e.msg)))
         }
-        PyValue::List(items) => {
+        toml::Value::Array(items) => {
             let mut vals = Vec::with_capacity(items.len());
             for item in items {
-                let PyValue::Str(s) = item else {
+                let toml::Value::String(s) = item else {
                     return Err(SmError::value(
                         "[query] default_bias: expected a list of strings",
                     ));
@@ -183,7 +182,7 @@ pub type ScopeBiasList = Vec<(String, Vec<String>)>;
 /// (suppressed when `bias_list` is pure `["relevance"]`) into `(label, matchers)` pairs.
 /// Skips reading `[scopes]` when no scope paths are active.
 pub fn resolve_scope_biases(
-    cfg: &PyValue,
+    cfg: &toml::Value,
     bias_list: &[String],
     extra_scope_paths: &[String],
 ) -> Result<ScopeBiasList, SmError> {
@@ -206,7 +205,7 @@ pub fn resolve_scope_biases(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let all_scopes = scopes(cfg)?;
+    let all_scopes = scopes_val(cfg)?;
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
         let matchers = scope_matchers(&all_scopes, &[path])?;
@@ -219,7 +218,7 @@ pub fn resolve_scope_biases(
 fn prepare(
     a: &QueryArgs,
     deadline: Option<Instant>,
-) -> Result<(Filters, Vec<String>, ScopeBiasList, PyValue), SmError> {
+) -> Result<(Filters, Vec<String>, ScopeBiasList, toml::Value), SmError> {
     if a.limit <= 0 {
         return Err(SmError::value("--limit must be at least 1"));
     }
@@ -241,11 +240,11 @@ fn prepare(
         }
         StrList::List(v) => {
             let parsed = parse_bias_list(Some(v))?;
-            (!v.iter().all(|x| py::str::strip(x).is_empty())).then_some(parsed)
+            (!v.iter().all(|x| x.trim().is_empty())).then_some(parsed)
         }
         StrList::None => None,
     };
-    let cfg = load_config(a.home)?;
+    let cfg = load_config_value(a.home)?;
     let bias_list = match explicit_bias {
         Some(b) if !b.is_empty() && b.iter().all(|t| parse_scope_bias_path(t).is_some()) => {
             let mut merged = default_bias_from_cfg(&cfg)?;
@@ -263,12 +262,12 @@ fn prepare(
     let scope = if in_paths.is_empty() {
         None
     } else {
-        Some(scope_matchers(&scopes(&cfg)?, &in_paths)?)
+        Some(scope_matchers(&scopes_val(&cfg)?, &in_paths)?)
     };
     let all_repos = a.all_repos || scope.is_some();
     let extra_paths = split_list(a.extra_scopes);
     let extra_scope = if scope.is_none() && !all_repos && !extra_paths.is_empty() {
-        Some(scope_matchers(&scopes(&cfg)?, &extra_paths)?)
+        Some(scope_matchers(&scopes_val(&cfg)?, &extra_paths)?)
     } else {
         None
     };
@@ -278,7 +277,7 @@ fn prepare(
         &[]
     };
     let scope_biases = resolve_scope_biases(&cfg, &bias_list, extra_paths_used)?;
-    let repo = py::str::strip(a.repo);
+    let repo = a.repo.trim();
     let resolved = if !repo.is_empty() {
         Some(repo.to_string())
     } else if all_repos {
@@ -286,8 +285,8 @@ fn prepare(
     } else {
         Some(resolve_repo_until(
             a.cwd,
-            &aliases(&cfg),
-            &roots(&cfg)?,
+            &aliases_val(&cfg),
+            &roots_val(&cfg)?,
             deadline,
         )?)
     };
@@ -309,7 +308,7 @@ fn prepare(
 }
 
 fn open(home: Option<&str>, deadline: Option<Instant>) -> Result<Connection, SmError> {
-    connect(get_db_path(home)?.as_str(), deadline)
+    connect(&db_path_for(home)?.to_string_lossy(), deadline)
 }
 
 /// `run_query`: `deadline` bounds the store's lock waits (the prompt hook).
@@ -373,8 +372,8 @@ pub fn pick_local_units<S: AsRef<str>>(
     let taken: Vec<String> = kept_codes
         .iter()
         .flat_map(|c| {
-            py::str::split(&fold(Some(c)))
-                .into_iter()
+            fold(Some(c))
+                .split_whitespace()
                 .map(String::from)
                 .collect::<Vec<_>>()
         })
@@ -434,7 +433,7 @@ fn over_floor_at(
             if ratio <= 0.0 {
                 return Err(SmError::value(format!(
                     "expected a positive input, got {}",
-                    py::float::repr(ratio)
+                    format_float(ratio)
                 )));
             }
             *score.entry(item_id).or_insert(0.0) += ratio.ln();
@@ -450,25 +449,21 @@ fn over_floor_at(
     ))
 }
 
-/// Parse and validate `[prompt_hook] local_min_idf`: default `LOCAL_TAU` when missing or None;
+/// Parse and validate `[prompt_hook] local_min_idf`: default `LOCAL_TAU` when missing;
 /// rejects booleans, non-finite floats, negative numbers, and non-numeric values.
-pub fn local_min_idf_from_cfg(cfg: &PyValue) -> Result<f64, SmError> {
+pub fn local_min_idf_from_cfg(cfg: &toml::Value) -> Result<f64, SmError> {
     const ERR: &str = "[prompt_hook] local_min_idf must be a finite number >= 0";
-    let Some(hook_cfg) = value_get(cfg, "prompt_hook") else {
+    let Some(hook_cfg) = cfg.get("prompt_hook") else {
         return Ok(LOCAL_TAU);
     };
-    let Some(val) = value_get(hook_cfg, "local_min_idf") else {
+    let Some(val) = hook_cfg.get("local_min_idf") else {
         return Ok(LOCAL_TAU);
     };
     match val {
-        PyValue::None => Ok(LOCAL_TAU),
-        PyValue::Bool(_) => Err(SmError::value(ERR)),
-        PyValue::Float(x) if x.is_finite() && *x >= 0.0 => Ok(*x),
-        PyValue::Int(s) => match s.parse::<f64>() {
-            Ok(x) if x.is_finite() && x >= 0.0 => Ok(x),
-            _ => Err(SmError::value(ERR)),
-        },
-        PyValue::Str(s) => match py::float::from_str(s) {
+        toml::Value::Boolean(_) => Err(SmError::value(ERR)),
+        toml::Value::Float(x) if x.is_finite() && *x >= 0.0 => Ok(*x),
+        toml::Value::Integer(i) if *i >= 0 => Ok(*i as f64),
+        toml::Value::String(s) => match s.trim().parse::<f64>() {
             Ok(x) if x.is_finite() && x >= 0.0 => Ok(x),
             _ => Err(SmError::value(ERR)),
         },
@@ -683,7 +678,7 @@ fn other_repos(
 /// gives `ticket-x9`), but a bracket that pairs with one inside it stays (`e1(c)`, `[a]b`).
 fn identifier_term(tok: &str) -> &str {
     const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
-    let not_word = |c: char| !py::str::is_word(c);
+    let not_word = |c: char| !is_word(c);
     let mut lo = tok.len() - tok.trim_start_matches(not_word).len();
     let mut hi = tok.trim_end_matches(not_word).len();
     // openers minus closers of one pair
@@ -736,8 +731,8 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     }
     let n_scored = scored.len() as i64;
     let hits = head(scored, a.limit);
-    let full_folded = fold(Some(py::str::strip(query_text)));
-    let pos_folded = fold(Some(py::str::strip(&positive_query)));
+    let full_folded = fold(Some(query_text.trim()));
+    let pos_folded = fold(Some(positive_query.trim()));
     let held: HashSet<&String> = hits
         .iter()
         .flat_map(|s| s.why.terms_matched.iter())
@@ -747,7 +742,7 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
     };
     // an identifier (`blast-radius`) is one missing term, though its pieces rank on their own
     let mut footer_terms: Vec<String> = Vec::new();
-    for tok in py::str::split(&pos_folded) {
+    for tok in pos_folded.split_whitespace() {
         let pieces = crate::core::terms::word_runs(tok);
         let t = match pieces[..] {
             [] => continue,
@@ -874,24 +869,30 @@ fn hidden_matches(
 
 /// `item_tokens`: title and body characters / 4, rounded up.
 pub fn item_tokens(it: &Item) -> i64 {
-    let n = (py::str::len(&it.title) + py::str::len(&it.body)) as i64;
+    let n = (it.title.chars().count() + it.body.chars().count()) as i64;
     -((-n).div_euclid(4))
 }
 
 /// The title says nothing the body does not: it is empty, or the body starts with it, both on
 /// one line with each whitespace run as one space.
 pub fn title_in_body(it: &Item) -> bool {
-    let title = py::str::split(&it.title).join(" ");
-    title.is_empty() || py::str::split(&it.body).join(" ").starts_with(&title)
+    let title = it.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    title.is_empty()
+        || it
+            .body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .starts_with(&title)
 }
 
 /// `item_text`: title and body on one line; no title when the body starts with it.
 pub fn item_text(it: &Item) -> String {
-    let body_one_line = py::str::split(&it.body).join(" ");
+    let body_one_line = it.body.split_whitespace().collect::<Vec<_>>().join(" ");
     if title_in_body(it) {
         return body_one_line;
     }
-    format!("{} — {body_one_line}", py::str::strip(&it.title))
+    format!("{} — {body_one_line}", it.title.trim())
 }
 
 pub fn next_cmds(lk: &Lookup) -> Vec<String> {
@@ -930,7 +931,7 @@ pub fn lookup_json(lk: &Lookup) -> Value {
                 "status": it.status,
                 "title": it.title,
                 "snippet": snippet,
-                "refs": py::str::split(&it.refs),
+                "refs": it.refs.split_whitespace().collect::<Vec<_>>(),
                 "tokens": item_tokens(it),
                 "why": {
                     "ref_hits": s.why.ref_hits,
@@ -1004,7 +1005,7 @@ mod tests {
     fn split_list_forms() {
         assert_eq!(split_list(StrList::Str(" a, ,b,")), ["a", "b"]);
         assert_eq!(
-            split_list(StrList::List(&[" x ".into(), "\x1c".into()])),
+            split_list(StrList::List(&[" x ".into(), "\t\n".into()])),
             ["x"]
         );
         assert!(split_list(StrList::None).is_empty());
@@ -1016,7 +1017,7 @@ mod tests {
             item_text(&item("Title", "Title and\n more", "")),
             "Title and more"
         );
-        assert_eq!(item_text(&item(" T ", "body\x1ctext", "")), "T — body text");
+        assert_eq!(item_text(&item(" T ", "body\ttext", "")), "T — body text");
         assert_eq!(item_text(&item("", "  ", "")), "");
         // 5 + 4 chars: ceil(9 / 4) = 3
         assert_eq!(item_tokens(&item("Café!", "body", "")), 3);
@@ -1230,7 +1231,7 @@ mod tests {
         // default_bias_from_cfg branches and empty-bias fallback
         assert_eq!(
             default_bias_from_cfg(
-                &crate::config::toml_loads("[query]\ndefault_bias = \"executed, recency\"\n")
+                &crate::config::toml_loads_value("[query]\ndefault_bias = \"executed, recency\"\n")
                     .unwrap()
             )
             .unwrap(),
@@ -1244,7 +1245,7 @@ mod tests {
             ("[query]\ndefault_bias = 5\n", "expected a list of strings"),
             ("query = 5\n", "[query]: expected a table"),
         ] {
-            let cfg = crate::config::toml_loads(bad_toml).unwrap();
+            let cfg = crate::config::toml_loads_value(bad_toml).unwrap();
             let msg = default_bias_from_cfg(&cfg).unwrap_err().msg;
             assert!(msg.contains(want), "{bad_toml}: {msg}");
         }
@@ -1548,8 +1549,8 @@ mod tests {
             let code_words: HashSet<String> = kept_codes
                 .iter()
                 .flat_map(|c| {
-                    py::str::split(&fold(Some(c)))
-                        .into_iter()
+                    fold(Some(c))
+                        .split_whitespace()
                         .map(String::from)
                         .collect::<Vec<_>>()
                 })
