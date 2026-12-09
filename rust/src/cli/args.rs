@@ -190,7 +190,31 @@ fn add_query_args(cmd: Command) -> Command {
     ))
 }
 
+/// The `sm` parser: the command tree with each single-value option and flag last-wins.
 pub fn build_command() -> Command {
+    last_wins(command_tree())
+}
+
+/// A repeated single-value option or flag keeps its last value, as argparse's `store` and
+/// `store_true` did (`--format brief --format json` is json). Appending options collect every
+/// value, and a positional given twice stays an error.
+fn last_wins(cmd: Command) -> Command {
+    cmd.mut_args(|a| {
+        let single = matches!(
+            a.get_action(),
+            ArgAction::Set | ArgAction::SetTrue | ArgAction::SetFalse
+        );
+        if single && !a.is_positional() {
+            let id = a.get_id().clone();
+            a.overrides_with(id)
+        } else {
+            a
+        }
+    })
+    .mut_subcommands(last_wins)
+}
+
+fn command_tree() -> Command {
     let mut import_cmd = Command::new("import")
         .about("Import items from files (tasklog, handoff, proposal, automemory, sessions, jsonl, catch-up)")
         .subcommand_required(true)

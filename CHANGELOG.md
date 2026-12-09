@@ -9,6 +9,7 @@
 - Task log and auto-memory YAML is read as YAML 1.2. A value that YAML 1.1 read as a boolean, a date or a special number now changes: `yes`, `no`, `on` and `off` stay as written (they became `True` and `False`); an impossible date such as `2026-13-01` is text, so the file imports instead of being refused; `1_000`, `1:30` and `0b101` stay as written (they became 1000, 90 and 5); `017` and `0777` are read as decimal 17 and 777 (they were octal 15 and 511), and `0o17` is 15 (it was text). A flow list or mapping nested more than 255 levels deep is refused. Other values import as before.
 - Word matching next to Unicode combining marks follows Rust's standard rules: a word character is a letter or digit by `char::is_alphanumeric`, or `_`. Case folding is unchanged.
 - Parse errors from JSON input read differently. A hook payload of `not json` gave `sm hook: Expecting value: line 1 column 1 (char 0)` and now gives `sm hook: expected ident at line 1 column 2`.
+- Number options such as `--limit` and `--days` take ASCII digits only. `--limit 1_0` and `--limit ١` (an Arabic-Indic digit) were read as 10 and 1, and are now refused with exit 2.
 
 ### Fixed
 
