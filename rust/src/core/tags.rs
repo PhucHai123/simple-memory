@@ -1,5 +1,5 @@
+use crate::core::text::quote_str;
 use crate::error::SmError;
-use crate::py::str::{lower, repr, strip};
 
 pub const VALID_TAGS: [&str; 8] = [
     "executed",
@@ -34,27 +34,27 @@ pub fn validate_tag(
     evidence: Option<&str>,
     allow_na: bool,
 ) -> Result<String, SmError> {
-    let Some(tag) = tag.filter(|t| !strip(t).is_empty()) else {
+    let Some(tag) = tag.filter(|t| !t.trim().is_empty()) else {
         return Err(SmError::value(format!(
             "Evidence tag is required; expected one of {}",
             VALID_TAGS.join(", ")
         )));
     };
-    let cleaned = lower(strip(tag));
+    let cleaned = tag.trim().to_lowercase();
     let allowed: &[&str] = if allow_na { &ALL_TAGS } else { &VALID_TAGS };
     if !allowed.contains(&cleaned.as_str()) {
         return Err(SmError::value(format!(
             "Invalid tag {}; expected one of {}",
-            repr(tag),
+            quote_str(tag),
             allowed.join(", ")
         )));
     }
     if EVIDENCE_REQUIRED_TAGS.contains(&cleaned.as_str())
-        && strip(evidence.unwrap_or("")).is_empty()
+        && evidence.unwrap_or("").trim().is_empty()
     {
         return Err(SmError::value(format!(
             "Tag {} needs non-empty evidence: a command, a sha, a file:line or a quote",
-            repr(&cleaned)
+            quote_str(&cleaned)
         )));
     }
     Ok(cleaned)
@@ -62,14 +62,14 @@ pub fn validate_tag(
 
 /// `validate_kind(kind)`.
 pub fn validate_kind(kind: Option<&str>) -> Result<String, SmError> {
-    let Some(kind) = kind.filter(|k| !strip(k).is_empty()) else {
+    let Some(kind) = kind.filter(|k| !k.trim().is_empty()) else {
         return Err(SmError::value("Item kind is required"));
     };
-    let cleaned = lower(strip(kind));
+    let cleaned = kind.trim().to_lowercase();
     if !VALID_KINDS.contains(&cleaned.as_str()) {
         return Err(SmError::value(format!(
             "Invalid kind {}; expected one of {}",
-            repr(kind),
+            quote_str(kind),
             VALID_KINDS.join(", ")
         )));
     }
@@ -81,7 +81,7 @@ pub fn append_tag(tags: Option<&str>, new_tag: &str) -> String {
     let mut existing: Vec<&str> = tags
         .unwrap_or("")
         .split(',')
-        .map(strip)
+        .map(str::trim)
         .filter(|t| !t.is_empty())
         .collect();
     if !existing.contains(&new_tag) {
@@ -93,10 +93,10 @@ pub fn append_tag(tags: Option<&str>, new_tag: &str) -> String {
 /// The reason carried by the last `retired:<reason>` tag, or `RETIRED_LABEL` when none.
 pub fn retired_label(tags: &str) -> String {
     tags.split(',')
-        .map(strip)
+        .map(str::trim)
         .filter_map(|t| {
             t.strip_prefix(RETIRED_TAG_PREFIX)
-                .map(strip)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
         .next_back()
@@ -105,16 +105,16 @@ pub fn retired_label(tags: &str) -> String {
 
 /// True when any comma-separated trimmed tag starts with `retired:` and has a non-empty suffix.
 pub fn has_retired_tag(tags: &str) -> bool {
-    tags.split(',').map(strip).any(|t| {
+    tags.split(',').map(str::trim).any(|t| {
         t.strip_prefix(RETIRED_TAG_PREFIX)
-            .is_some_and(|rest| !strip(rest).is_empty())
+            .is_some_and(|rest| !rest.trim().is_empty())
     })
 }
 
 /// Comma-joined trimmed non-empty tags excluding any `retired:*` token.
 pub fn strip_retired_tags(tags: &str) -> String {
     tags.split(',')
-        .map(strip)
+        .map(str::trim)
         .filter(|t| !t.is_empty() && !t.starts_with(RETIRED_TAG_PREFIX))
         .collect::<Vec<_>>()
         .join(", ")

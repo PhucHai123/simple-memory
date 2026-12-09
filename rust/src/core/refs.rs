@@ -1,53 +1,48 @@
-//! Patterns are the Python ones through py::str (convention 4); those with `\b` or lookaround
-//! at an end run on `PyRegex`.
+//! Reference extraction, merging, and repo root matching on native `regex` and `std::path`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::core::path::{expand_tilde, file_name_str, home_dir};
 use crate::core::redact::refs_a_match_touches;
+use crate::core::text::is_word;
 use crate::error::SmError;
-use crate::py::path::PyPath;
-use crate::py::str::{
-    PyRegex, S_INNER, ci_class, lower, rstrip_chars, strip, strip_chars, translate,
-};
 
-fn py_re(p: &str) -> PyRegex {
-    PyRegex::new(p).expect("refs pattern compiles")
-}
-
-static TASKLOG_PATTERNS: LazyLock<[PyRegex; 2]> = LazyLock::new(|| {
+static TASKLOG_PATTERNS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [
-        py_re(r"\b(?:\d{8}-)?\d{6}-[0-9a-f]{8}-[a-z0-9-]+-[0-9a-f]{4}\b"),
-        py_re(r"\b[a-z0-9-]+-\d{8}-\d{6}-[0-9a-f]{6,12}\b"),
+        Regex::new(r"(?:\d{8}-)?\d{6}-[0-9a-f]{8}-[a-z0-9-]+-[0-9a-f]{4}")
+            .expect("tasklog pattern 1"),
+        Regex::new(r"[a-z0-9-]+-\d{8}-\d{6}-[0-9a-f]{6,12}").expect("tasklog pattern 2"),
     ]
 });
-// re.IGNORECASE: `[0-9a-f]` is sre's case set, and `\b` keeps Python's case-blind \w set.
-static UUID_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    let h = ci_class(('0'..='9').chain('a'..='f'));
-    py_re(&format!(
-        r"\b{h}{{8}}-{h}{{4}}-{h}{{4}}-{h}{{4}}-{h}{{12}}\b"
-    ))
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("uuid pattern")
 });
-static TICKET_RE: LazyLock<PyRegex> = LazyLock::new(|| py_re(r"\b[A-Z]+-?\d+\b"));
+static TICKET_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Z]+-?\d+").expect("ticket pattern"));
 const NON_TICKET_REFS: [&str; 6] = ["UTF-8", "UTF-16", "UTF-32", "SHA-1", "SHA-256", "SHA-512"];
-static SHA_RE: LazyLock<PyRegex> = LazyLock::new(|| py_re(r"\b[0-9a-f]{7,40}\b"));
+static SHA_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9a-f]{7,40}").expect("sha pattern"));
 static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&translate(r"https?://\S+")).expect("url pattern"));
-static PATH_TOKEN_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    py_re(
-        r"(?<![A-Za-z0-9_:])(?:~|\.\.?|/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+)(?:/[A-Za-z0-9_.-]+)+(?::\d+(?:-\d+)?)?",
+    LazyLock::new(|| Regex::new(r"https?://\S+").expect("url pattern"));
+static PATH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:~|\.\.?|/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+)(?:/[A-Za-z0-9_.-]+)+(?::\d+(?:-\d+)?)?",
     )
+    .expect("path token pattern")
 });
 static LINE_SUFFIX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&translate(r":\d+(?:-\d+)?\z")).expect("line suffix pattern"));
+    LazyLock::new(|| Regex::new(r":\d+(?:-\d+)?\z").expect("line suffix pattern"));
 static REF_SPLIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("[{},]+", *S_INNER)).expect("ref split pattern"));
+    LazyLock::new(|| Regex::new(r"[\s\x1c-\x1f,]+").expect("ref split pattern"));
 static NON_ALNUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[^A-Za-z0-9]").expect("encode pattern"));
-static SESSION_SOURCE_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    py_re(r"^(?:(?:session|turn):|handoff:\d{8}-\d{6}-|task:\d{8}-\d{6}-)([0-9a-f]{8})(?![0-9a-f])")
+static SESSION_SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:session|turn):|handoff:\d{8}-\d{6}-|task:\d{8}-\d{6}-)([0-9a-f]{8})")
+        .expect("session source pattern")
 });
 
 const FILE_EXTS: [&str; 21] = [
@@ -68,8 +63,61 @@ const KNOWN_ROOT_DIRS: [&str; 11] = [
     "branches",
 ];
 
-fn matches<'t>(re: &PyRegex, text: &'t str) -> Vec<&'t str> {
-    re.finditer(text).iter().map(|m| m.as_str()).collect()
+/// All non-overlapping matches of `re` whose start and end sit on word boundaries (`is_word`).
+fn word_bounded_matches<'t>(re: &Regex, text: &'t str) -> Vec<(usize, usize, &'t str)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let Some(m) = re.find_at(text, pos) else {
+            break;
+        };
+        let before = text[..m.start()].chars().next_back();
+        let after = text[m.end()..].chars().next();
+        if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+            out.push((m.start(), m.end(), m.as_str()));
+            pos = m.end();
+        } else {
+            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            pos = m.start() + step;
+        }
+    }
+    out
+}
+
+fn replace_word_bounded(re: &Regex, text: &str, rep: &str) -> String {
+    let spans = word_bounded_matches(re, text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (s, e, _) in spans {
+        out.push_str(&text[last..s]);
+        out.push_str(rep);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn path_token_matches(text: &str) -> Vec<&str> {
+    let is_guard = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let Some(m) = PATH_TOKEN_RE.find_at(text, pos) else {
+            break;
+        };
+        let before = text[..m.start()].chars().next_back();
+        if !before.is_some_and(is_guard) {
+            out.push(m.as_str());
+            pos = m.end();
+        } else {
+            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            pos = m.start() + step;
+        }
+    }
+    out
 }
 
 pub fn is_valid_path_token(token: &str) -> bool {
@@ -85,7 +133,7 @@ pub fn is_valid_path_token(token: &str) -> bool {
     }
     let last = parts[parts.len() - 1];
     match last.rfind('.') {
-        Some(i) if i > 0 => FILE_EXTS.contains(&lower(&last[i..]).as_str()),
+        Some(i) if i > 0 => FILE_EXTS.contains(&last[i..].to_lowercase().as_str()),
         _ => false,
     }
 }
@@ -107,18 +155,18 @@ pub fn extract_refs(text: Option<&str>) -> Vec<String> {
 
     let mut tasklog_spans: Vec<&str> = Vec::new();
     for pat in TASKLOG_PATTERNS.iter() {
-        for m in matches(pat, &no_urls) {
+        for (_, _, m) in word_bounded_matches(pat, &no_urls) {
             add(m);
             tasklog_spans.push(m);
         }
     }
-    for m in matches(&TICKET_RE, &no_urls) {
+    for (_, _, m) in word_bounded_matches(&TICKET_RE, &no_urls) {
         if !NON_TICKET_REFS.contains(&m) {
             add(m);
         }
     }
-    for m in matches(&PATH_TOKEN_RE, &no_urls) {
-        let raw = rstrip_chars(m, ".,;:)]'\"");
+    for m in path_token_matches(&no_urls) {
+        let raw = m.trim_end_matches(|c: char| ".,;:)]'\"".contains(c));
         let raw = LINE_SUFFIX_RE.replace(raw, "");
         if is_valid_path_token(&raw) {
             add(&raw);
@@ -129,9 +177,9 @@ pub fn extract_refs(text: Option<&str>) -> Vec<String> {
     for tl in &tasklog_spans {
         masked = masked.replace(tl, " ");
     }
-    let masked = UUID_RE.sub(&masked, " ", 0);
+    let masked = replace_word_bounded(&UUID_RE, &masked, " ");
 
-    for tok in matches(&SHA_RE, &masked) {
+    for (_, _, tok) in word_bounded_matches(&SHA_RE, &masked) {
         if tok.len() == 8 && tok.bytes().all(|b| b.is_ascii_digit()) && tok.starts_with("20") {
             continue;
         }
@@ -153,12 +201,12 @@ pub fn split_refs(refs: Option<&RefsArg>) -> Vec<String> {
         None => return Vec::new(),
         Some(RefsArg::Str("")) => return Vec::new(),
         Some(RefsArg::List(v)) if v.is_empty() => return Vec::new(),
-        Some(RefsArg::Str(s)) => REF_SPLIT_RE.split(strip(s)).map(String::from).collect(),
+        Some(RefsArg::Str(s)) => REF_SPLIT_RE.split(s.trim()).map(String::from).collect(),
         Some(RefsArg::List(v)) => v
             .iter()
             .flat_map(|item| {
                 REF_SPLIT_RE
-                    .split(strip(item))
+                    .split(item.trim())
                     .map(String::from)
                     .collect::<Vec<_>>()
             })
@@ -190,8 +238,9 @@ pub fn merge_refs(sources: &[Option<RefsArg>]) -> String {
             RefsArg::List(v) => v.iter().map(String::as_str).collect(),
         };
         for raw in raws {
+            let trimmed = raw.trim();
             let toks: Vec<&str> = REF_SPLIT_RE
-                .split(strip(raw))
+                .split(trimmed)
                 .filter(|t| !t.is_empty())
                 .collect();
             let mut lost = false;
@@ -202,7 +251,7 @@ pub fn merge_refs(sources: &[Option<RefsArg>]) -> String {
                     lost = true;
                 }
             }
-            if toks.len() > 1 && (lost || toks.join(" ") != strip(raw)) {
+            if toks.len() > 1 && (lost || toks.join(" ") != trimmed) {
                 cut.push(raw);
             }
         }
@@ -234,17 +283,19 @@ pub fn encode_project_dir(path: &str) -> String {
 
 /// `root_tail(root)`: a root as its path below the home folder, else (home too) its full path.
 pub fn root_tail(root: &str) -> Result<String, SmError> {
-    let path = PyPath::new(root).expanduser()?;
-    let home = PyPath::home()?;
-    if path.is_relative_to(&home) && path != home {
-        return Ok(path.relative_to(&home)?.to_string());
+    let path = expand_tilde(root)?;
+    let home = home_dir()?;
+    if let Ok(rel) = path.strip_prefix(&home)
+        && !rel.as_os_str().is_empty()
+    {
+        return Ok(rel.to_string_lossy().into_owned());
     }
-    Ok(path.to_string())
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// `key_marker(tail)`: `-code-` for `code`.
 pub fn key_marker(tail: &str) -> String {
-    format!("-{}-", strip_chars(&encode_project_dir(tail), "-"))
+    format!("-{}-", encode_project_dir(tail).trim_matches('-'))
 }
 
 /// `key_segment(text, marker)`: the first `/` part that starts with `-` and holds `marker`.
@@ -274,19 +325,23 @@ impl RepoRoots {
     pub fn scan<S: AsRef<str>>(roots: &[S]) -> Result<RepoRoots, SmError> {
         let mut out = Vec::new();
         for raw in roots {
-            let root = PyPath::new(raw.as_ref()).expanduser()?;
+            let root = expand_tilde(raw.as_ref())?;
             let mut names = Vec::new();
             if root.is_dir() {
-                for p in root.iterdir()? {
-                    let name = p.name().to_string();
+                let rd = std::fs::read_dir(&root).map_err(|e| SmError::from_io(&e, Some(&root)))?;
+                for entry in rd {
+                    let entry = entry.map_err(|e| SmError::from_io(&e, Some(&root)))?;
+                    let p = entry.path();
+                    let name = file_name_str(&p).to_string();
                     if p.is_dir() && !name.starts_with('.') && name != "tmp" {
                         names.push(name);
                     }
                 }
             }
             sort_names(&mut names);
-            let tail = root_tail(root.as_str())?;
-            out.push((root.to_string(), tail, names));
+            let root_s = root.to_string_lossy().into_owned();
+            let tail = root_tail(&root_s)?;
+            out.push((root_s, tail, names));
         }
         Ok(RepoRoots { roots: out })
     }
@@ -299,7 +354,10 @@ impl RepoRoots {
             let rest = if seg.is_empty() {
                 String::new()
             } else {
-                strip_chars(seg.split_once(marker.as_str()).map_or("", |(_, r)| r), "-").to_string()
+                seg.split_once(marker.as_str())
+                    .map_or("", |(_, r)| r)
+                    .trim_matches('-')
+                    .to_string()
             };
             for name in names {
                 let enc = encode_project_dir(name);
@@ -316,12 +374,12 @@ impl RepoRoots {
         for (_, tail, names) in &self.roots {
             let mut lowered: HashMap<String, &String> = HashMap::new();
             for n in names {
-                lowered.insert(lower(n), n);
+                lowered.insert(n.to_lowercase(), n);
             }
             let re = Regex::new(&format!("{}/([A-Za-z0-9_.-]+)", regex::escape(tail)))
                 .expect("escaped tail compiles");
             for c in re.captures_iter(text) {
-                if let Some(n) = lowered.get(&lower(&c[1])) {
+                if let Some(n) = lowered.get(&c[1].to_lowercase()) {
                     return (*n).clone();
                 }
             }
@@ -333,10 +391,16 @@ impl RepoRoots {
 /// `source_session_key(source)`: the 8 hex of the session a source names, or None.
 pub fn source_session_key(source: Option<&str>) -> Option<String> {
     let src = source.unwrap_or("");
-    SESSION_SOURCE_RE
-        .search(src)
-        .and_then(|m| m.group(1))
-        .map(String::from)
+    let c = SESSION_SOURCE_RE.captures(src)?;
+    let full = c.get(0)?;
+    if src
+        .as_bytes()
+        .get(full.end())
+        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some(c[1].to_string())
 }
 
 #[cfg(test)]

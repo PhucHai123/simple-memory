@@ -4,8 +4,8 @@
 //! - A lookbehind on one char class goes into the regex as `(?:\A|[^X])`; the core of each such
 //!   pattern starts with a char of X, so the core start is the match start (`\A`) or one char on.
 //!   Unlike Python, a literal escape `\n`, `\r` or `\t` before the core also passes (two chars on).
-//! - `\b` before a word char (`\bBearer`, `\bsig=`, ...) is `(?<!\w)`, with Python's `\w` from
-//!   `py::str`, and `\s` is Python's `\s`.
+//! - `\b` before a word char (`\bBearer`, `\bsig=`, ...) is `(?<!\w)`, using std word and space
+//!   classes (`W_INNER`, `S_INNER`).
 //! - Key names and markers match case-insensitively in ASCII only: Python's re.IGNORECASE also
 //!   takes U+0130 and U+0131 for `i`, U+212A for `k` and U+017F for `s`, and those keys are left
 //!   (redaction blocks the common secret shapes).
@@ -21,7 +21,14 @@ use regex::Regex;
 
 use crate::core::item::{Item, compute_content_hash};
 use crate::core::refs::{RefsArg, extract_refs, split_refs};
-use crate::py::str::{S_INNER, W_INNER, is_word, isspace};
+use crate::core::text::is_word;
+
+const W_INNER: &str = r"\p{Alphabetic}\p{Number}_";
+const S_INNER: &str = r"\s\x1c-\x1f";
+
+fn isspace(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
 
 /// Counts per kind, in the order Python's dict gets them.
 pub type Counts = IndexMap<String, i64>;
@@ -158,8 +165,8 @@ impl Matcher {
 /// after a fixed-length core it is `in_y` (aws_key, google_api_key). bearer's
 /// `(?!\[REDACTED:)` is left out: `[` is not in the value class, so the value fails there anyway.
 static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Matcher)>> = LazyLock::new(|| {
-    let w = &*W_INNER;
-    let s_inner = &*S_INNER;
+    let w = W_INNER;
+    let s_inner = S_INNER;
     let an = "A-Za-z0-9";
     let word = |core: &str| Matcher::Guarded(Guarded::new(w, core, is_word, None));
     let token_mark = "\\[REDACTED:(?:private|private_key|aws_key|github_token|slack_token|google_api_key|sk_key|jwt|bearer)\\]";
@@ -792,7 +799,7 @@ pub fn refs_a_match_touches<'a>(raws: impl IntoIterator<Item = &'a str>) -> Hash
 
 /// A run of chars `split_refs` keeps as one ref: it splits on `\s` and `,`.
 static REF_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("[^{},]+", *S_INNER)).expect("ref token pattern"));
+    LazyLock::new(|| Regex::new(&format!("[^{S_INNER},]+")).expect("ref token pattern"));
 
 /// `redact_for_store(item, counts)`: title, body, evidence, tags and source redacted, and refs
 /// dropped that are secret-shaped or that the text gave only in a part redaction removed (a
