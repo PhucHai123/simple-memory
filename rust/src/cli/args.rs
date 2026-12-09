@@ -163,8 +163,8 @@ fn add_query_args(cmd: Command) -> Command {
         "source",
         "Filter by comma-separated source prefixes (case-sensitive)",
     ))
-    .arg(opt_str("since", "since", SINCE_HELP))
-    .arg(opt_str("until", "until", UNTIL_HELP))
+    .arg(opt_str("since", "since", SINCE_HELP).allow_hyphen_values(true))
+    .arg(opt_str("until", "until", UNTIL_HELP).allow_hyphen_values(true))
     .arg(
         comma_opt(
             "in",
@@ -510,8 +510,8 @@ pub fn build_command() -> Command {
                     "source",
                     "Filter by comma-separated source prefixes (case-sensitive)",
                 ))
-                .arg(opt_str("since", "since", SINCE_HELP))
-                .arg(opt_str("until", "until", UNTIL_HELP))
+                .arg(opt_str("since", "since", SINCE_HELP).allow_hyphen_values(true))
+                .arg(opt_str("until", "until", UNTIL_HELP).allow_hyphen_values(true))
                 .arg(
                     choice_opt(
                         "status",

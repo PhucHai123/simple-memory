@@ -246,9 +246,12 @@ fn query_flags_defaults_mutex_and_errors() {
         ",,"
     );
 
-    let repo_ok = ok(&["query", "x", "--repo", "alpha", "--format", "brief"]);
+    let repo_ok = ok(&[
+        "query", "x", "--repo", "alpha", "--since", "-7d", "--format", "brief",
+    ]);
     let rm = repo_ok.subcommand_matches("query").unwrap();
     assert_eq!(str_arg(rm, "repo"), "alpha");
+    assert_eq!(str_arg(rm, "since"), "-7d");
     assert_eq!(str_arg(rm, "format"), "brief");
 
     // Error paths: missing query, -term, mutex, bad bias, bad int, bad format, unknown flag.
