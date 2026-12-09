@@ -194,6 +194,69 @@ mod tests {
         v
     }
 
+    /// Runs of `run_backup_keep(Some(1))` started together in `threads` threads over 200 old
+    /// copies, until `want` rounds land all in one second; each such round must pass every run and
+    /// leave one copy, under that second's name.
+    fn same_second_rounds(threads: usize, want: usize) {
+        let (_t, h) = home();
+        store(
+            &h,
+            "CREATE TABLE items(title); INSERT INTO items VALUES ('seed item');",
+        );
+        let bdir = format!("{h}/backups");
+        std::fs::create_dir(&bdir).unwrap();
+        let mut same = 0;
+        for _ in 0..40 {
+            for i in 0..200 {
+                let old = format!(
+                    "memory-2019{:02}{:02}-000000-auto.db",
+                    i / 28 + 1,
+                    i % 28 + 1
+                );
+                std::fs::write(format!("{bdir}/{old}"), b"").unwrap();
+            }
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(threads));
+            let runs: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (gate, h) = (gate.clone(), h.clone());
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        run_backup_keep(Some(1), Some(&h))
+                    })
+                })
+                .collect();
+            let results: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+            let paths: Vec<String> = results
+                .iter()
+                .map(|r| match r {
+                    Ok(b) => b.path.clone(),
+                    Err(e) => panic!("a run of the same round failed: {e}"),
+                })
+                .collect();
+            if paths.iter().any(|p| *p != paths[0]) {
+                continue;
+            }
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r.as_ref().unwrap().quick_check == "ok")
+            );
+            let name = Path::new(&paths[0]).file_name().unwrap().to_str().unwrap();
+            assert_eq!(names(&h), [name]);
+            same += 1;
+            if same == want {
+                return;
+            }
+        }
+        panic!("only {same} of 40 rounds landed in one second");
+    }
+
+    #[test]
+    fn runs_in_one_second_all_pass_and_leave_one_copy() {
+        // The part name is the run's own and a copy another run deleted first is no error.
+        same_second_rounds(4, 5);
+    }
+
     #[test]
     fn copies_checks_and_keeps_the_newest_auto_copies() {
         let (_t, h) = home();
