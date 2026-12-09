@@ -8,7 +8,6 @@ pub mod clock;
 pub mod config;
 pub mod core;
 pub mod error;
-pub mod py;
 pub mod service;
 pub mod sources;
 pub mod store;
