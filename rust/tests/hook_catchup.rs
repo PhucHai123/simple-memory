@@ -252,6 +252,71 @@ fn catch_up_off_switches_start_nothing() {
     assert!(!Path::new(&format!("{}/hook/catchup.stamp", env.home())).exists());
 }
 
+#[test]
+fn catch_up_child_holds_none_of_the_hooks_stdio() {
+    // The harness waits for the hook's stdout and stderr to close, and its stdin stays open while
+    // anyone holds it. With the store's write lock held, the catch-up child waits on it for
+    // seconds, so the hook must end and close all three while the child still runs.
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let env = Env::new("[prompt_hook]\n");
+    env.put("a row, so memory.db exists to lock");
+    let lock = rusqlite::Connection::open(env.home() + "/memory.db").unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // stdin is a socket: shutting our write side gives the hook its end of input, and our read
+    // side sees end of file only once every copy of the hook's end has closed.
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    // set before the shutdown: macOS refuses socket options on a disconnected socket
+    ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sm"))
+        .args(["hook", "prompt"])
+        .env("HOME", env.dir.path())
+        .env("SIMPLE_MEMORY_HOME", env.home())
+        .env_remove("SM_PROMPT_HOOK")
+        .current_dir(env.dir.path())
+        .stdin(OwnedFd::from(theirs))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ours.write_all(payload("ok").as_bytes()).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for mut pipe in [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = pipe.read_to_end(&mut sink);
+            let _ = tx.send(());
+        });
+    }
+    let log = format!("{}/catchup.log", env.home());
+    for stream in ["stdout", "stderr"] {
+        rx.recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("the hook's {stream} stayed open for 60 s"));
+    }
+    assert!(
+        !Path::new(&log).exists(),
+        "the hook's stdout and stderr closed only after the catch-up child ended"
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let mut rest = Vec::new();
+    let held = ours.read_to_end(&mut rest).map_err(|e| e.kind());
+    assert!(
+        !Path::new(&log).exists(),
+        "the catch-up child ended before the stdin check"
+    );
+    assert_eq!(held, Ok(0), "the catch-up child holds the hook's stdin");
+
+    drop(lock);
+    env.wait_for_children(1);
+}
+
 /// A `git` first on PATH that hangs: the PATH for `Env::run`.
 fn hanging_git(env: &Env) -> String {
     let bin = env.dir.path().join("bin");
