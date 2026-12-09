@@ -107,10 +107,10 @@ sm query "connection pool ADR-004"
 next: sm show m_01M7R350TK1Z1DKWVWT4NSF8MQ m_01M7R350W6QV508RDWBHA9S45W
 ```
 
-`sm query` (alias `sm search`) also accepts unquoted multi-word terms, `-term` or `-"exact phrase"` exclusions (quote the query or use `--` when starting with `-` or excluding multi-word phrases in a shell), and relative `--since` / `--until` bounds (`30m`, `24h`, `7d`, `2w`):
+`sm query` (alias `sm search`) also accepts unquoted multi-word terms (use `--` before a query that starts with `-`) and relative `--since` / `--until` bounds (`30m`, `24h`, `7d`, `2w`):
 
 ```sh
-sm search connection pool -staging --since 7d
+sm search connection pool --since 7d
 ```
 
 `sm query` also searches `global` and `unassigned`; `sm list` and `sm export` show the current repo only (`--all` or `--repo R` widens them). `sm query --include-history` lists superseded and retired items after the active ones. Search matches whole words split at spaces and punctuation, so Chinese, Japanese or Korean text with no spaces is one word: search for the whole run, or put spaces between its words when you store it.
@@ -239,7 +239,7 @@ Modules follow a downward architecture (`cli` -> `service` -> `store` / `sources
 | `sm init` | Create home dir, `memory.db`, and commented `config.toml` |
 | `sm config` | Print effective configuration (defaults plus `config.toml`) as TOML |
 | `sm put TEXT --tag TAG [...]` | Store item (`--kind`, `--evidence`, `--refs`, `--tags`, `--supersedes`, `--repo`, `--as-of`) |
-| `sm query TEXT [...]` (alias `sm search`) | Ranked search with unquoted terms, `-term`/`-"phrase"` exclusions, relative `--since`/`--until` (`30m`, `24h`, `7d`, `2w`), additive `--bias scope:<path>`, `--limit` (default 6), `--kind`, `--tag`, `--source`, `--in` (mutually exclusive with `--repo`), `--all`, `--include-history`, `--format` |
+| `sm query TEXT [...]` (alias `sm search`) | Ranked search with unquoted terms, relative `--since`/`--until` (`30m`, `24h`, `7d`, `2w`), additive `--bias scope:<path>`, `--limit` (default 6), `--kind`, `--tag`, `--source`, `--in` (mutually exclusive with `--repo`), `--all`, `--include-history`, `--format` |
 | `sm show ID [ID ...] [--format text\|json]` | Print full text and provenance (`text` or `json` array; `text` leaves out empty fields, the `active` status and a title the body starts with); exits 1 if any ID is missing |
 | `sm related ID [...]` | Show supersede chain, shared-ref items, and same-session items |
 | `sm supersede OLD NEW` | Mark `OLD` superseded by `NEW` |

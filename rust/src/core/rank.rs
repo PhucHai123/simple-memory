@@ -177,17 +177,10 @@ pub fn query_terms(query: &str) -> Vec<String> {
     out
 }
 
-/// Split a raw query into `(positive_query, excluded)` folded terms/phrases.
-///
-/// Unquoted `-<word>` / `-"<phrase>"` tokens become exclusions only when at least one positive
-/// token exists (preserving literal leading-dash queries like `sm query -- -R6`).
-/// Standalone unquoted uppercase `OR` / `AND` tokens are stripped as boolean noise.
-pub fn parse_query_exclusions(query: &str) -> (String, Vec<String>) {
-    enum Token<'a> {
-        Positive(&'a str),
-        Exclusion { raw: &'a str, folded: String },
-    }
-    let mut tokens: Vec<Token<'_>> = Vec::new();
+/// The query with standalone unquoted uppercase `OR` / `AND` tokens dropped as boolean noise;
+/// every other token, quoted or not, is kept, joined by single spaces.
+pub fn strip_bool_words(query: &str) -> String {
+    let mut tokens: Vec<&str> = Vec::new();
     let bytes = query.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -197,25 +190,7 @@ pub fn parse_query_exclusions(query: &str) -> (String, Vec<String>) {
             continue;
         }
         let start = i;
-        if query[i..].starts_with("-\"") {
-            i += 2;
-            let inner_start = i;
-            while i < bytes.len() && bytes[i] != b'"' {
-                let c = query[i..].chars().next().expect("i < bytes.len()");
-                i += c.len_utf8();
-            }
-            let inner_end = i;
-            if i < bytes.len() && bytes[i] == b'"' {
-                i += 1;
-            }
-            let raw = &query[start..i];
-            let folded = word_runs(&fold(Some(&query[inner_start..inner_end]))).join(" ");
-            if folded.is_empty() {
-                tokens.push(Token::Positive(raw));
-            } else {
-                tokens.push(Token::Exclusion { raw, folded });
-            }
-        } else if bytes[i] == b'"' {
+        if bytes[i] == b'"' {
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 let c = query[i..].chars().next().expect("i < bytes.len()");
@@ -224,7 +199,6 @@ pub fn parse_query_exclusions(query: &str) -> (String, Vec<String>) {
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
             }
-            tokens.push(Token::Positive(&query[start..i]));
         } else {
             while i < bytes.len() {
                 let c = query[i..].chars().next().expect("i < bytes.len()");
@@ -233,92 +207,13 @@ pub fn parse_query_exclusions(query: &str) -> (String, Vec<String>) {
                 }
                 i += c.len_utf8();
             }
-            let tok = &query[start..i];
-            if tok == "OR" || tok == "AND" {
-                continue;
-            }
-            if let Some(rest) = tok.strip_prefix('-')
-                && rest.chars().next().is_some_and(py::str::is_word)
-            {
-                let folded = word_runs(&fold(Some(rest))).join(" ");
-                if !folded.is_empty() {
-                    tokens.push(Token::Exclusion { raw: tok, folded });
-                    continue;
-                }
-            }
-            tokens.push(Token::Positive(tok));
+        }
+        let tok = &query[start..i];
+        if tok != "OR" && tok != "AND" {
+            tokens.push(tok);
         }
     }
-
-    let has_positive = tokens.iter().any(|t| matches!(t, Token::Positive(_)));
-    if !has_positive {
-        let raw: Vec<&str> = tokens
-            .into_iter()
-            .map(|t| match t {
-                Token::Positive(r) | Token::Exclusion { raw: r, .. } => r,
-            })
-            .collect();
-        return (raw.join(" "), Vec::new());
-    }
-
-    let mut pos = Vec::new();
-    let mut excl = Vec::new();
-    for t in tokens {
-        match t {
-            Token::Positive(r) => pos.push(r),
-            Token::Exclusion { folded, .. } => {
-                if !excl.contains(&folded) {
-                    excl.push(folded);
-                }
-            }
-        }
-    }
-    (pos.join(" "), excl)
-}
-
-/// True when `item`'s folded `refs + title + tags + body` contains any excluded word or phrase.
-pub fn item_matches_exclusion(item: &Item, excluded: &[String]) -> bool {
-    if excluded.is_empty() {
-        return false;
-    }
-    let haystack = haystack_words(item);
-    let sub_haystack = split_underscores(&haystack);
-    let mut joined_phrase: Option<String> = None;
-    for ex in excluded {
-        if ex.is_empty() {
-            continue;
-        }
-        if ex.contains(' ') {
-            let norm: Vec<&str> = ex.split([' ', '_']).filter(|p| !p.is_empty()).collect();
-            if norm.is_empty() {
-                continue;
-            }
-            let phrase_hay =
-                joined_phrase.get_or_insert_with(|| format!(" {} ", sub_haystack.join(" ")));
-            if phrase_hay.contains(&format!(" {} ", norm.join(" "))) {
-                return true;
-            }
-        } else if ex.contains('_') {
-            if haystack.iter().any(|hw| hw == ex) {
-                return true;
-            }
-            let parts: Vec<&str> = ex.split('_').filter(|p| !p.is_empty()).collect();
-            if parts.len() >= 2 {
-                let phrase_hay =
-                    joined_phrase.get_or_insert_with(|| format!(" {} ", sub_haystack.join(" ")));
-                if phrase_hay.contains(&format!(" {} ", parts.join(" "))) {
-                    return true;
-                }
-            } else if let Some(&only) = parts.first()
-                && simple_word_matches(only, &sub_haystack)
-            {
-                return true;
-            }
-        } else if simple_word_matches(ex, &sub_haystack) {
-            return true;
-        }
-    }
-    false
+    tokens.join(" ")
 }
 
 /// Map each folded query term covered by an active alias key to the folded alias target words
@@ -1708,111 +1603,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_query_exclusions_handles_terms_phrases_operators_and_pure_dash_literal() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    fn strip_bool_words_drops_uppercase_or_and_and_keeps_every_other_token() {
+        // A leading dash is part of the word: `-legacy` is searched, not excluded (0.7.0).
+        assert_eq!(strip_bool_words("postgres -legacy"), "postgres -legacy");
+        assert_eq!(strip_bool_words("-R6"), "-R6");
+        assert_eq!(strip_bool_words("\"-excl\" term"), "\"-excl\" term");
         assert_eq!(
-            parse_query_exclusions("postgres -legacy"),
-            ("postgres".into(), s(&["legacy"]))
+            strip_bool_words("deploy - -- --flag rate-limit ALP-489"),
+            "deploy - -- --flag rate-limit ALP-489"
         );
         assert_eq!(
-            parse_query_exclusions("-legacy postgres"),
-            ("postgres".into(), s(&["legacy"]))
+            strip_bool_words("deploy -\"open phrase"),
+            "deploy -\"open phrase"
         );
-        assert_eq!(
-            parse_query_exclusions("auth -oauth -saml -oauth"),
-            ("auth".into(), s(&["oauth", "saml"]))
-        );
-        assert_eq!(
-            parse_query_exclusions("deploy -\"connection pool\" -café"),
-            ("deploy".into(), s(&["connection pool", "cafe"]))
-        );
-        // Quoted leading-dash token and standalone -, --, --flag, hyphenated words stay positive.
-        assert_eq!(
-            parse_query_exclusions("\"-excl\" term"),
-            ("\"-excl\" term".into(), Vec::<String>::new())
-        );
-        assert_eq!(
-            parse_query_exclusions("deploy - -- --flag rate-limit ALP-489"),
-            (
-                "deploy - -- --flag rate-limit ALP-489".into(),
-                Vec::<String>::new()
-            )
-        );
-        // Zero positive tokens: pure leading-dash queries stay literal (preserve `sm query -- -R6`).
-        assert_eq!(parse_query_exclusions("-R6"), ("-R6".into(), Vec::new()));
-        assert_eq!(parse_query_exclusions("-yak"), ("-yak".into(), Vec::new()));
         // Standalone unquoted uppercase OR / AND stripped; lowercase and quoted preserved.
+        assert_eq!(strip_bool_words("foo OR bar AND baz"), "foo bar baz");
         assert_eq!(
-            parse_query_exclusions("foo OR bar AND baz"),
-            ("foo bar baz".into(), Vec::new())
+            strip_bool_words("read and write or copy"),
+            "read and write or copy"
         );
-        assert_eq!(
-            parse_query_exclusions("read and write or copy"),
-            ("read and write or copy".into(), Vec::new())
-        );
-        assert_eq!(
-            parse_query_exclusions("\"OR\" gate"),
-            ("\"OR\" gate".into(), Vec::new())
-        );
-        assert_eq!(
-            parse_query_exclusions("OR AND"),
-            (String::new(), Vec::new())
-        );
-        // Unclosed negated quote and empty negated quote never panic.
-        assert_eq!(
-            parse_query_exclusions("deploy -\"open phrase"),
-            ("deploy".into(), s(&["open phrase"]))
-        );
-        assert_eq!(
-            parse_query_exclusions("deploy -\"   \""),
-            ("deploy -\"   \"".into(), Vec::new())
-        );
-    }
-
-    #[test]
-    fn item_matches_exclusion_checks_fields_phrases_and_word_boundaries() {
-        let mk = |title: &str, body: &str, refs: &str, tags: &str| {
-            let mut it = Item::bare("m_1", "r", "fact", title, body, "decided");
-            it.refs = refs.into();
-            it.tags = tags.into();
-            it
-        };
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        // Matches across refs, title, tags, body.
-        assert!(item_matches_exclusion(
-            &mk("t", "b", "staging-1", ""),
-            &s(&["staging"])
-        ));
-        assert!(item_matches_exclusion(
-            &mk("Staging deploy", "b", "", ""),
-            &s(&["staging"])
-        ));
-        assert!(item_matches_exclusion(
-            &mk("t", "b", "", "env, staging"),
-            &s(&["staging"])
-        ));
-        assert!(item_matches_exclusion(
-            &mk("t", "PostgreSQL connection pool tuning", "", ""),
-            &s(&["connection pool"])
-        ));
-        // Word-bounded phrase must not match partial words or non-adjacent words.
-        assert!(!item_matches_exclusion(
-            &mk("t", "reconnection poolparty", "", ""),
-            &s(&["connection pool"])
-        ));
-        assert!(!item_matches_exclusion(
-            &mk("t", "connection worker pool", "", ""),
-            &s(&["connection pool"])
-        ));
-        // Short single term requires exact word match.
-        assert!(!item_matches_exclusion(
-            &mk("t", "db2 only", "", ""),
-            &s(&["db"])
-        ));
-        assert!(item_matches_exclusion(
-            &mk("t", "db only", "", ""),
-            &s(&["db"])
-        ));
+        assert_eq!(strip_bool_words("\"OR\" gate"), "\"OR\" gate");
+        assert_eq!(strip_bool_words("OR AND"), "");
+        assert_eq!(strip_bool_words("  a \t b  "), "a b");
+        assert_eq!(strip_bool_words(""), "");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Integration and boundary tests for v0.6.0 search, ranking, date bounds, and hook features:
-//! 1. Query exclusions (`-term`, `-"phrase"`, pure `-R6` literal preservation, uppercase `OR`/`AND` stripping)
+//! 1. Leading-dash words (`sm query -- -R6`, `-term` is an unknown option) and uppercase `OR`/`AND` stripping
 //! 2. Active-first history ranking (`--include-history`)
 //! 3. Snake_case & alias-aware `why=` / `missing:` + circular self-hint suppression
 //! 4. Additive `--bias scope:<path>`
@@ -132,10 +132,10 @@ fn s(v: &str) -> PyValue {
     PyValue::Str(v.to_string())
 }
 
-// ---------------------------------------------------------------- 1. Query exclusions & operators
+// ---------------------------------------------------------------- 1. Leading dash & operators
 
 #[test]
-fn query_exclusions_filter_terms_phrases_other_repos_and_preserve_literal_leading_dash() {
+fn query_keeps_a_leading_dash_word_and_drops_uppercase_or_and() {
     let (_d, home) = scratch();
     seed_item(
         &home,
@@ -210,80 +210,7 @@ fn query_exclusions_filter_terms_phrases_other_repos_and_preserve_literal_leadin
         TS,
     );
 
-    // Single term exclusion + phrase exclusion: only m_prod survives in repo anvil,
-    // and other_repos excludes m_other_stg while keeping m_other_prod.
-    let (code, out, err) = sm(
-        &home,
-        &[
-            "query",
-            "postgres -staging -\"connection pool\"",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    let ids: Vec<&str> = v["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec!["m_prod"]);
-    // Excluded terms must never pollute why.terms_missing or footer missing.
-    assert_eq!(v["results"][0]["why"]["terms_matched"], json!(["postgres"]));
-    assert_eq!(v["results"][0]["why"]["terms_missing"], json!([]));
-    assert_eq!(v["missing"], json!([]));
-    assert_eq!(v["more"]["other_repos"], json!({"other": 1}));
-
-    // Leading exclusion before positive term works identically (`-staging postgres`).
-    let (code, out_lead, err) = sm(
-        &home,
-        &[
-            "query",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-            "--",
-            "-staging postgres",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v_lead: Value = serde_json::from_str(&out_lead).unwrap();
-    let lead_ids: Vec<&str> = v_lead["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(lead_ids, vec!["m_prod", "m_pool"]);
-
-    // Quoted `"-staging" postgres` treats staging as positive (not excluded).
-    let (code, out_quoted, err) = sm(
-        &home,
-        &[
-            "query",
-            "\"-staging\" postgres",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v_q: Value = serde_json::from_str(&out_quoted).unwrap();
-    let q_ids: Vec<&str> = v_q["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert!(q_ids.contains(&"m_stg"), "{q_ids:?}");
-
-    // Pure leading-dash query (`sm query -- -R6`) stays literal (zero positive tokens -> no exclusion).
+    // A leading-dash query after `--` (`sm query -- -R6`) is searched as written.
     let (code, out_r6, err) = sm(
         &home,
         &["query", "--repo", "anvil", "--format", "json", "--", "-R6"],
@@ -312,23 +239,6 @@ fn query_exclusions_filter_terms_phrases_other_repos_and_preserve_literal_leadin
         v_op["results"][0]["why"]["terms_matched"],
         json!(["postgres", "production", "settings"])
     );
-
-    // Excluding every matching item suppresses circular `missing: postgres=N -> sm query "postgres"`.
-    let (code, out_all_excl, err) = sm(
-        &home,
-        &[
-            "query",
-            "postgres -production -staging -pool",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v_ae: Value = serde_json::from_str(&out_all_excl).unwrap();
-    assert_eq!(v_ae["results"], json!([]));
-    assert_eq!(v_ae["missing"], json!([]));
 }
 
 // ---------------------------------------------------------------- 2. Active-first history ranking
@@ -1236,75 +1146,26 @@ fn clearer_tag_and_bias_errors_list_valid_options() {
 }
 
 #[test]
-fn unquoted_dash_exclusions_snake_subtoken_why_and_exact_snake_exclusion() {
+fn a_dash_word_after_the_query_is_an_unknown_option_and_snake_subtokens_match() {
     let (_d, home) = scratch();
-    // 1. Unquoted `-staging` and `-http` (not colliding with `-h` help) work directly in CLI.
-    let (c1, _, e1) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "connection pool production config",
-        ],
+    // 1. `-term` exclusions were removed in 0.7.0: an unquoted `-staging` is an unknown option.
+    let (code, out, err) = sm(&home, &["query", "connection", "pool", "-staging"]);
+    assert_eq!(
+        (code, out.as_str(), err.lines().last()),
+        (
+            2,
+            "",
+            Some("sm query: error: unrecognized arguments: -staging; see sm query --help")
+        )
     );
-    assert_eq!(c1, 0, "{e1}");
-    let (c2, _, e2) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "connection pool staging config",
-        ],
-    );
-    assert_eq!(c2, 0, "{e2}");
-    let (c3, _, e3) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "connection pool http fallback",
-        ],
-    );
-    assert_eq!(c3, 0, "{e3}");
-
-    let (code, out, err) = sm(
-        &home,
-        &[
-            "search",
-            "connection",
-            "pool",
-            "-staging",
-            "-http",
-            "--repo",
-            "anvil",
-            "--since",
-            "7d",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    let results = v["results"].as_array().unwrap();
-    assert_eq!(results.len(), 1, "{out}");
-    assert!(
-        results[0]["title"].as_str().unwrap().contains("production"),
-        "{out}"
-    );
-
-    // Leading `-staging` with no positive query term still fails with required query error;
-    // single-letter `-z` and `--bogus` still fail as unrecognized arguments.
-    let (code, _, _) = sm(&home, &["query", "--repo", "anvil", "-staging"]);
+    // Leading `-staging` with no query term fails with the required query error; single-letter
+    // `-z` fails as an unrecognized argument.
+    let (code, _, err) = sm(&home, &["query", "--repo", "anvil", "-staging"]);
     assert_eq!(code, 2);
+    assert!(
+        err.contains("the following arguments are required: query"),
+        "{err}"
+    );
     let (code, _, err) = sm(&home, &["query", "connection", "-z", "--repo", "anvil"]);
     assert_eq!(code, 2);
     assert!(err.contains("unrecognized arguments: -z"), "{err}");
@@ -1326,69 +1187,6 @@ fn unquoted_dash_exclusions_snake_subtoken_why_and_exact_snake_exclusion() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("why=terms:2/2"), "{out}");
     assert!(!out.contains("missing:"), "{out}");
-
-    // 3. Snake_case exclusion `-rate_limit` excludes exact `rate_limit` / adjacent `rate limit`,
-    //    NOT unrelated `rates ... limited`.
-    let (c5, _, e5) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "quasar rates are high; access is limited for guests",
-        ],
-    );
-    assert_eq!(c5, 0, "{e5}");
-    let (c6, _, e6) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "quasar rate_limit set to 100 rps",
-        ],
-    );
-    assert_eq!(c6, 0, "{e6}");
-    let (c7, _, e7) = sm(
-        &home,
-        &[
-            "put",
-            "--repo",
-            "anvil",
-            "--tag",
-            "decided",
-            "quasar rate limit bucket configuration",
-        ],
-    );
-    assert_eq!(c7, 0, "{e7}");
-    let (code, out, err) = sm(
-        &home,
-        &[
-            "query",
-            "quasar",
-            "-rate_limit",
-            "--repo",
-            "anvil",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    let titles: Vec<&str> = v["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["title"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        titles,
-        vec!["quasar rates are high; access is limited for guests"]
-    );
 }
 
 fn result_ids(out: &str) -> (Vec<String>, Value) {
@@ -1400,58 +1198,6 @@ fn result_ids(out: &str) -> (Vec<String>, Value) {
         .map(|r| r["id"].as_str().unwrap().to_string())
         .collect();
     (ids, v)
-}
-
-#[test]
-fn exclusions_reach_matches_past_a_pool_the_excluded_word_fills() {
-    let (_d, home) = scratch();
-    let conn = open(&home);
-    let seed = |id: &str, body: &str, as_of: &str| {
-        let mut it = Item::bare(id, "anvil", "fact", "", body, "verified");
-        it.evidence = "made-up check".to_string();
-        it.as_of = as_of.to_string();
-        put_item(&conn, &it.post_init(), None).unwrap();
-    };
-    // 110 short matches of both words (best bm25, newest) all hold the excluded word: they
-    // fill the 100-row biased pool on their own.
-    for i in 0..110 {
-        seed(
-            &format!("m_x{i:03}"),
-            &format!("widget gadget legacyx case{i}"),
-            TS,
-        );
-    }
-    for i in 1..=3 {
-        seed(
-            &format!("m_keep{i}"),
-            &format!("widget gadget kept item {i} with a much longer body so its bm25 ranks lower"),
-            "2026-10-01T10:00:00+00:00",
-        );
-    }
-    // 100 newer one-word matches
-    for i in 0..100 {
-        seed(&format!("m_one{i:03}"), &format!("widget alone {i}"), TS);
-    }
-    let keep = ["m_keep1", "m_keep2", "m_keep3"].map(String::from).to_vec();
-    let ones: Vec<String> = (0..100).map(|i| format!("m_one{i:03}")).collect();
-    let want = [keep, ones].concat();
-    let args = [
-        "query",
-        "widget gadget -legacyx",
-        "--repo",
-        "anvil",
-        "--limit",
-        "200",
-        "--format",
-        "json",
-    ];
-    let (code, out, err) = sm(&home, &args);
-    assert_eq!(code, 0, "{err}");
-    let (mut ids, v) = result_ids(&out);
-    ids.sort();
-    assert_eq!(ids, want);
-    // every match is in the pool, so the footer must not call it full
-    assert_eq!(v["more"]["pool_full"], json!(false));
 }
 
 #[test]
@@ -1503,7 +1249,7 @@ fn more_line(home: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn the_footer_names_the_pool_size_after_a_widened_or_and_extended_fetch() {
+fn the_footer_names_the_pool_size_after_an_and_extended_fetch() {
     let (_d, home) = scratch();
     let conn = open(&home);
     let seed = |id: &str, body: &str| {
@@ -1512,17 +1258,6 @@ fn the_footer_names_the_pool_size_after_a_widened_or_and_extended_fetch() {
         it.as_of = TS.to_string();
         put_item(&conn, &it.post_init(), None).unwrap();
     };
-    // 110 best matches hold the excluded word, so the 100-row pool is fetched again 400 wide;
-    // 400 of the 410 rows fill it and 290 of them stay
-    for i in 0..110 {
-        seed(&format!("m_x{i:03}"), &format!("widget legacyx case{i}"));
-    }
-    for i in 0..300 {
-        seed(
-            &format!("m_p{i:03}"),
-            &format!("widget plain item number {i}"),
-        );
-    }
     // 60 + 60 one-word rows fill the 100-row OR pool; the AND form adds m_both as row 101
     for i in 0..60 {
         seed(&format!("m_d{i:02}"), &format!("deploy step {i}"));
@@ -1532,47 +1267,11 @@ fn the_footer_names_the_pool_size_after_a_widened_or_and_extended_fetch() {
         "m_both",
         "a longer note: we ran the deploy and then the migration on the cluster",
     );
-    let widened = more_line(&home, &["query", "widget -legacyx", "--repo", "anvil"]);
-    assert!(
-        widened.starts_with("more: 284+ beyond --limit 6 (pool of 400 full) -> "),
-        "{widened}"
-    );
     let extended = more_line(&home, &["query", "deploy migration", "--repo", "anvil"]);
     assert!(
         extended.starts_with("more: 95+ beyond --limit 6 (pool of 101 full) -> "),
         "{extended}"
     );
-}
-
-#[test]
-fn an_exclusion_over_more_matches_than_sqlite_binds_in_one_statement_still_answers() {
-    let (_d, home) = scratch();
-    let conn = open(&home);
-    // 33,000 matches pass SQLite's 32,766 bound variables; the exclusion removes all but m_keep,
-    // so the pool widens until one fetch holds every match
-    conn.execute_batch(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 33000)
-         INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash)
-         SELECT 'm_x' || i, 'anvil', 'fact', '', 'alphaq betaqq row ' || i, 'verified',
-                '2026-10-25T10:00:00+00:00', 'h' || i FROM n;
-         INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash)
-         VALUES ('m_keep', 'anvil', 'fact', '', 'alphaq kept row', 'verified',
-                 '2026-10-01T10:00:00+00:00', 'hk');",
-    )
-    .unwrap();
-    let args = [
-        "query",
-        "alphaq -betaqq",
-        "--repo",
-        "anvil",
-        "--format",
-        "json",
-    ];
-    let (code, out, err) = sm(&home, &args);
-    assert_eq!(code, 0, "{err}");
-    let (ids, v) = result_ids(&out);
-    assert_eq!(ids, vec!["m_keep"]);
-    assert_eq!(v["more"]["pool_full"], json!(false));
 }
 
 // ---------------------------------------------------------------- 10. Footer truth on hidden items and filler words

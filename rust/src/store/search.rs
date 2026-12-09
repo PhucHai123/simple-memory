@@ -9,8 +9,7 @@ use crate::core::fold::{fold, has_accents};
 use crate::core::item::Item;
 use crate::core::rank::{
     BIASED_CANDIDATE_LIMIT, Candidate, FTS_CANDIDATE_LIMIT, ScoreOpts, Scored, WEIGHT_BODY,
-    WEIGHT_REFS, WEIGHT_TAGS, WEIGHT_TITLE, bias_widens_pool, item_matches_exclusion,
-    parse_query_exclusions, score_candidates,
+    WEIGHT_REFS, WEIGHT_TAGS, WEIGHT_TITLE, bias_widens_pool, score_candidates, strip_bool_words,
 };
 use crate::core::refs::{RefsArg, extract_refs, split_refs};
 use crate::core::terms::build_fts_query;
@@ -414,8 +413,7 @@ pub struct SearchOpts<'a> {
 type Gathered = (Vec<Candidate>, Vec<String>, Option<i64>, String);
 
 /// `_gather`: (unranked candidates, query refs, the FTS rows of the pool when its last fetch
-/// filled, else None, and the positive query after stripping exclusions and standalone uppercase
-/// boolean noise).
+/// filled, else None, and the positive query after stripping standalone uppercase boolean noise).
 fn gather(
     conn: &Connection,
     query: &str,
@@ -425,7 +423,7 @@ fn gather(
     // \w stops at a combining mark, so an NFD query splits its accented words: the raw FTS terms
     // and the accent and phrase tiers need the stored (NFC) form
     let query: String = query.nfc().collect();
-    let (positive_query, excluded) = parse_query_exclusions(&query);
+    let positive_query = strip_bool_words(&query);
     let q_clean = crate::py::str::strip(&positive_query);
     if q_clean.is_empty() {
         return Ok((Vec::new(), Vec::new(), None, positive_query));
@@ -440,7 +438,7 @@ fn gather(
     } else {
         String::new()
     };
-    let cap = if bias_widens_pool(o.bias) || !o.scope_biases.is_empty() || !excluded.is_empty() {
+    let cap = if bias_widens_pool(o.bias) || !o.scope_biases.is_empty() {
         BIASED_CANDIDATE_LIMIT
     } else {
         FTS_CANDIDATE_LIMIT
@@ -454,52 +452,29 @@ fn gather(
     // an item with every term can lose the OR pool to many one-term rows; the AND form
     // finds it at the same bm25 (one term: same rows, so it is skipped)
     let add_and = fold_q_and.contains(" AND ");
-    let (candidates, pool) = fetch_kept(cap, &excluded, |limit| {
+    let q = CandidateQuery {
+        query_refs: &query_refs,
+        fold_fts_query: &fold_q,
+        raw_fts_query: &raw_q,
+        candidate_limit: cap,
+    };
+    let mut candidates = search_candidates(conn, &q, f)?;
+    if add_and {
         let q = CandidateQuery {
-            query_refs: &query_refs,
-            fold_fts_query: &fold_q,
-            raw_fts_query: &raw_q,
-            candidate_limit: limit,
+            fold_fts_query: &fold_q_and,
+            raw_fts_query: &raw_q_and,
+            candidate_limit: cap,
+            ..Default::default()
         };
-        let mut found = search_candidates(conn, &q, f)?;
-        if add_and {
-            let q = CandidateQuery {
-                fold_fts_query: &fold_q_and,
-                raw_fts_query: &raw_q_and,
-                candidate_limit: limit,
-                ..Default::default()
-            };
-            let seen: HashSet<String> = found.iter().map(|c| c.item.id.clone()).collect();
-            let extra = search_candidates(conn, &q, f)?;
-            found.extend(extra.into_iter().filter(|c| !seen.contains(&c.item.id)));
-        }
-        Ok(found)
-    })?;
-    Ok((candidates, query_refs, pool, positive_query))
-}
-
-/// (the fetched candidates less the excluded ones, the FTS rows fetched when they filled the
-/// limit: the limit, plus the AND rows the OR rows lacked). The
-/// exclusions run after the SQL limit, so a full fetch with fewer than `cap` FTS matches left
-/// is fetched again 4 times wider. Each accented-index match also matches the folded index,
-/// so the folded count decides.
-fn fetch_kept(
-    cap: i64,
-    excluded: &[String],
-    mut fetch: impl FnMut(i64) -> Result<Vec<Candidate>, SmError>,
-) -> Result<(Vec<Candidate>, Option<i64>), SmError> {
-    let fts = |cs: &[Candidate]| cs.iter().filter(|c| c.fold_bm25.is_some()).count() as i64;
-    let mut limit = cap;
-    loop {
-        let mut found = fetch(limit)?;
-        let fetched = fts(&found);
-        let full = fetched >= limit;
-        found.retain(|c| !item_matches_exclusion(&c.item, excluded));
-        if !full || fts(&found) >= cap {
-            return Ok((found, full.then_some(fetched)));
-        }
-        limit *= 4;
+        let seen: HashSet<String> = candidates.iter().map(|c| c.item.id.clone()).collect();
+        let extra = search_candidates(conn, &q, f)?;
+        candidates.extend(extra.into_iter().filter(|c| !seen.contains(&c.item.id)));
     }
+    // the pool is full when its FTS rows (the cap, plus the AND rows the OR rows lacked) fill
+    // the cap; each accented-index match also matches the folded index, so the folded count decides
+    let fetched = candidates.iter().filter(|c| c.fold_bm25.is_some()).count() as i64;
+    let pool = (fetched >= cap).then_some(fetched);
+    Ok((candidates, query_refs, pool, positive_query))
 }
 
 fn score_opts<'a>(

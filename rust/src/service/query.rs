@@ -14,8 +14,7 @@ use crate::core::item::{Item, validate_date_range};
 pub use crate::core::rank::parse_bias;
 use crate::core::rank::{
     BIAS_SCOPE_PREFIX, DEFAULT_QUERY_LIMIT, Scored, is_hint_term, is_pure_relevance, match_snippet,
-    parse_bias_list, parse_query_exclusions, parse_scope_bias_path, query_terms,
-    term_alias_targets,
+    parse_bias_list, parse_scope_bias_path, query_terms, strip_bool_words, term_alias_targets,
 };
 use crate::core::refs::{RefsArg, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
@@ -731,7 +730,7 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
         ..filters
     };
     let conn = open(a.home, None)?;
-    let (positive_query, _excluded) = parse_query_exclusions(query_text);
+    let positive_query = strip_bool_words(query_text);
     let terms = query_terms(&positive_query);
     let has_content = terms.iter().any(|t| is_hint_term(t) && !is_stopword(t));
     // a hit made only of stopwords drops out when the query names a topic; every hit then needs

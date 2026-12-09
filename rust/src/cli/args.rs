@@ -145,7 +145,6 @@ fn name_by_choices(p: &mut Parser) {
 }
 
 fn add_query_args(p: &mut Parser) {
-    p.allow_dash_exclusions(true);
     p.add_argument(
         &["query"],
         Arg {
