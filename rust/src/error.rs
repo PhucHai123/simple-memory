@@ -175,21 +175,6 @@ impl SmError {
         Self::new(Base::Value, "UnicodeDecodeError", msg)
     }
 
-    /// JSONDecodeError: `<msg>: line L column C (char P)`, with P a code point offset.
-    pub fn json_decode(msg: &str, doc: &str, pos: usize) -> Self {
-        let before: Vec<char> = doc.chars().take(pos).collect();
-        let lineno = before.iter().filter(|&&c| c == '\n').count() + 1;
-        let colno = match before.iter().rposition(|&c| c == '\n') {
-            Some(i) => pos - i,
-            None => pos + 1,
-        };
-        Self::new(
-            Base::Value,
-            "JSONDecodeError",
-            format!("{msg}: line {lineno} column {colno} (char {pos})"),
-        )
-    }
-
     /// OSError from errno, in CPython's `[Errno N] strerror: 'file'` form (and `'a' -> 'b'`).
     pub fn os(errno: i32, filename: Option<&Path>, filename2: Option<&Path>) -> Self {
         let text = strerror(errno);
@@ -488,17 +473,6 @@ mod tests {
             let err = std::str::from_utf8(b).unwrap_err();
             assert_eq!(SmError::unicode_decode(b, err).msg, *want);
         }
-    }
-
-    #[test]
-    fn json_decode_position() {
-        let e = SmError::json_decode("Expecting property name enclosed in double quotes", "{x", 1);
-        assert_eq!(
-            e.python_text(),
-            "JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
-        );
-        let e = SmError::json_decode("Expecting value", "[\n  ,", 4);
-        assert_eq!(e.msg, "Expecting value: line 2 column 3 (char 4)");
     }
 
     fn sq(f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()>) -> String {
