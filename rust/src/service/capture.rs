@@ -2,22 +2,32 @@
 //! work and left no item. Also holds `run_process`, the subprocess runner for capture, catch-up, and config lookups.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
+use regex::Regex;
 use rusqlite::Connection;
+use serde_json::{Map, Value, json};
 
-use crate::config::{Aliases, get_db_path, get_home, project_dir_repo, resolve_repo};
+use crate::config::{
+    Aliases, aliases_val, db_path_for, home_dir_for, project_dir_repo, resolve_repo, roots_val,
+};
 use crate::core::item::{Item, epoch_to_as_of, new_item_id, parse_as_of_epoch, validate_as_of};
+use crate::core::json::{dumps_sorted_ascii, json_truthy, json_type_name, loads_lenient};
+use crate::core::path::{
+    ensure_dir, expand_tilde, file_name_str, fs_path, glob_pattern, path_mtime, path_stem,
+    read_text_strict,
+};
 use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
+use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
 use crate::error::{Base, SmError};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{ci_chars, isspace, slice, splitlines, strip, strip_chars};
-use crate::py::value::{PyValue, type_name};
-use crate::service::import_::{cfg_get, float_of, int_of};
+use crate::py::value::PyValue;
+use crate::service::import_::{
+    cfg_get_val, float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name,
+};
 use crate::sources::agy::{self, conversation_id, dispatched_ids, scan_agy};
 use crate::sources::transcript::{SessionScan, lanes_put_until, scan_transcript};
-use crate::sources::{dict_get, get_attr, mtime, truthy};
 use crate::store::connect::connect;
 use crate::store::items::{file_backed, put_items_batch};
 
@@ -25,10 +35,12 @@ pub const STATE_FILE: &str = "capture-state.json";
 const MAX_TITLE_CHARS: isize = 160;
 const MAX_BULLETS: usize = 6;
 const MAX_PLAIN_LINES: usize = 20;
-static UUID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         .expect("a valid pattern")
 });
+static TITLE_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:#+\s*|title:\s*)").expect("title prefix regex"));
 
 pub const CARD_RULES: &str = "You write a session card for a memory store. The input is an excerpt of one coding agent session: the owner's prompts and the agent's text replies, with tool output left out. \"[...]\" marks a cut.
 
@@ -70,7 +82,7 @@ fn argv_repr(argv: &[String]) -> String {
     format!(
         "[{}]",
         argv.iter()
-            .map(|a| crate::py::str::repr(a))
+            .map(|a| quote_str(a))
             .collect::<Vec<_>>()
             .join(", ")
     )
@@ -82,7 +94,7 @@ pub fn timeout_expired(cmd: &str, timeout: f64) -> SmError {
         "TimeoutExpired",
         format!(
             "Command '{cmd}' timed out after {} seconds",
-            crate::py::float::repr(timeout)
+            format_float(timeout)
         ),
     )
 }
@@ -186,10 +198,6 @@ fn poll_ms(remaining: Option<f64>) -> Result<libc::c_int, SmError> {
 /// stdout and stderr bytes.
 type Output = (Vec<u8>, Vec<u8>);
 
-/// `_communicate_io_posix`: poll the pipes on this thread, writing `input` in `select.PIPE_BUF`
-/// (512 byte) chunks and reading 32 KiB at a time, until stdin is written or broken and both
-/// outputs reach EOF. Each pipe is closed as it finishes. None when `end` (seconds after
-/// `started`) passes first; the pipes still open close when this returns.
 fn communicate(
     child: &mut std::process::Child,
     input: &[u8],
@@ -250,8 +258,6 @@ fn communicate(
             }
             return Err(os_err());
         }
-        // Python checks the deadline again here; an event past it ends in the final wait's
-        // `left < 0` check with the same TimeoutExpired, so the check is left out.
         for ((which, _), p) in fds.iter().zip(&raw) {
             if p.revents == 0 {
                 continue;
@@ -260,8 +266,6 @@ fn communicate(
                 let part = &input[offset..input.len().min(offset + PIPE_BUF)];
                 // SAFETY: `part` is a live slice; the fd is the open stdin pipe.
                 let n = unsafe { libc::write(p.fd, part.as_ptr().cast(), part.len()) };
-                // poll said writable, so a write of at most PIPE_BUF bytes does not block (or
-                // see EINTR); a reader that has gone gives EPIPE.
                 if n < 0 {
                     if std::io::Error::last_os_error().raw_os_error() != Some(libc::EPIPE) {
                         return Err(os_err());
@@ -291,7 +295,7 @@ fn communicate(
 
 /// The errno `os.chdir(cwd)` fails with in the child, or None when it would succeed.
 fn chdir_errno(cwd: &str) -> Option<i32> {
-    let p = crate::py::io::fs_path(cwd);
+    let p = fs_path(cwd);
     match std::fs::metadata(&p) {
         Err(e) => Some(e.raw_os_error().unwrap_or(libc::ENOENT)),
         Ok(md) if !md.is_dir() => Some(libc::ENOTDIR),
@@ -307,13 +311,6 @@ fn chdir_errno(cwd: &str) -> Option<i32> {
     }
 }
 
-/// `subprocess.run(argv, capture_output=True, ...)` as CPython 3.15.1 runs it on POSIX: the pipes
-/// are polled on this thread until both outputs close, then the child is waited for, all within
-/// one deadline. On a timeout or any other error after the start, only the child is killed and
-/// reaped; a grandchild that still holds a pipe keeps only its own copy.
-/// `wait(timeout=remaining)` after `communicate`'s read loop: None when the time is up. Below 0 it
-/// gives None before any check of the child (subprocess.py 3.15 `_wait`: `if timeout < 0: raise`).
-/// The clamp keeps any `left` (negative, NaN, past `Duration::MAX`) from panicking.
 fn wait_left(
     child: &mut std::process::Child,
     left: f64,
@@ -331,19 +328,18 @@ fn wait_left(
 
 pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     use std::os::unix::process::ExitStatusExt;
-    // `_fork_exec` converts every argument and the cwd with PyUnicode_FSConverter first.
     if r.argv.iter().chain(&r.cwd).any(|a| a.contains('\0')) {
         return Err(SmError::value("embedded null byte"));
     }
     if let Some(c) = &r.cwd
         && let Some(errno) = chdir_errno(c)
     {
-        return Err(SmError::os(errno, Some(std::path::Path::new(c)), None));
+        return Err(SmError::os(errno, Some(Path::new(c)), None));
     }
-    let mut cmd = std::process::Command::new(crate::py::io::fs_path(&r.argv[0]));
-    cmd.args(r.argv[1..].iter().map(|a| crate::py::io::fs_path(a)));
+    let mut cmd = std::process::Command::new(fs_path(&r.argv[0]));
+    cmd.args(r.argv[1..].iter().map(|a| fs_path(a)));
     if let Some(c) = &r.cwd {
-        cmd.current_dir(crate::py::io::fs_path(c));
+        cmd.current_dir(fs_path(c));
     }
     for (k, v) in &r.env {
         cmd.env(k, v);
@@ -358,16 +354,18 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     let mut child = cmd.spawn().map_err(|e| {
         SmError::os(
             e.raw_os_error().unwrap_or(libc::ENOENT),
-            Some(std::path::Path::new(&r.argv[0])),
+            Some(Path::new(&r.argv[0])),
             None,
         )
     })?;
-    // `communicate(input, timeout)`: the deadline starts after the child has started.
     let started = std::time::Instant::now();
     let timed_out = || timeout_expired(&argv_repr(&r.argv), r.timeout.unwrap_or(0.0));
     let exchanged = (|| {
         let input = match &r.input {
-            Some(text) => crate::py::path::encode_text(text)?,
+            Some(text) => {
+                check_utf8(text)?;
+                text.as_bytes().to_vec()
+            }
             None => Vec::new(),
         };
         let Some(out) = communicate(&mut child, &input, r.timeout, started)? else {
@@ -385,7 +383,6 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     let (status, (out, err)) = match exchanged {
         Ok(v) => v,
         Err(e) => {
-            // `run`: kill, then `wait()` (directly or in `Popen.__exit__`), then raise.
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
@@ -417,77 +414,83 @@ pub fn is_subprocess_error(e: &SmError) -> bool {
 
 // ---------------------------------------------------------------- state file
 
-fn state_path(home: &PyPath) -> PyPath {
+fn state_path(home: &Path) -> PathBuf {
     home.join(STATE_FILE)
 }
 
 /// The state dict, `{}` with no file; a JSON value that is not an object is
 /// a TypeError.
-fn load_state(home: &PyPath) -> Result<Vec<(PyValue, PyValue)>, SmError> {
+fn load_state(home: &Path) -> Result<Map<String, Value>, SmError> {
     let path = state_path(home);
     if !path.is_file() {
-        return Ok(Vec::new());
+        return Ok(Map::new());
     }
-    match crate::py::json::loads(&path.read_text(Errors::Strict)?)? {
-        PyValue::Dict(d) => Ok(d),
+    match loads_lenient(&read_text_strict(&path)?)? {
+        Value::Object(d) => Ok(d),
         other => Err(SmError::type_(format!(
-            "{path} holds {}, expected an object",
-            type_name(&other)
+            "{} holds {}, expected an object",
+            path.display(),
+            json_type_name(&other)
         ))),
     }
 }
 
 /// `json.dumps(state, sort_keys=True)` through a temp file.
-fn save_state(home: &PyPath, state: &[(PyValue, PyValue)]) -> Result<(), SmError> {
+fn save_state(home: &Path, state: &Map<String, Value>) -> Result<(), SmError> {
     let path = state_path(home);
-    path.parent().mkdir(true, true)?;
-    let tmp = path.with_name(&format!("{}.tmp", path.name()))?;
-    let opts = crate::py::json::Opts {
-        sort_keys: true,
-        ..Default::default()
-    };
-    let text = crate::py::json::dumps(&PyValue::Dict(state.to_vec()), &opts)?;
-    let bytes = crate::py::path::encode_text(&text)?;
-    std::fs::write(tmp.to_os(), bytes).map_err(|e| SmError::from_io(&e, Some(&tmp.to_os())))?;
-    std::fs::rename(tmp.to_os(), path.to_os()).map_err(|e| {
-        SmError::os(
-            e.raw_os_error().unwrap_or(0),
-            Some(&tmp.to_os()),
-            Some(&path.to_os()),
-        )
-    })
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    let tmp = path.with_file_name(format!("{}.tmp", file_name_str(&path)));
+    let text = dumps_sorted_ascii(&Value::Object(state.clone()));
+    check_utf8(&text)?;
+    std::fs::write(&tmp, text.as_bytes()).map_err(|e| SmError::from_io(&e, Some(&tmp)))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| SmError::os(e.raw_os_error().unwrap_or(0), Some(&tmp), Some(&path)))
 }
 
 fn state_set(
-    state: &mut Vec<(PyValue, PyValue)>,
+    state: &mut Map<String, Value>,
     sid: &str,
-    path: &PyPath,
+    path: &Path,
     size: u64,
     mtime: f64,
     decision: &str,
 ) {
-    let s = |x: &str| PyValue::Str(x.into());
-    let row = PyValue::Dict(vec![
-        (s("path"), s(path.as_str())),
-        (s("size"), PyValue::Int(size.to_string())),
-        (s("mtime"), PyValue::Float(mtime)),
-        (s("decision"), s(decision)),
-    ]);
-    let key = s(sid);
-    match state.iter_mut().find(|(k, _)| k.key_eq(&key)) {
-        Some(slot) => slot.1 = row,
-        None => state.push((key, row)),
+    state.insert(
+        sid.to_string(),
+        json!({
+            "path": path.to_string_lossy(),
+            "size": size,
+            "mtime": mtime,
+            "decision": decision,
+        }),
+    );
+}
+
+fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmError> {
+    match v {
+        Value::Object(m) => Ok(m.get(key)),
+        other => Err(SmError::from_python(
+            "AttributeError",
+            format!("'{}' object has no attribute 'get'", json_type_name(other)),
+        )),
     }
 }
 
 /// Python `a == b` of a JSON value and a number.
-fn num_eq(v: Option<&PyValue>, x: f64) -> bool {
+fn num_eq(v: Option<&Value>, x: f64) -> bool {
     match v {
-        Some(PyValue::Int(s)) => s
-            .parse::<f64>()
-            .is_ok_and(|n| n == x && s.parse::<i128>().map_or(true, |i| i as f64 == x)),
-        Some(PyValue::Float(f)) => *f == x,
-        Some(PyValue::Bool(b)) => f64::from(u8::from(*b)) == x,
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                (i as f64) == x
+            } else if let Some(u) = n.as_u64() {
+                (u as f64) == x
+            } else {
+                n.as_f64().is_some_and(|f| f == x)
+            }
+        }
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)) == x,
         _ => false,
     }
 }
@@ -514,9 +517,6 @@ fn hex8_tokens(s: &str) -> Vec<String> {
 /// Session id or sid8 -> the newest time (epoch s) an item that names it covers the session up to.
 type Covers = HashMap<String, f64>;
 
-/// The time up to which an item covers a session: its as_of (a date alone is midnight of that
-/// day), or infinity (the whole transcript) for an as_of that does not parse (freshness audit
-/// D2, 2026-11-06).
 fn cover_until(as_of: &str) -> Result<f64, SmError> {
     match validate_as_of(Some(as_of), false, false) {
         Ok(norm) => parse_as_of_epoch(Some(&norm)),
@@ -530,8 +530,6 @@ fn add_cover(covers: &mut Covers, id: String, until: f64) {
     *t = t.max(until);
 }
 
-/// (sid8 tokens in task and handoff sources, full session ids in any
-/// source or evidence), each with the newest time its items cover the session up to.
 fn covering_ids(conn: &Connection) -> Result<(Covers, Covers), SmError> {
     let mut hex8 = Covers::new();
     let mut full = Covers::new();
@@ -564,8 +562,6 @@ fn covering_ids(conn: &Connection) -> Result<(Covers, Covers), SmError> {
     Ok((hex8, full))
 }
 
-/// The repo of the session cwd, else of the
-/// project folder name; "" when neither names one.
 fn card_repo(
     scan: &SessionScan,
     project_dir: &str,
@@ -587,8 +583,6 @@ fn card_repo(
     })
 }
 
-/// The repo of an agy conversation: the root child its tool-call paths name most (aliases
-/// applied; a tie goes to the one named first), else "unassigned".
 fn agy_repo(scan: &SessionScan, aliases: &Aliases, roots: &RepoRoots) -> String {
     let mut counts: IndexMap<String, i64> = IndexMap::new();
     for p in &scan.tool_paths {
@@ -615,16 +609,16 @@ enum Origin {
 }
 
 impl Origin {
-    fn scan(self, path: &PyPath, chars: i64, after: Option<f64>) -> Result<SessionScan, SmError> {
+    fn scan(self, path: &Path, chars: i64, after: Option<f64>) -> Result<SessionScan, SmError> {
         match self {
             Origin::Claude => scan_transcript(path, chars, after),
             Origin::Agy => scan_agy(path, chars, after),
         }
     }
 
-    fn session_id(self, path: &PyPath) -> String {
+    fn session_id(self, path: &Path) -> String {
         match self {
-            Origin::Claude => path.stem().to_string(),
+            Origin::Claude => path_stem(path).to_string(),
             Origin::Agy => conversation_id(path),
         }
     }
@@ -632,24 +626,21 @@ impl Origin {
 
 // ---------------------------------------------------------------- cards
 
-/// (title, bullets) from Haiku; raises on a failed call or an
-/// answer with no title or bullet.
 fn claude_card(
     dialogue: &str,
     model: &str,
     timeout: f64,
     claude_bin: &str,
-    workdir: &PyPath,
+    workdir: &Path,
 ) -> Result<(String, Vec<String>), SmError> {
     let binary = if !claude_bin.is_empty() {
         claude_bin.to_string()
     } else if let Some(b) = crate::service::setup::which("claude", None) {
         b
     } else {
-        PyPath::new("~/.local/bin/claude")
-            .expanduser()?
-            .as_str()
-            .to_string()
+        expand_tilde("~/.local/bin/claude")?
+            .to_string_lossy()
+            .into_owned()
     };
     let argv: Vec<String> = [
         binary.as_str(),
@@ -673,7 +664,7 @@ fn claude_card(
     let proc = run_process(&Run {
         argv,
         input: Some(dialogue.to_string()),
-        cwd: Some(workdir.as_str().to_string()),
+        cwd: Some(workdir.to_string_lossy().into_owned()),
         env: vec![
             ("SM_PROMPT_HOOK".into(), "0".into()),
             (
@@ -689,60 +680,43 @@ fn claude_card(
         return Err(SmError::runtime(format!(
             "claude exited {}: {}",
             proc.returncode,
-            slice(strip(&proc.stderr), None, Some(200))
+            char_slice(proc.stderr.trim(), None, Some(200))
         )));
     }
     parse_card(&proc.stdout)
 }
 
-/// `re.sub(r"^(?:#+\s*|title:\s*)", "", line, flags=re.IGNORECASE)`.
 fn strip_title_prefix(line: &str) -> &str {
-    let rest = if line.starts_with('#') {
-        line.trim_start_matches('#')
-    } else {
-        let mut it = line.char_indices();
-        let mut end = Some(0);
-        for want in "title:".chars() {
-            match it.next() {
-                Some((i, c)) if ci_chars(want).contains(&c) => end = Some(i + c.len_utf8()),
-                _ => {
-                    end = None;
-                    break;
-                }
-            }
-        }
-        match end {
-            Some(e) => &line[e..],
-            None => return line,
-        }
-    };
-    rest.trim_start_matches(isspace)
+    match TITLE_PREFIX_RE.find(line) {
+        Some(m) => &line[m.end()..],
+        None => line,
+    }
 }
 
 /// `parse_card(text)`: the title line and up to 6 bullets of a card answer.
 pub fn parse_card(text: &str) -> Result<(String, Vec<String>), SmError> {
     let lines: Vec<&str> = splitlines(text, false)
         .into_iter()
-        .map(strip)
+        .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     if lines.is_empty() {
         return Err(SmError::value("empty card answer"));
     }
-    let title = strip_chars(strip_title_prefix(lines[0]), "*`\"' ");
+    let title = strip_title_prefix(lines[0]).trim_matches(['*', '`', '"', '\'', ' ']);
     let bullets: Vec<String> = lines[1..]
         .iter()
         .filter(|l| l.starts_with("- ") || l.starts_with("* "))
-        .map(|l| format!("- {}", strip(slice(l, Some(2), None))))
+        .map(|l| format!("- {}", char_slice(l, Some(2), None).trim()))
         .collect();
     if title.is_empty() || bullets.is_empty() {
         return Err(SmError::value(format!(
             "card answer has no title or no bullet: {}",
-            crate::py::str::repr(slice(strip(text), None, Some(120)))
+            quote_str(char_slice(text.trim(), None, Some(120)))
         )));
     }
     Ok((
-        slice(title, None, Some(MAX_TITLE_CHARS)).to_string(),
+        char_slice(title, None, Some(MAX_TITLE_CHARS)).to_string(),
         bullets.into_iter().take(MAX_BULLETS).collect(),
     ))
 }
@@ -751,12 +725,12 @@ pub fn parse_card(text: &str) -> Result<(String, Vec<String>), SmError> {
 pub fn plain_card(scan: &SessionScan) -> (String, Vec<String>) {
     let first_line = splitlines(&scan.first_prompt, false)
         .into_iter()
-        .map(strip)
+        .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let title = slice(first_line, None, Some(MAX_TITLE_CHARS));
+    let title = char_slice(first_line, None, Some(MAX_TITLE_CHARS));
     let title = if title.is_empty() {
-        format!("Session {}", slice(&scan.session_id, None, Some(8)))
+        format!("Session {}", char_slice(&scan.session_id, None, Some(8)))
     } else {
         title.to_string()
     };
@@ -786,7 +760,7 @@ fn as_of(scan: &SessionScan, mtime: f64) -> Result<String, SmError> {
 pub fn build_card(
     scan: &SessionScan,
     repo: &str,
-    transcript: &PyPath,
+    transcript: &Path,
     mtime: f64,
     title: &str,
     bullets: &[String],
@@ -813,14 +787,13 @@ pub fn build_card(
         refs,
         tags: "session-card".into(),
         source: format!("session:{}", scan.session_id),
-        evidence: transcript.as_str().to_string(),
+        evidence: transcript.to_string_lossy().into_owned(),
         as_of,
         ..Item::bare(&new_item_id(None), repo, "episode", title, &body, "derived")
     }
     .post_init())
 }
 
-/// "headless" (no owner prompt), "light" (under `min_prompts` and no commit) or "candidate".
 fn work_kind(prompts: i64, commits: i64, min_prompts: i64) -> &'static str {
     if prompts == 0 {
         "headless"
@@ -831,15 +804,10 @@ fn work_kind(prompts: i64, commits: i64, min_prompts: i64) -> &'static str {
     }
 }
 
-/// `_decide(scan, path, min_prompts, hex8, full)`, with the cover times of D2: the decision and
-/// the scan a card is built from. An item or put covers the session up to its time; a session
-/// with work after that time is judged again on that part alone (from the prompt and commit
-/// times of the scan), and a part that is headless or light leaves the session covered. Only a
-/// candidate part is read again, for its own card.
 fn decide(
     scan: SessionScan,
     origin: Origin,
-    path: &PyPath,
+    path: &Path,
     min_prompts: i64,
     hex8: &Covers,
     full: &Covers,
@@ -849,7 +817,6 @@ fn decide(
     if kind != "candidate" {
         return Ok((kind, scan));
     }
-    // an agy conversation needs `min_prompts` owner prompts; a commit is not enough
     if origin == Origin::Agy && scan.prompts < min_prompts {
         return Ok(("light", scan));
     }
@@ -867,7 +834,7 @@ fn decide(
     };
     let item = [
         full.get(&scan.session_id),
-        hex8.get(slice(&scan.session_id, None, Some(8))),
+        hex8.get(char_slice(&scan.session_id, None, Some(8))),
     ];
     let mut cover = item
         .into_iter()
@@ -875,7 +842,6 @@ fn decide(
         .copied()
         .chain(scan.put_until)
         .reduce(f64::max);
-    // only saves work: a lane put can only move the cover later, which leaves less work after it
     if work_after(cover) {
         cover = cover
             .into_iter()
@@ -912,66 +878,72 @@ pub struct CaptureResult {
     pub by_repo: IndexMap<String, i64>,
 }
 
-/// `cfg.get(key) or default` for a dict default.
-fn get_or_empty<'a>(cfg: &'a PyValue, key: &str) -> Option<&'a PyValue> {
-    match cfg {
-        PyValue::Dict(d) => dict_get(d, key).filter(|v| truthy(v)),
-        _ => None,
+fn get_or_empty<'a>(cfg: &'a toml::Value, key: &str) -> Option<&'a toml::Value> {
+    cfg.as_table()
+        .and_then(|t| t.get(key))
+        .filter(|v| toml_truthy(v))
+}
+
+fn toml_get_attr<'a>(v: &'a toml::Value, key: &str) -> Result<Option<&'a toml::Value>, SmError> {
+    match v {
+        toml::Value::Table(t) => Ok(t.get(key)),
+        other => Err(SmError::from_python(
+            "AttributeError",
+            format!("'{}' object has no attribute 'get'", toml_type_name(other)),
+        )),
     }
 }
 
-/// `capture_sessions(home, cfg, dry_run=..., since_days=..., limit=..., now=...)`: scan transcripts
-/// and write cards. `limit` caps the cards written (default `[capture] max_per_run`); a dry run
-/// has no cap unless `limit` is given, and writes neither items nor the state file.
-pub fn capture_sessions(
+/// Native `capture_sessions` taking `&toml::Value`.
+pub fn capture_sessions_val(
     home: Option<&str>,
-    cfg: &PyValue,
+    cfg: &toml::Value,
     dry_run: bool,
     since_days: Option<f64>,
     limit: Option<i64>,
     now: Option<f64>,
 ) -> Result<CaptureResult, SmError> {
-    let home_path = get_home(home)?;
-    let cap_cfg = cfg_get(cfg, "capture")?;
-    let root = PyPath::new(&cfg_get(cap_cfg, "root")?.py_str()).expanduser()?;
+    let home_path = home_dir_for(home)?;
+    let home_str = home_path.to_string_lossy().into_owned();
+    let cap_cfg = cfg_get_val(cfg, "capture")?;
+    let root = expand_tilde(&toml_py_str(cfg_get_val(cap_cfg, "root")?))?;
     if !root.is_dir() {
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
-            format!("transcript root {root} is not a directory"),
+            format!("transcript root {} is not a directory", root.display()),
         ));
     }
     let clock = now.unwrap_or_else(crate::clock::now_epoch);
-    let newest = clock - float_of(cfg_get(cap_cfg, "idle_minutes")?)? * 60.0;
+    let newest = clock - float_of_val(cfg_get_val(cap_cfg, "idle_minutes")?)? * 60.0;
     let days = match since_days {
         Some(d) => d,
-        None => float_of(cfg_get(cap_cfg, "since_days")?)?,
+        None => float_of_val(cfg_get_val(cap_cfg, "since_days")?)?,
     };
     let oldest = clock - days * 86400.0;
     let cap = match limit {
         Some(l) => Some(l),
         None if dry_run => None,
-        None => Some(int_of(cfg_get(cap_cfg, "max_per_run")?)?),
+        None => Some(int_of_val(cfg_get_val(cap_cfg, "max_per_run")?)?),
     };
-    let min_prompts = int_of(cfg_get(cap_cfg, "min_prompts")?)?;
+    let min_prompts = int_of_val(cfg_get_val(cap_cfg, "min_prompts")?)?;
     let al: Aliases = get_or_empty(cfg, "repo_aliases")
-        .map(|_| crate::config::aliases(cfg))
+        .map(|_| aliases_val(cfg))
         .unwrap_or_default();
     let roots: Vec<String> = match get_or_empty(cfg, "repos") {
-        Some(r) => match get_attr(r, "roots")?.filter(|v| truthy(v)) {
-            Some(_) => crate::config::roots(cfg)?,
+        Some(r) => match toml_get_attr(r, "roots")?.filter(|v| toml_truthy(v)) {
+            Some(_) => roots_val(cfg)?,
             None => Vec::new(),
         },
         None => Vec::new(),
     };
     let hook_cfg = get_or_empty(cfg, "prompt_hook");
-    // agy is optional: an empty `agy_root`, or a folder that is not there, reads no conversation
-    let agy_root = match cfg_get(cap_cfg, "agy_root")?.py_str() {
+    let agy_root = match toml_py_str(cfg_get_val(cap_cfg, "agy_root")?) {
         r if r.is_empty() => None,
-        r => Some(PyPath::new(&r).expanduser()?).filter(PyPath::is_dir),
+        r => Some(expand_tilde(&r)?).filter(|p| p.is_dir()),
     };
     let dispatched: HashSet<String> = match &agy_root {
-        Some(_) => dispatched_ids(&PyPath::new(agy::LEDGER).expanduser()?)?,
+        Some(_) => dispatched_ids(&expand_tilde(agy::LEDGER)?)?,
         None => HashSet::new(),
     };
     let repo_roots = match &agy_root {
@@ -982,22 +954,20 @@ pub fn capture_sessions(
     let mut counts: IndexMap<&'static str, i64> = COUNT_KEYS.iter().map(|k| (*k, 0)).collect();
     let mut by_repo: IndexMap<String, i64> = IndexMap::new();
     let mut state = load_state(&home_path)?;
-    let conn = connect(get_db_path(Some(home_path.as_str()))?.as_str(), None)?;
+    let conn = connect(&db_path_for(Some(&home_str))?.to_string_lossy(), None)?;
     let body = (|| -> Result<(), SmError> {
         let (hex8, full) = covering_ids(&conn)?;
-        let mut transcripts: Vec<(f64, u64, PyPath, Origin)> = Vec::new();
-        let claude = root
-            .glob("*/*.jsonl")?
+        let mut transcripts: Vec<(f64, u64, PathBuf, Origin)> = Vec::new();
+        let claude = glob_pattern(&root, "*/*.jsonl")?
             .into_iter()
             .map(|p| (p, Origin::Claude));
         let agy_logs = match &agy_root {
-            Some(r) => r.glob(agy::LOG_GLOB)?,
+            Some(r) => glob_pattern(r, agy::LOG_GLOB)?,
             None => Vec::new(),
         };
         for (path, origin) in claude.chain(agy_logs.into_iter().map(|p| (p, Origin::Agy))) {
-            let os = path.to_os();
-            let md = std::fs::metadata(&os).map_err(|e| SmError::from_io(&e, Some(&os)))?;
-            let mt = mtime(&path)?;
+            let md = std::fs::metadata(&path).map_err(|e| SmError::from_io(&e, Some(&path)))?;
+            let mt = path_mtime(&path)?;
             if oldest <= mt {
                 transcripts.push((mt, md.len(), path, origin));
             }
@@ -1006,7 +976,11 @@ pub fn capture_sessions(
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(b.1.cmp(&a.1))
-                .then_with(|| b.2.as_str().split('/').cmp(a.2.as_str().split('/')))
+                .then_with(|| {
+                    b.2.to_string_lossy()
+                        .split('/')
+                        .cmp(a.2.to_string_lossy().split('/'))
+                })
         });
         for (mt, size, path, origin) in transcripts {
             if cap.is_some_and(|c| counts["candidates"] >= c) {
@@ -1017,28 +991,24 @@ pub fn capture_sessions(
                 counts["active"] += 1;
                 continue;
             }
-            let key = PyValue::Str(sid.clone());
-            if let Some((_, seen)) = state.iter().find(|(k, _)| k.key_eq(&key))
-                && truthy(seen)
-                && num_eq(get_attr(seen, "size")?, size as f64)
-                && num_eq(get_attr(seen, "mtime")?, mt)
+            if let Some(seen) = state.get(&sid)
+                && json_truthy(seen)
+                && num_eq(json_get_attr(seen, "size")?, size as f64)
+                && num_eq(json_get_attr(seen, "mtime")?, mt)
             {
                 counts["unchanged"] += 1;
                 continue;
             }
-            // a dispatched run reports to the Claude session that started it, which gets the card
             if origin == Origin::Agy && dispatched.contains(&sid) {
                 counts["headless"] += 1;
                 state_set(&mut state, &sid, &path, size, mt, "headless");
                 continue;
             }
             counts["scanned"] += 1;
-            let chars = int_of(cfg_get(cap_cfg, "dialogue_chars")?)?;
+            let chars = int_of_val(cfg_get_val(cap_cfg, "dialogue_chars")?)?;
             let read = origin
                 .scan(&path, chars, None)
                 .and_then(|scan| decide(scan, origin, &path, min_prompts, &hex8, &full, chars));
-            // a file that is not UTF-8 (a log cut inside a character) skips only that file;
-            // the state entry retries it once it changes
             let (mut decision, scan) = match read {
                 Err(e) if e.python_name() == "UnicodeDecodeError" => {
                     counts["unreadable"] += 1;
@@ -1050,7 +1020,10 @@ pub fn capture_sessions(
             let mut repo = String::new();
             if decision == "candidate" {
                 repo = match origin {
-                    Origin::Claude => card_repo(&scan, path.parent().name(), &al, &roots)?,
+                    Origin::Claude => {
+                        let parent_name = path.parent().map(file_name_str).unwrap_or("");
+                        card_repo(&scan, parent_name, &al, &roots)?
+                    }
                     Origin::Agy => agy_repo(&scan, &al, &repo_roots),
                 };
                 if repo.is_empty() {
@@ -1069,17 +1042,16 @@ pub fn capture_sessions(
             }
             let card = (|| {
                 let dialogue = scan.dialogue.join("\n\n");
-                let model = cfg_get(cap_cfg, "model")?.py_str();
-                let timeout = float_of(cfg_get(cap_cfg, "timeout")?)?;
-                // `claude_bin` is read here, at the first claude call.
+                let model = toml_py_str(cfg_get_val(cap_cfg, "model")?);
+                let timeout = float_of_val(cfg_get_val(cap_cfg, "timeout")?)?;
                 let bin_v = hook_cfg
-                    .map(|h| get_attr(h, "claude_bin"))
+                    .map(|h| toml_get_attr(h, "claude_bin"))
                     .transpose()?
                     .flatten();
-                let bin = bin_v
-                    .filter(|v| truthy(v))
-                    .map(PyValue::py_str)
-                    .unwrap_or_default();
+                let bin = match bin_v.filter(|v| toml_truthy(v)) {
+                    Some(v) => toml_py_str(v),
+                    None => String::new(),
+                };
                 claude_card(&dialogue, &model, timeout, &bin, &home_path)
             })();
             let (title, bullets) = match card {
@@ -1120,25 +1092,49 @@ pub fn capture_sessions(
     })
 }
 
-/// `run(home, cfg, dry_run=...)`: catch-up part (F1), at most `[capture] max_per_run` cards.
-pub fn run(
-    home: &PyPath,
+/// Stream C boundary wrapper taking `&PyValue` (called by `cli/import.rs`).
+pub fn capture_sessions(
+    home: Option<&str>,
     cfg: &PyValue,
     dry_run: bool,
+    since_days: Option<f64>,
+    limit: Option<i64>,
+    now: Option<f64>,
+) -> Result<CaptureResult, SmError> {
+    capture_sessions_val(
+        home,
+        &crate::config::py_to_toml(cfg)?,
+        dry_run,
+        since_days,
+        limit,
+        now,
+    )
+}
+
+/// `run(home, cfg, dry_run=...)`: catch-up part (F1), at most `[capture] max_per_run` cards.
+pub fn run(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
 ) -> Result<IndexMap<&'static str, i64>, SmError> {
-    Ok(capture_sessions(Some(home.as_str()), cfg, dry_run, None, None, None)?.counts)
+    Ok(capture_sessions_val(
+        Some(&home.to_string_lossy()),
+        cfg,
+        dry_run,
+        None,
+        None,
+        None,
+    )?
+    .counts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The wait after the read loop with the time already up: TimeoutExpired, never a panic, and
-    /// before any check of the child, so a child that has already exited times out too.
     #[test]
     fn the_wait_step_past_the_deadline_times_out_without_checking_the_child() {
         let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-        // block until it has exited, but leave it unreaped (WNOWAIT)
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: waitid on this process's own child, with a siginfo_t it owns.
         let rc = unsafe {
@@ -1159,7 +1155,6 @@ mod tests {
                 assert!(wait_left(child, left).unwrap().is_none(), "{left}");
             }
         }
-        // the clamp: NaN waits 0 s and +inf no longer panics in Duration::from_secs_f64
         assert!(wait_left(&mut alive, f64::NAN).unwrap().is_none());
         assert!(
             wait_left(&mut gone, f64::INFINITY)
@@ -1177,17 +1172,17 @@ mod tests {
             parse_card("## **Fix the loader**\n\n- Done: x\n* Open: y\nnot a bullet\n").unwrap();
         assert_eq!(t, "Fix the loader");
         assert_eq!(b, vec!["- Done: x", "- Open: y"]);
-        let (t, _) = parse_card("TİTLE: \"Port\"\n- Done: a").unwrap();
+        let (t, _) = parse_card("TiTlE: \"Port\"\n- Done: a").unwrap();
         assert_eq!(t, "Port");
     }
 
     #[test]
     fn a_state_file_that_is_not_an_object_is_a_type_error() {
         let dir = tempfile::tempdir().unwrap();
-        let home = PyPath::new(dir.path().to_str().unwrap());
-        assert!(load_state(&home).unwrap().is_empty());
-        std::fs::write(state_path(&home).to_os(), "[]").unwrap();
-        let e = load_state(&home).unwrap_err().python_text();
+        let home = dir.path();
+        assert!(load_state(home).unwrap().is_empty());
+        std::fs::write(state_path(home), "[]").unwrap();
+        let e = load_state(home).unwrap_err().python_text();
         assert!(
             e.starts_with("TypeError: ") && e.ends_with(" holds list, expected an object"),
             "{e}"

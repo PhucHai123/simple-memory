@@ -8,30 +8,24 @@ mod common;
 
 use std::cell::Cell;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::{git, open, scratch, write};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use simple_memory::clock;
-use simple_memory::config::{config_toml, defaults, load_config};
+use simple_memory::config::{config_toml_value, defaults_value, load_config_value};
 use simple_memory::core::item::Item;
 use simple_memory::error::SmError;
-use simple_memory::py::path::PyPath;
-use simple_memory::py::value::PyValue;
 use simple_memory::service::capture::Completed;
 use simple_memory::service::recall::{
     Backoff, DEFAULT_HAIKU_MIN_IDF, HAIKU_FLOOR_MIN_SCOPE, Recall, SessionState, haiku_min_idf,
-    run_prompt_hook,
+    run_prompt_hook_json,
 };
 use simple_memory::store::items::put_item;
 
 const TS: &str = "2026-10-25T10:00:00+00:00";
-
-fn s(v: &str) -> PyValue {
-    PyValue::Str(v.to_string())
-}
 
 fn hook_prompt(home: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sm"));
@@ -105,16 +99,15 @@ fn write_cfg(home: &Path, extra: &str) {
     );
 }
 
-fn payload(prompt: &str, cwd: &Path, session: &str) -> PyValue {
-    let mut pairs = vec![
-        (s("prompt"), s(prompt)),
-        (s("cwd"), s(cwd.to_str().unwrap())),
-    ];
+fn payload(prompt: &str, cwd: &Path, session: &str) -> Value {
+    let mut map = Map::new();
+    map.insert("prompt".into(), json!(prompt));
+    map.insert("cwd".into(), json!(cwd.to_str().unwrap()));
     if !session.is_empty() {
-        pairs.push((s("session_id"), s(session)));
-        pairs.push((s("transcript_path"), s("")));
+        map.insert("session_id".into(), json!(session));
+        map.insert("transcript_path".into(), json!(""));
     }
-    PyValue::Dict(pairs)
+    Value::Object(map)
 }
 
 fn hook_log_rows(home: &Path) -> Vec<Value> {
@@ -125,12 +118,11 @@ fn hook_log_rows(home: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn session_state_path(home: &Path, session_id: &str) -> PyPath {
+fn session_state_path(home: &Path, session_id: &str) -> PathBuf {
     let digest = Sha256::digest(session_id.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    PyPath::new(home.to_str().unwrap())
-        .join("hook")
-        .join(&format!("claude-{}.json", &hex[..16]))
+    home.join("hook")
+        .join(format!("claude-{}.json", &hex[..16]))
 }
 
 fn run_ok(
@@ -151,7 +143,7 @@ fn run_ok(
             stderr: String::new(),
         })
     };
-    run_prompt_hook(
+    run_prompt_hook_json(
         &payload(prompt, cwd, session),
         false,
         Some(home.to_str().unwrap()),
@@ -167,23 +159,15 @@ fn config_defaults_include_min_idf_and_commented_note_round_trips() {
     assert_eq!(HAIKU_FLOOR_MIN_SCOPE, 20);
 
     let (_d, home) = scratch();
-    let cfg = load_config(Some(home.to_str().unwrap())).unwrap();
-    let PyValue::Dict(sections) = &cfg else {
-        panic!("expected config dict");
-    };
-    let hook = sections
-        .iter()
-        .find(|(k, _)| matches!(k, PyValue::Str(name) if name == "prompt_hook"))
-        .map(|(_, v)| v)
-        .expect("prompt_hook section");
+    let cfg = load_config_value(Some(home.to_str().unwrap())).unwrap();
+    let hook = cfg.get("prompt_hook").expect("prompt_hook section");
     assert_eq!(haiku_min_idf(hook).unwrap(), 3.0);
-    assert_eq!(haiku_min_idf(&PyValue::Dict(Vec::new())).unwrap(), 3.0);
     assert_eq!(
-        haiku_min_idf(&PyValue::Dict(vec![(s("min_idf"), PyValue::None)])).unwrap(),
+        haiku_min_idf(&toml::Value::Table(toml::map::Map::new())).unwrap(),
         3.0
     );
 
-    let commented = config_toml(&defaults(), true).unwrap();
+    let commented = config_toml_value(&defaults_value(), true).unwrap();
     assert!(
         commented.contains(
             "# Minimum matched-term IDF sum for Haiku hook recall when scope has >= 20 items (0.0 disables; exact ref hits bypass).\n# min_idf = 3.0\n"
@@ -232,7 +216,7 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
                 stderr: String::new(),
             })
         };
-        let err = run_prompt_hook(
+        let err = run_prompt_hook_json(
             &payload("check cobalt nickel tungsten now", &repo, ""),
             false,
             Some(home.to_str().unwrap()),
@@ -281,7 +265,7 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
         calls.set(calls.get() + 1);
         unreachable!("model=none never calls runner");
     };
-    let local_res = run_prompt_hook(
+    let local_res = run_prompt_hook_json(
         &payload("check cobalt nickel tungsten now", &repo, ""),
         false,
         Some(home.to_str().unwrap()),
@@ -302,9 +286,7 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
 
     // Active backoff must NOT be broken by invalid min_idf either.
     write_cfg(&home, "[prompt_hook]\nmin_idf = true\n");
-    let bo_path = PyPath::new(home.to_str().unwrap())
-        .join("hook")
-        .join("backoff.json");
+    let bo_path = home.join("hook").join("backoff.json");
     Backoff {
         failures: 2,
         until: clock::now_epoch() + 600.0,
@@ -315,7 +297,7 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
     }
     .write(&bo_path)
     .unwrap();
-    let backoff_res = run_prompt_hook(
+    let backoff_res = run_prompt_hook_json(
         &payload("check cobalt nickel tungsten now", &repo, "s-bo"),
         false,
         Some(home.to_str().unwrap()),

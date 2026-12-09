@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::core::fold::fold;
-use crate::py;
+use crate::core::text::is_word;
 
 /// `re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", text) is not None`.
 pub fn search_word_literal(key: &str, text: &str) -> bool {
@@ -11,11 +11,9 @@ pub fn search_word_literal(key: &str, text: &str) -> bool {
         return false;
     }
     (0..=text.len() - key.len()).any(|i| {
-        (i == 0 || !py::str::is_word(text[i - 1]))
+        (i == 0 || !is_word(text[i - 1]))
             && key.iter().zip(&text[i..]).all(|(k, x)| k == x)
-            && text
-                .get(i + key.len())
-                .is_none_or(|&n| !py::str::is_word(n))
+            && text.get(i + key.len()).is_none_or(|&n| !is_word(n))
     })
 }
 
@@ -26,7 +24,7 @@ pub(crate) fn stands_as_word(text: &str, code: &str) -> bool {
         if text[at..].starts_with(code) {
             let before = text[..at].chars().next_back();
             let after = text[at + code.len()..].chars().next();
-            if !before.is_some_and(py::str::is_word) && !after.is_some_and(py::str::is_word) {
+            if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
                 return true;
             }
         }
@@ -40,7 +38,7 @@ pub(crate) fn stands_as_word(text: &str, code: &str) -> bool {
 /// `quote_fts_term(word)`: an ASCII word of 4+ letters becomes a prefix term.
 pub fn quote_fts_term(word: &str) -> String {
     let escaped = word.replace('"', "\"\"");
-    if py::str::len(word) >= 4 && word.is_ascii() && py::str::all_chars(word, py::str::isalpha) {
+    if word.len() >= 4 && word.is_ascii() && word.bytes().all(|b| b.is_ascii_alphabetic()) {
         format!("\"{escaped}\"*")
     } else {
         format!("\"{escaped}\"")
@@ -60,7 +58,7 @@ pub fn word_runs(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = None;
     for (i, c) in text.char_indices() {
-        match (py::str::is_word(c), start) {
+        match (is_word(c), start) {
             (true, None) => start = Some(i),
             (false, Some(s)) => {
                 out.push(&text[s..i]);
@@ -75,18 +73,13 @@ pub fn word_runs(text: &str) -> Vec<&str> {
     out
 }
 
-/// Python's `str.upper()`: full mappings, no context, as Rust's `to_uppercase` (both Unicode 17).
-fn upper(s: &str) -> String {
-    s.chars().flat_map(char::to_uppercase).collect()
-}
-
 /// The quoted FTS terms of `text`, first occurrence kept: folded, or with `fold_terms` false
 /// only the lowercased words that differ from their fold.
 fn fts_terms(text: &str, fold_terms: bool) -> Vec<String> {
     let processed = if fold_terms {
         fold(Some(text))
     } else {
-        py::str::lower(text)
+        text.to_lowercase()
     };
     let mut words = word_runs(&processed);
     if !fold_terms {
@@ -109,7 +102,7 @@ pub fn build_fts_query(query: Option<&str>, fold_terms: bool, operator: &str) ->
     let Some(query) = query.filter(|q| !q.is_empty()) else {
         return String::new();
     };
-    let joiner = if upper(py::str::strip(operator)) == "AND" {
+    let joiner = if operator.trim().to_uppercase() == "AND" {
         " AND "
     } else {
         " OR "

@@ -12,11 +12,9 @@ use std::time::{Duration, SystemTime};
 use common::{column, git, hold_catchup_lock, open, sm, write};
 use serde_json::{Value, json};
 use simple_memory::error::Base;
-use simple_memory::py::json::{Opts, dumps};
-use simple_memory::py::value::PyValue;
-use simple_memory::service::backup::run_backup;
+use simple_memory::service::backup::run_backup_keep;
 use simple_memory::service::catchup::run_catchup;
-use simple_memory::service::doctor::{DoctorResult, run_doctor};
+use simple_memory::service::doctor::{DoctorResult, last_catchup_json, run_doctor};
 use simple_memory::service::import_::run_import;
 use simple_memory::service::put::{PutArgs, run_put};
 
@@ -95,10 +93,6 @@ fn tasklog(path: &Path, task_id: &str) -> PathBuf {
 
 fn import_tasklog(e: &Env, path: &Path) {
     run_import("tasklog", path.to_str().unwrap(), false, false, e.h()).unwrap();
-}
-
-fn pv(v: &PyValue) -> Value {
-    serde_json::from_str(&dumps(v, &Opts::unicode()).unwrap()).unwrap()
 }
 
 /// `sm import catch-up --quiet` in its own process, then the row it appended to catchup.log.
@@ -270,7 +264,8 @@ fn catchup_runs_every_part_and_logs_one_row() {
         ),
         (vec![], vec![], vec![])
     );
-    assert_eq!(pv(&last.unwrap()), again);
+    assert!(last.is_some());
+    assert_eq!(last_catchup_json(e.h()).unwrap().unwrap(), again);
     assert!(t.is_file());
 }
 
@@ -2339,7 +2334,7 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
     for n in others {
         write(&bdir.join(n), "");
     }
-    let res = run_backup(&simple_memory::py::int::from_str("7").unwrap(), e.h()).unwrap();
+    let res = run_backup_keep(Some(7), e.h()).unwrap();
     assert_eq!(
         (res.quick_check.as_str(), res.items, res.deleted.clone()),
         ("ok", 1, vec![olds[0].to_str().unwrap().to_string()])
@@ -2379,12 +2374,12 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
 fn backup_refuses_keep_below_one_and_a_missing_store() {
     let d = tempfile::tempdir().unwrap();
     let h = d.path().to_str().unwrap();
-    let err = run_backup(&simple_memory::py::int::from_str("0").unwrap(), Some(h)).unwrap_err();
+    let err = run_backup_keep(Some(0), Some(h)).unwrap_err();
     assert!(
         err.is(Base::Value) && err.msg.contains("--keep must be at least 1"),
         "{err}"
     );
-    let err = run_backup(&simple_memory::py::int::from_str("7").unwrap(), Some(h)).unwrap_err();
+    let err = run_backup_keep(Some(7), Some(h)).unwrap_err();
     assert!(
         err.class == "FileNotFoundError" && err.msg.contains("memory.db not found"),
         "{err}"
@@ -2502,7 +2497,8 @@ fn doctor_reports_a_last_catchup_row_that_is_not_json_as_a_failed_catchup() {
         "{\"ok\": true, \"ts\": \"2026-11-01T00:00:00+00:00\", \"parts\": {}}\n{\"ts\": \"2026-1",
     );
     let doc = doctor_imports(&e.home);
-    let last = pv(&doc.lag.unwrap().2.unwrap());
+    assert!(doc.lag.unwrap().2.is_some());
+    let last = last_catchup_json(e.h()).unwrap().unwrap();
     assert_eq!(
         last,
         json!({"ok": false, "ts": "unknown", "parts": {"log": {"error": "last catchup.log row is not JSON"}}})

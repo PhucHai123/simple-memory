@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use indexmap::IndexMap;
 
-use crate::config::{get_db_path, get_home, load_config};
+use crate::config::{db_path_for, home_dir_for, load_config_value};
 use crate::core::dedup::{VETO_DF, idf, near_duplicate_score, normalize_title};
 use crate::core::item::parse_as_of_epoch;
+use crate::core::text::round_ndigits;
 use crate::error::SmError;
-use crate::py::float::round_ndigits;
-use crate::py::path::PyPath;
-use crate::py::str::split;
 use crate::store::connect::connect;
 use crate::store::upkeep::{
     HandoffCounts, TagRow, TitleRow, active_rows_with_tags, active_title_rows, handoff_claims,
@@ -23,16 +22,16 @@ pub const STALE_DAYS: i64 = 30;
 
 /// `run(home, cfg, dry_run=...)`: catch-up part `upkeep`, a session's newest handoff supersedes
 /// its older active ones, and a handoff a later session claimed moves to that session's newest.
-pub fn run(home: &PyPath, dry_run: bool) -> Result<HandoffCounts, SmError> {
-    let conn = connect(home.join("memory.db").as_str(), None)?;
+pub fn run(home: &Path, dry_run: bool) -> Result<HandoffCounts, SmError> {
+    let conn = connect(&home.join("memory.db").to_string_lossy(), None)?;
     let claims = handoff_claims(&conn)?;
     supersede_session_handoffs(&conn, dry_run, &claims)
 }
 
 /// `run_upkeep(dry_run=..., home=...)`.
 pub fn run_upkeep(dry_run: bool, home: Option<&str>) -> Result<HandoffCounts, SmError> {
-    let h = get_home(home)?;
-    load_config(home)?;
+    let h = home_dir_for(home)?;
+    load_config_value(home)?;
     run(&h, dry_run)
 }
 
@@ -96,8 +95,8 @@ pub fn near_duplicate_pairs(rows: &[TitleRow]) -> Result<Vec<Pair>, SmError> {
         .map(|r| {
             (
                 r.id.as_str(),
-                split(&normalize_title(Some(&r.title)))
-                    .into_iter()
+                normalize_title(Some(&r.title))
+                    .split_whitespace()
                     .map(String::from)
                     .collect(),
             )
@@ -150,7 +149,7 @@ pub fn near_duplicate_pairs(rows: &[TitleRow]) -> Result<Vec<Pair>, SmError> {
             let tb: Vec<&str> = tokens[b].iter().map(String::as_str).collect();
             if let Some(score) = near_duplicate_score(&ta, &tb, idf_of, theta) {
                 pairs.push(Pair {
-                    score: round_ndigits(score, 3)?,
+                    score: round_ndigits(score, 3),
                     a: a.into(),
                     b: b.into(),
                     title_a: title_of[a].into(),
@@ -191,7 +190,7 @@ pub fn stale(rows: &[TagRow], now: f64) -> Result<Vec<TagRow>, SmError> {
 /// `run_stale(home=..., now=...)`: active planned or assumed items older than STALE_DAYS.
 pub fn run_stale(home: Option<&str>, now: Option<f64>) -> Result<Vec<TagRow>, SmError> {
     let tagged = {
-        let conn = connect(get_db_path(home)?.as_str(), None)?;
+        let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
         active_rows_with_tags(&conn, &STALE_TAGS)?
     };
     stale(&tagged, now.unwrap_or_else(crate::clock::now_epoch))
@@ -200,7 +199,7 @@ pub fn run_stale(home: Option<&str>, now: Option<f64>) -> Result<Vec<TagRow>, Sm
 /// `run_report(home=..., now=...)`: read-only same-title groups, near-duplicate pairs, stale items.
 pub fn run_report(home: Option<&str>, now: Option<f64>) -> Result<Report, SmError> {
     let rows = {
-        let conn = connect(get_db_path(home)?.as_str(), None)?;
+        let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
         active_title_rows(&conn)?
     };
     Ok(Report {
@@ -225,7 +224,7 @@ mod tests {
     const S3: &str = "33333333-aaaa-4bbb-8ccc-000000000003";
 
     fn db(home: &str) -> rusqlite::Connection {
-        connect(get_db_path(Some(home)).unwrap().as_str(), None).unwrap()
+        connect(&db_path_for(Some(home)).unwrap().to_string_lossy(), None).unwrap()
     }
 
     fn put(home: &str, it: Item) {
@@ -309,10 +308,10 @@ mod tests {
             None,
         );
         handoff(&h, "m_b_newest", "20261101-130000", S1, "b", "active", None);
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(2, 3, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(2, 3, 0));
         assert_eq!(status(&h, "m_h1"), ("active".into(), None));
-        assert_eq!(run(&home, false).unwrap(), counts(2, 3, 0));
+        assert_eq!(run(home, false).unwrap(), counts(2, 3, 0));
         assert_eq!(
             status(&h, "m_h1"),
             ("superseded".into(), Some("m_h3".into()))
@@ -327,7 +326,7 @@ mod tests {
             status(&h, "m_other_repo"),
             ("superseded".into(), Some("m_b_newest".into()))
         );
-        assert_eq!(run(&home, false).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(home, false).unwrap(), counts(0, 0, 0));
     }
 
     #[test]
@@ -378,7 +377,7 @@ mod tests {
                 ..Item::bare("m_loose", "a", "handoff", "L", "l", "derived")
             },
         );
-        assert_eq!(run(&PyPath::new(&h), false).unwrap(), counts(3, 4, 1));
+        assert_eq!(run(Path::new(&h), false).unwrap(), counts(3, 4, 1));
         assert_eq!(
             status(&h, "m_s3_old"),
             (sup.into(), Some("m_decision".into()))
@@ -445,13 +444,13 @@ mod tests {
         let (_d, h) = tmp();
         filed_handoff(&h, "m_p", "20261101-080000", S1, "a", Some(&claim_of(S2)));
         filed_handoff(&h, "m_y", "20261101-090000", S2, "a", None);
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(0, 1, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(0, 1, 0));
         assert_eq!(status(&h, "m_p"), ("active".into(), None));
-        assert_eq!(run(&home, false).unwrap(), counts(0, 1, 0));
+        assert_eq!(run(home, false).unwrap(), counts(0, 1, 0));
         assert_eq!(status(&h, "m_p"), ("superseded".into(), Some("m_y".into())));
         assert_eq!(status(&h, "m_y"), ("active".into(), None));
-        assert_eq!(run(&home, false).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(home, false).unwrap(), counts(0, 0, 0));
     }
 
     #[test]
@@ -534,9 +533,9 @@ mod tests {
                 ..Item::bare("m_no_stamp", "a", "handoff", "N", "n", "derived")
             },
         );
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(0, 0, 1));
-        assert_eq!(run(&home, false).unwrap(), counts(0, 0, 1));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(0, 0, 1));
+        assert_eq!(run(home, false).unwrap(), counts(0, 0, 1));
         for id in [
             "m_y",
             "m_y_b",
@@ -569,9 +568,9 @@ mod tests {
                     _ => filed_handoff(&h, id, "20261101-100000", S3, "a", None),
                 };
             }
-            let home = PyPath::new(&h);
-            assert_eq!(run(&home, true).unwrap(), counts(0, 2, 0), "{order:?}");
-            assert_eq!(run(&home, false).unwrap(), counts(0, 2, 0), "{order:?}");
+            let home = Path::new(&h);
+            assert_eq!(run(home, true).unwrap(), counts(0, 2, 0), "{order:?}");
+            assert_eq!(run(home, false).unwrap(), counts(0, 2, 0), "{order:?}");
             assert_eq!(
                 status(&h, "m_a"),
                 ("superseded".into(), Some("m_b".into())),
@@ -601,9 +600,9 @@ mod tests {
         filed_handoff(&h, "m_q1", "20261101-083000", S3, "b", Some(&claim_of(S2)));
         filed_handoff(&h, "m_q2", "20261101-084000", S3, "b", None);
         filed_handoff(&h, "m_yb", "20261101-110000", S2, "b", None);
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(2, 3, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(2, 3, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(2, 3, 0));
+        assert_eq!(run(home, false).unwrap(), counts(2, 3, 0));
         assert_eq!(
             status(&h, "m_p"),
             ("superseded".into(), Some("m_y2".into()))
@@ -617,7 +616,7 @@ mod tests {
             ("superseded".into(), Some("m_q2".into()))
         );
         assert_eq!(status(&h, "m_q2"), ("active".into(), None));
-        assert_eq!(run(&home, false).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(home, false).unwrap(), counts(0, 0, 0));
     }
 
     #[test]
@@ -646,9 +645,9 @@ mod tests {
             "superseded",
             Some("m_p"),
         );
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(2, 2, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(2, 2, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(2, 2, 0));
+        assert_eq!(run(home, false).unwrap(), counts(2, 2, 0));
         assert_eq!(status(&h, "m_p"), ("active".into(), None));
         assert_eq!(status(&h, "m_h"), ("superseded".into(), Some("m_p".into())));
     }
@@ -696,9 +695,9 @@ mod tests {
             "superseded",
             Some("m_decision"),
         );
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(1, 1, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(1, 1, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(1, 1, 0));
+        assert_eq!(run(home, false).unwrap(), counts(1, 1, 0));
         assert_eq!(status(&h, "m_p"), ("active".into(), None));
         assert_eq!(
             status(&h, "m_y1"),
@@ -724,9 +723,9 @@ mod tests {
             "active",
             Some("m_decision"),
         );
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(0, 0, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(0, 0, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(home, false).unwrap(), counts(0, 0, 0));
         assert_eq!(status(&h, "m_p"), ("active".into(), None));
     }
 
@@ -749,9 +748,9 @@ mod tests {
             Some("m_y_old"),
         );
         handoff(&h, "m_s2_low", "20261101-000000", S2, "a", "active", None);
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(2, 3, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(2, 3, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(2, 3, 0));
+        assert_eq!(run(home, false).unwrap(), counts(2, 3, 0));
         assert_eq!(
             status(&h, "m_p"),
             ("superseded".into(), Some("m_y_new".into()))
@@ -793,9 +792,9 @@ mod tests {
         );
         filed_handoff(&h, "m_w", "20261101-010000", s4, "a", Some(&claim_of(s5)));
         filed_handoff(&h, "m_q", "20261101-020000", s5, "a", None);
-        let home = PyPath::new(&h);
-        assert_eq!(run(&home, true).unwrap(), counts(2, 4, 0));
-        assert_eq!(run(&home, false).unwrap(), counts(2, 4, 0));
+        let home = Path::new(&h);
+        assert_eq!(run(home, true).unwrap(), counts(2, 4, 0));
+        assert_eq!(run(home, false).unwrap(), counts(2, 4, 0));
         assert_eq!(status(&h, "m_w"), ("superseded".into(), Some("m_q".into())));
         assert_eq!(status(&h, "m_p"), ("superseded".into(), Some("m_q".into())));
     }
@@ -805,7 +804,7 @@ mod tests {
         let (_d, h) = tmp();
         filed_handoff(&h, "m_p", "20261101-080000", S1, "a", Some(&claim_of(S2)));
         handoff(&h, "m_y", "20261101-090000", S2, "a", "active", Some(""));
-        assert_eq!(run(&PyPath::new(&h), false).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(Path::new(&h), false).unwrap(), counts(0, 0, 0));
     }
 
     #[test]
@@ -819,7 +818,7 @@ mod tests {
             file.file_name().unwrap().to_str().unwrap()
         ));
         std::fs::set_permissions(&claim, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(run(&PyPath::new(&h), false).unwrap(), counts(0, 0, 0));
+        assert_eq!(run(Path::new(&h), false).unwrap(), counts(0, 0, 0));
         assert_eq!(status(&h, "m_p"), ("active".into(), None));
     }
 

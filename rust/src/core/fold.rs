@@ -5,8 +5,6 @@
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::canonical_combining_class;
 
-use crate::py::str::lower;
-
 /// `fold(text)`; None and "" give "".
 pub fn fold(text: Option<&str>) -> String {
     let Some(text) = text.filter(|t| !t.is_empty()) else {
@@ -17,7 +15,7 @@ pub fn fold(text: Option<&str>) -> String {
         .nfd()
         .filter(|&c| canonical_combining_class(c) == 0)
         .collect();
-    lower(&stripped)
+    stripped.to_lowercase()
 }
 
 /// `has_accents(text)`.

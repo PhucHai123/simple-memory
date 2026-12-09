@@ -1,32 +1,27 @@
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
+use crate::core::path::{
+    expand_tilde, file_name_str, path_mtime, path_stem, read_text_replace, resolve_path,
+    rglob_suffix, sorted_pathbufs,
+};
 use crate::core::refs::{RefsArg, RepoRoots, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
+use crate::core::text::splitlines;
 use crate::error::{Base, SmError};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::ci_literal;
-use crate::py::str::{RE_S, lower, splitlines, strip, translate};
-use crate::sources::{Scan, file_error, mtime, parse_each, sorted_paths};
+use crate::sources::{PathScan, file_error, parse_each_paths};
 
 static HEADING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&translate(r"^(#{2,3})\s+(.+?)\s*$")).expect("heading pattern"));
-static WRITTEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("^{}{}*(.+)$", ci_literal("Written:"), *RE_S)).expect("written pattern")
-});
-static CWD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("^{}{}*(.+)$", ci_literal("CWD:"), *RE_S)).expect("cwd pattern")
-});
-static TITLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        "^#{s}*(?:{}{s}*)?",
-        ci_literal("HANDOFF:"),
-        s = *RE_S
-    ))
-    .expect("title pattern")
-});
+    LazyLock::new(|| Regex::new(r"^(#{2,3})\s+(.+?)\s*$").expect("heading pattern"));
+static WRITTEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^Written:\s*(.+)$").expect("written pattern"));
+static CWD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^CWD:\s*(.+)$").expect("cwd pattern"));
+static TITLE_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^#\s*(?:HANDOFF:\s*)?").expect("title pattern"));
 
 const KEEP_PREFIXES: [&str; 10] = [
     "request",
@@ -42,15 +37,16 @@ const KEEP_PREFIXES: [&str; 10] = [
 ];
 
 fn should_keep_heading(heading_text: &str) -> bool {
-    let h = lower(strip(heading_text));
+    let h = heading_text.trim().to_lowercase();
     KEEP_PREFIXES
         .iter()
         .any(|p| h == *p || h.starts_with(&format!("{p} ")))
 }
 
 /// `_infer_repo_for_handoff(path, cwd_line, repos)`, with `path` already resolved.
-fn infer_repo_for_handoff(path: &PyPath, cwd_line: &str, repos: &RepoRoots) -> String {
-    let repo = repos.repo_from_key(path.parent().name());
+fn infer_repo_for_handoff(path: &Path, cwd_line: &str, repos: &RepoRoots) -> String {
+    let parent_name = path.parent().map(file_name_str).unwrap_or("");
+    let repo = repos.repo_from_key(parent_name);
     if repo != "unassigned" || cwd_line.is_empty() {
         return repo;
     }
@@ -64,40 +60,40 @@ fn infer_repo_for_handoff(path: &PyPath, cwd_line: &str, repos: &RepoRoots) -> S
 
 /// `parse_handoff_file(path, repos=None)`.
 pub fn parse_handoff_file(path: &str, repos: Option<&RepoRoots>) -> Result<Item, SmError> {
-    let p = PyPath::new(path).expanduser()?.resolve()?;
+    let p = resolve_path(&expand_tilde(path)?)?;
     let default = RepoRoots::default();
     let known_repos = repos.unwrap_or(&default);
-    let text = p.read_text(Errors::Replace)?;
+    let text = read_text_replace(&p)?;
     let lines = splitlines(&text, false);
 
     let mut title = String::new();
     let mut written_raw = String::new();
     let mut cwd_raw = String::new();
     for line in lines.iter().take(20) {
-        let s = strip(line);
+        let s = line.trim();
         if s.starts_with("# ") && title.is_empty() {
-            title = strip(&TITLE_PREFIX_RE.replacen(s, 1, "")).to_string();
+            title = TITLE_PREFIX_RE.replacen(s, 1, "").trim().to_string();
         }
         if let Some(m) = WRITTEN_RE.captures(s)
             && written_raw.is_empty()
         {
-            written_raw = strip(&m[1]).to_string();
+            written_raw = m[1].trim().to_string();
         }
         if let Some(m) = CWD_RE.captures(s)
             && cwd_raw.is_empty()
         {
-            cwd_raw = strip(&m[1]).to_string();
+            cwd_raw = m[1].trim().to_string();
         }
     }
     if title.is_empty() {
-        title = p.stem().to_string();
+        title = path_stem(&p).to_string();
     }
 
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut keep_current = false;
     for line in &lines {
         if let Some(m) = HEADING_RE.captures(line) {
-            let h_name = lower(strip(&m[2]));
+            let h_name = m[2].trim().to_lowercase();
             keep_current = should_keep_heading(&h_name);
             if keep_current {
                 kept_lines.push(line);
@@ -106,16 +102,16 @@ pub fn parse_handoff_file(path: &str, repos: Option<&RepoRoots>) -> Result<Item,
             kept_lines.push(line);
         }
     }
-    let mut body = strip(&kept_lines.join("\n")).to_string();
+    let mut body = kept_lines.join("\n").trim().to_string();
     if body.is_empty() {
-        body = strip(&text).to_string();
+        body = text.trim().to_string();
     }
 
     let mut tags_str = "handoff".to_string();
     let as_of = match validate_as_of(Some(&written_raw), true, true) {
         Ok(v) => v,
         Err(e) if e.is(Base::Value) => {
-            let v = epoch_to_as_of(mtime(&p)?)?;
+            let v = epoch_to_as_of(path_mtime(&p)?)?;
             tags_str = append_tag(Some(&tags_str), "as_of:mtime");
             v
         }
@@ -132,8 +128,8 @@ pub fn parse_handoff_file(path: &str, repos: Option<&RepoRoots>) -> Result<Item,
     Ok(Item {
         refs,
         tags: tags_str,
-        source: format!("handoff:{}", p.name()),
-        evidence: p.to_string(),
+        source: format!("handoff:{}", file_name_str(&p)),
+        evidence: p.to_string_lossy().into_owned(),
         as_of,
         ..Item::bare(&id, &repo, "handoff", &title, &body, "derived")
     }
@@ -142,28 +138,26 @@ pub fn parse_handoff_file(path: &str, repos: Option<&RepoRoots>) -> Result<Item,
 
 /// `load_handoffs(path, repos=None)`: each file with its item; a file the parser refuses stops
 /// the import of that one file, and in a folder only skips that file.
-pub fn load_handoffs(path: &str, repos: Option<&RepoRoots>) -> Result<Scan, SmError> {
-    let p = PyPath::new(path).expanduser()?.resolve()?;
+pub fn load_handoffs(path: &str, repos: Option<&RepoRoots>) -> Result<PathScan, SmError> {
+    let p = resolve_path(&expand_tilde(path)?)?;
+    let p_str = p.to_string_lossy().into_owned();
     let default = RepoRoots::default();
     let known_repos = repos.unwrap_or(&default);
     if p.is_file() {
-        let item = parse_handoff_file(p.as_str(), Some(known_repos))
-            .map_err(|e| file_error(p.as_str(), e))?;
+        let item =
+            parse_handoff_file(&p_str, Some(known_repos)).map_err(|e| file_error(&p_str, e))?;
         return Ok((vec![(p, item)], Vec::new()));
     }
     if p.is_dir() {
-        let files = sorted_paths(p.rglob("*.md")?)
-            .into_iter()
-            .filter(|f| f.as_str().ends_with(".md"))
-            .collect();
-        return Ok(parse_each(files, |f| {
-            parse_handoff_file(f.as_str(), Some(known_repos))
+        let files = sorted_pathbufs(rglob_suffix(&p, ".md")?);
+        return Ok(parse_each_paths(files, |f| {
+            parse_handoff_file(&f.to_string_lossy(), Some(known_repos))
         }));
     }
     Err(SmError::new(
         Base::Os,
         "FileNotFoundError",
-        format!("Handoff path not found: {p}"),
+        format!("Handoff path not found: {p_str}"),
     ))
 }
 
@@ -173,7 +167,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use crate::py::path::realpath;
+    use crate::core::path::read_text_strict;
 
     /// A temp folder under `TEST_TMP`, so the resolved paths below are the literal ones.
     fn tmp() -> tempfile::TempDir {
@@ -190,7 +184,7 @@ mod tests {
         }
     }
 
-    fn s(p: &std::path::Path) -> String {
+    fn s(p: &Path) -> String {
         p.to_str().unwrap().to_string()
     }
 
@@ -254,8 +248,8 @@ mod tests {
     fn title_written_and_cwd_follow_python_rules() {
         let d = tmp();
         let f = d.path().join("x.md");
-        // `wrİtten:` matches because sre lowers U+0130 to `i`; the second `# ` line is ignored.
-        fs::write(&f, "#  HANDOFF:   Spaced  \n# second\nwrİtten: 2026-10-02T03:04:05+05:00\ncwd: /Users/devuser/Work/Repos/design/x\n#### Done\nno\n## Done \nkept\n").unwrap();
+        // Case-insensitive Written: and CWD:; the second `# ` line is ignored.
+        fs::write(&f, "#  HANDOFF:   Spaced  \n# second\nWrItTeN: 2026-10-02T03:04:05+05:00\ncwd: /Users/devuser/Work/Repos/design/x\n#### Done\nno\n## Done \nkept\n").unwrap();
         let it = parse_handoff_file(&s(&f), Some(&roots(&["design"]))).unwrap();
         assert_eq!(it.title, "Spaced");
         assert_eq!(
@@ -379,7 +373,12 @@ mod tests {
         symlink("a", d.path().join("b")).unwrap();
         fs::create_dir_all(d.path().join("sub/inner")).unwrap();
         symlink("sub/inner", d.path().join("link")).unwrap();
-        let rp = |rel: &str| realpath(&format!("{base}/{rel}")).unwrap();
+        let rp = |rel: &str| {
+            resolve_path(Path::new(&format!("{base}/{rel}")))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
         assert_eq!(rp("a"), format!("{base}/a"), "a link loop stays as it is");
         assert_eq!(
             rp("link/.."),
@@ -394,9 +393,9 @@ mod tests {
             format!("{base}/sub/inner"),
             "an absolute target restarts at /"
         );
-        assert_eq!(realpath("/").unwrap(), "/");
+        assert_eq!(resolve_path(Path::new("/")).unwrap(), Path::new("/"));
         assert_eq!(
-            realpath("/a\0b").unwrap_err().python_text(),
+            resolve_path(Path::new("/a\0b")).unwrap_err().python_text(),
             "ValueError: lstat: embedded null character in path"
         );
     }
@@ -419,9 +418,9 @@ mod tests {
         }
         symlink("real", d.path().join("lnk")).unwrap();
         symlink("nowhere.md", d.path().join("broken.md")).unwrap();
-        let got: Vec<String> = sorted_paths(PyPath::new(&base).rglob("*.md").unwrap())
+        let got: Vec<String> = sorted_pathbufs(rglob_suffix(Path::new(&base), ".md").unwrap())
             .into_iter()
-            .map(|p| p.as_str()[base.len() + 1..].to_string())
+            .map(|p| p.to_string_lossy()[base.len() + 1..].to_string())
             .collect();
         assert_eq!(
             got,
@@ -442,22 +441,16 @@ mod tests {
         let d = tmp();
         let f = d.path().join("t.txt");
         fs::write(&f, b"a\r\nb\rc\n").unwrap();
-        assert_eq!(
-            PyPath::new(&s(&f)).read_text(Errors::Strict).unwrap(),
-            "a\nb\nc\n"
-        );
+        assert_eq!(read_text_strict(&f).unwrap(), "a\nb\nc\n");
         fs::write(&f, b"ok \xe2\x82").unwrap();
         assert_eq!(
-            PyPath::new(&s(&f))
-                .read_text(Errors::Strict)
-                .unwrap_err()
-                .python_text(),
+            read_text_strict(&f).unwrap_err().python_text(),
             "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 3-4: unexpected end of data"
         );
     }
 
     #[test]
-    fn stem_name_and_parts() {
+    fn stem_name_matches_expected_edge_cases() {
         for (name, stem) in [
             ("a.b.md", "a.b"),
             ("a.", "a"),
@@ -466,12 +459,7 @@ mod tests {
             ("...", "..."),
             ("", ""),
         ] {
-            assert_eq!(PyPath::new(name).stem(), stem, "{name:?}");
+            assert_eq!(path_stem(Path::new(name)), stem, "{name:?}");
         }
-        assert_eq!(PyPath::new("/x//y/./z").parts(), ["/", "x", "y", "z"]);
-        assert_eq!(PyPath::new("//x").parts(), ["//", "x"]);
-        assert_eq!(PyPath::new("/x").parent().name(), "");
-        assert_eq!(PyPath::new("/").name(), "");
-        assert_eq!(PyPath::new("").as_str(), ".");
     }
 }

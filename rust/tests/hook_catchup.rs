@@ -474,11 +474,11 @@ fn a_config_that_does_not_load_turns_recall_off_with_one_line_in_both_shapes() {
         ),
         (
             "[prompt_hook]\n[prompt_hook]\n",
-            "line 2, column 13: [prompt_hook] is declared twice; keep one header and put the keys under it; fix the line, then run sm config",
+            "line 2, column 2: [prompt_hook] is declared twice; keep one header and put the keys under it; fix the line, then run sm config",
         ),
         (
             "[prompt_hook]\nlimit = 4x\n",
-            "line 2, column 10: Expected newline or end of document after a statement; fix the line, then run sm config",
+            "line 2, column 9: string values must be quoted, expected literal string; fix the line, then run sm config",
         ),
     ] {
         std::fs::write(&cfg, config).unwrap();
@@ -582,4 +582,34 @@ fn a_refused_default_bias_turns_recall_off_with_one_line_and_keeps_the_log_row()
             .starts_with("ValueError: [query] default_bias: Invalid bias 'decisions'"),
         "{log}"
     );
+}
+
+#[test]
+fn hook_prompt_sanitizes_lone_high_and_low_surrogates_and_still_recalls() {
+    let env = Env::new(&format!(
+        "{OFF}[prompt_hook]\nmodel = \"none\"\nlocal_min_idf = 0.0\n"
+    ));
+    env.put("Zebra loader retry policy keeps three attempts");
+    // Exact minimal DOD inputs (short, so needs_recall skips cleanly with exit 0 and no error):
+    for raw in [r#"{"prompt":"a\ud83dz"}"#, r#"{"prompt":"a\udc80z"}"#] {
+        let (code, out, err) = env.run(&["hook", "prompt"], raw, &[]);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{raw}");
+    }
+    // Same lone high (\ud83d) and low (\udc80) surrogates inside a recallable prompt:
+    for raw in [
+        r#"{"prompt":"a\ud83dz zebra loader retry","cwd":"/nonexistent-sm-r2"}"#,
+        r#"{"prompt":"a\udc80z zebra loader retry","cwd":"/nonexistent-sm-r2"}"#,
+    ] {
+        let (code, out, err) = env.run(&["hook", "prompt"], raw, &[]);
+        assert_eq!(code, 0, "raw={raw} err={err}");
+        assert_eq!(err, "", "raw={raw}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("Zebra loader retry policy"),
+            "raw={raw} ctx={ctx}"
+        );
+    }
 }

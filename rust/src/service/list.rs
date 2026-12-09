@@ -1,13 +1,13 @@
 use serde_json::{Value, json};
 
 use crate::config::{
-    aliases, get_db_path, load_config, resolve_repo_until, roots, scope_matchers, scopes,
+    aliases_val, db_path_for, load_config_value, resolve_repo_until, roots_val, scope_matchers,
+    scopes_val,
 };
 use crate::core::item::{Item, validate_date_range};
 use crate::core::rank::match_snippet;
 use crate::core::tags::{retired_label, validate_kind, validate_tag};
 use crate::error::SmError;
-use crate::py;
 use crate::service::query::{
     JSON_SNIPPET_CHARS, MAX_OTHER_REPOS, StrList, item_text, item_tokens, split_list,
 };
@@ -88,15 +88,15 @@ pub fn run_list(a: &ListArgs) -> Result<ListPage, SmError> {
     let (since_epoch, until_epoch, until_exclusive) =
         validate_date_range(Some(a.since), Some(a.until))?;
 
-    let cfg = load_config(a.home)?;
+    let cfg = load_config_value(a.home)?;
     let in_paths = split_list(a.scopes);
     let scope = if in_paths.is_empty() {
         None
     } else {
-        Some(scope_matchers(&scopes(&cfg)?, &in_paths)?)
+        Some(scope_matchers(&scopes_val(&cfg)?, &in_paths)?)
     };
     let all_repos = a.all_repos || scope.is_some();
-    let repo = py::str::strip(a.repo);
+    let repo = a.repo.trim();
     let resolved = if all_repos {
         None
     } else if !repo.is_empty() {
@@ -104,8 +104,8 @@ pub fn run_list(a: &ListArgs) -> Result<ListPage, SmError> {
     } else {
         Some(resolve_repo_until(
             a.cwd,
-            &aliases(&cfg),
-            &roots(&cfg)?,
+            &aliases_val(&cfg),
+            &roots_val(&cfg)?,
             None,
         )?)
     };
@@ -126,7 +126,7 @@ pub fn run_list(a: &ListArgs) -> Result<ListPage, SmError> {
         until_exclusive,
     };
 
-    let conn = connect(get_db_path(a.home)?.as_str(), None)?;
+    let conn = connect(&db_path_for(a.home)?.to_string_lossy(), None)?;
     let res = list_items(&conn, &filters, a.limit, a.offset)?;
     let other_repos = if res.total == 0
         && !all_repos
@@ -197,7 +197,10 @@ pub fn list_json(page: &ListPage) -> Value {
             obj.insert("source".into(), json!(it.source));
             obj.insert("title".into(), json!(it.title));
             obj.insert("snippet".into(), json!(snippet));
-            obj.insert("refs".into(), json!(py::str::split(&it.refs)));
+            obj.insert(
+                "refs".into(),
+                json!(it.refs.split_whitespace().collect::<Vec<_>>()),
+            );
             obj.insert("tokens".into(), json!(item_tokens(it)));
             Value::Object(obj)
         })

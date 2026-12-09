@@ -1,12 +1,16 @@
 use std::io::Write;
+use std::path::Path;
+
+use serde_json::{Value, json};
 
 use crate::cli::query::shlex_quote;
-use crate::config::{config_toml, defaults, get_db_path, get_home, load_config};
+use crate::config::{
+    config_toml_value, db_path_for, defaults_value, home_dir_for, load_config_value,
+};
+use crate::core::path::{ensure_dir, expand_tilde, fs_path};
+use crate::core::text::{check_utf8, quote_str, splitlines};
 use crate::error::SmError;
-use crate::py::path::{PyPath, encode_text};
-use crate::py::str::{splitlines, strip_chars};
 use crate::py::value::PyValue;
-use crate::sources::{dict, s, value_get};
 use crate::store::connect::connect;
 
 pub const CONFIG_HEADER: &str = "\
@@ -29,18 +33,36 @@ pub const HOOK_TARGETS: [(&str, &str); 3] = [
 
 /// `DEFAULTS["automemory"]["root"]`.
 fn default_automemory_root() -> String {
-    let defaults = defaults();
-    let root = value_get(&defaults, "automemory").and_then(|a| value_get(a, "root"));
+    let defaults = defaults_value();
+    let root = defaults
+        .get("automemory")
+        .and_then(|a| a.get("root"))
+        .and_then(toml::Value::as_str);
     match root {
-        Some(v) => v.py_str(),
+        Some(v) => v.to_string(),
         None => unreachable!("DEFAULTS holds automemory.root"),
+    }
+}
+
+fn toml_truthy(v: &toml::Value) -> bool {
+    match v {
+        toml::Value::Boolean(b) => *b,
+        toml::Value::Integer(i) => *i != 0,
+        toml::Value::Float(x) => *x != 0.0,
+        toml::Value::String(s) => !s.is_empty(),
+        toml::Value::Array(a) => !a.is_empty(),
+        toml::Value::Table(t) => !t.is_empty(),
+        toml::Value::Datetime(_) => true,
     }
 }
 
 /// The commented defaults; automemory and capture are switched
 /// off when Claude Code is absent.
-pub fn config_text(claude_projects: &PyPath) -> Result<String, SmError> {
-    let text = format!("{CONFIG_HEADER}\n{}", config_toml(&defaults(), true)?);
+pub fn config_text(claude_projects: &Path) -> Result<String, SmError> {
+    let text = format!(
+        "{CONFIG_HEADER}\n{}",
+        config_toml_value(&defaults_value(), true)?
+    );
     if claude_projects.is_dir() {
         return Ok(text);
     }
@@ -48,12 +70,12 @@ pub fn config_text(claude_projects: &PyPath) -> Result<String, SmError> {
     let mut section = String::new();
     for line in splitlines(&text, false) {
         if line.starts_with('[') {
-            section = strip_chars(line, "[]").to_string();
+            section = line.trim_matches(['[', ']']).to_string();
         }
         if (section == "automemory" || section == "capture") && line == "# enabled = true" {
             lines.push(format!(
                 "enabled = false  # no {} at sm init",
-                claude_projects.as_str()
+                claude_projects.display()
             ));
         } else {
             lines.push(line.to_string());
@@ -65,58 +87,61 @@ pub fn config_text(claude_projects: &PyPath) -> Result<String, SmError> {
 /// `run_init(home)`: create the home, the database and a commented config.toml; an existing
 /// file is kept as it is. Returns one line per step, for the CLI to print.
 pub fn run_init(home: Option<&str>) -> Result<Vec<String>, SmError> {
-    let h = get_home(home)?;
+    let h = home_dir_for(home)?;
+    let h_str = h.to_string_lossy().into_owned();
     let mut done = Vec::new();
     done.push(format!(
-        "{} home {}",
+        "{} home {h_str}",
         if h.is_dir() { "kept" } else { "created" },
-        h.as_str()
     ));
-    h.mkdir(true, true)?;
-    let db = get_db_path(Some(h.as_str()))?;
+    ensure_dir(&h)?;
+    let db = db_path_for(Some(&h_str))?;
+    let db_str = db.to_string_lossy().into_owned();
     let had_db = db.is_file();
-    drop(connect(db.as_str(), None)?);
+    drop(connect(&db_str, None)?);
     done.push(format!(
-        "{} database {}",
+        "{} database {db_str}",
         if had_db { "kept" } else { "created" },
-        db.as_str()
     ));
     let cfg = h.join("config.toml");
-    let claude_projects = PyPath::new(&default_automemory_root()).expanduser()?;
-    let os = cfg.to_os();
+    let cfg_str = cfg.to_string_lossy().into_owned();
+    let claude_projects = expand_tilde(&default_automemory_root())?;
+    let claude_str = claude_projects.to_string_lossy().into_owned();
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&os)
+        .open(&cfg)
     {
         Ok(mut fh) => {
-            let bytes = encode_text(&config_text(&claude_projects)?)?;
-            fh.write_all(&bytes)
+            let text = config_text(&claude_projects)?;
+            check_utf8(&text)?;
+            fh.write_all(text.as_bytes())
                 .map_err(|e| SmError::from_io(&e, None))?;
-            done.push(format!("created config {}", cfg.as_str()));
+            done.push(format!("created config {cfg_str}"));
             if !claude_projects.is_dir() {
                 done.push(format!(
-                    "no {}: automemory and session cards are off in {}",
-                    claude_projects.as_str(),
-                    cfg.as_str()
+                    "no {claude_str}: automemory and session cards are off in {cfg_str}"
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             done.push(format!(
-                "kept config {} (sm init never overwrites it)",
-                cfg.as_str()
+                "kept config {cfg_str} (sm init never overwrites it)"
             ));
         }
-        Err(e) => return Err(SmError::from_io(&e, Some(&os))),
+        Err(e) => return Err(SmError::from_io(&e, Some(&cfg))),
     }
     // a config that does not load: sm init names its error on stderr
     if claude_projects.is_dir()
-        && let Ok(now) = load_config(Some(h.as_str()))
+        && let Ok(now) = load_config_value(Some(&h_str))
     {
         let mut off = Vec::new();
         for section in ["automemory", "capture"] {
-            if !crate::service::import_::cfg_on(&now, section, "enabled")? {
+            let enabled = now
+                .get(section)
+                .and_then(|t| t.get("enabled"))
+                .is_some_and(toml_truthy);
+            if !enabled {
                 off.push(format!("[{section}]"));
             }
         }
@@ -127,10 +152,8 @@ pub fn run_init(home: Option<&str>) -> Result<Vec<String>, SmError> {
                 "import its memory files"
             };
             done.push(format!(
-                "{} exists now: set enabled = true under {} in {} to {what}",
-                claude_projects.as_str(),
+                "{claude_str} exists now: set enabled = true under {} in {cfg_str} to {what}",
                 off.join(" and "),
-                cfg.as_str()
             ));
         }
     }
@@ -160,7 +183,7 @@ fn path_join(a: &str, b: &str) -> String {
 
 /// `shutil._access_check(fn, os.F_OK | os.X_OK)`: exists, executable by the real uid, not a folder.
 fn access_check(name: &str) -> bool {
-    let os = crate::py::io::fs_path(name);
+    let os = fs_path(name);
     let Ok(meta) = std::fs::metadata(&os) else {
         return false;
     };
@@ -184,7 +207,7 @@ fn cs_path() -> String {
         let mut buf = vec![0u8; n];
         libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), n);
         buf.truncate(n - 1);
-        crate::py::str::decode_surrogateescape(&buf)
+        String::from_utf8_lossy(&buf).into_owned()
     }
 }
 
@@ -197,7 +220,7 @@ pub fn which(cmd: &str, path: Option<&str>) -> Option<String> {
         let path = match path {
             Some(p) => p.to_string(),
             None => match std::env::var_os("PATH") {
-                Some(p) => crate::py::io::decode_argv(&p),
+                Some(p) => p.to_string_lossy().into_owned(),
                 None => cs_path(),
             },
         };
@@ -230,56 +253,63 @@ pub fn hook_binary() -> Result<(String, Option<String>), SmError> {
     Ok((exe, Some(note)))
 }
 
-/// `hook_snippet(harness, binary)`: the settings fragment that runs `<binary> hook prompt` on each
-/// prompt, the binary quoted for a POSIX shell, or `<binary> mcp`; nothing is written.
-pub fn hook_snippet(harness: &str, binary: &str) -> Result<PyValue, SmError> {
+/// Native `hook_snippet` returning `serde_json::Value`.
+pub fn hook_snippet_json(harness: &str, binary: &str) -> Result<Value, SmError> {
     if harness == "mcp" {
-        let server = dict(vec![
-            ("type", s("stdio")),
-            ("command", s(binary)),
-            ("args", PyValue::List(vec![s("mcp")])),
-        ]);
-        return Ok(dict(vec![(
-            "mcpServers",
-            dict(vec![("simple-memory", server)]),
-        )]));
+        return Ok(json!({
+            "mcpServers": {
+                "simple-memory": {
+                    "type": "stdio",
+                    "command": binary,
+                    "args": ["mcp"],
+                }
+            }
+        }));
     }
     let command = format!("{} hook prompt", shlex_quote(binary));
     if harness == "claude-code" {
-        let entry = dict(vec![
-            ("type", s("command")),
-            ("command", s(&command)),
-            ("timeout", PyValue::int(15)),
-        ]);
-        let group = dict(vec![("hooks", PyValue::List(vec![entry]))]);
-        return Ok(dict(vec![(
-            "hooks",
-            dict(vec![("UserPromptSubmit", PyValue::List(vec![group]))]),
-        )]));
+        return Ok(json!({
+            "hooks": {
+                "UserPromptSubmit": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": command,
+                        "timeout": 15,
+                    }]
+                }]
+            }
+        }));
     }
     if harness == "agy" {
-        let entry = dict(vec![
-            ("type", s("command")),
-            ("command", s(&format!("{command} --agy"))),
-            ("timeout", PyValue::int(15)),
-        ]);
-        return Ok(dict(vec![(
-            "sm-recall",
-            dict(vec![("PreInvocation", PyValue::List(vec![entry]))]),
-        )]));
+        return Ok(json!({
+            "sm-recall": {
+                "PreInvocation": [{
+                    "type": "command",
+                    "command": format!("{command} --agy"),
+                    "timeout": 15,
+                }]
+            }
+        }));
     }
     let names: Vec<&str> = HOOK_TARGETS.iter().map(|(k, _)| *k).collect();
     Err(SmError::value(format!(
         "unknown harness {}; expected one of {}",
-        crate::py::str::repr(harness),
+        quote_str(harness),
         names.join(", ")
     )))
+}
+
+/// Stream C boundary wrapper returning `PyValue` for `cli/setup.rs`.
+pub fn hook_snippet(harness: &str, binary: &str) -> Result<PyValue, SmError> {
+    Ok(crate::py::json::from_json(&hook_snippet_json(
+        harness, binary,
+    )?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::py::json::{Opts, dumps};
+    use crate::core::json::dumps_ascii;
 
     /// The first lines of Python's `_config_text` (at 555b8f2) and the blank line after.
     const PY_HEADER: &str = "# simple-memory config. Each key shows its default as a comment; remove the `# ` to change it.\n\
@@ -291,17 +321,16 @@ mod tests {
         (t, h)
     }
 
-    fn one_line(v: &PyValue) -> String {
-        dumps(v, &Opts::default()).unwrap()
-    }
-
     #[test]
     fn config_text_turns_off_automemory_and_capture_only_when_claude_code_is_absent() {
         let (_t, d) = tmp();
-        let present = PyPath::new(&d);
-        let full = format!("{PY_HEADER}{}", config_toml(&defaults(), true).unwrap());
-        assert_eq!(config_text(&present).unwrap(), full);
-        let absent = PyPath::new(&format!("{d}/none"));
+        let present = Path::new(&d);
+        let full = format!(
+            "{PY_HEADER}{}",
+            config_toml_value(&defaults_value(), true).unwrap()
+        );
+        assert_eq!(config_text(present).unwrap(), full);
+        let absent = Path::new(&d).join("none");
         let text = config_text(&absent).unwrap();
         let off = format!("enabled = false  # no {d}/none at sm init");
         let switched: Vec<&str> = text.lines().filter(|l| *l == off).collect();
@@ -341,10 +370,10 @@ mod tests {
             0
         );
         let cfg = format!("{h}/config.toml");
-        let claude = PyPath::new("~/.claude/projects").expanduser().unwrap();
+        let claude = expand_tilde("~/.claude/projects").unwrap();
         let note = format!(
             "no {}: automemory and session cards are off in {h}/config.toml",
-            claude.as_str()
+            claude.display()
         );
         assert_eq!(
             lines[3..],
@@ -377,7 +406,10 @@ mod tests {
             let h = h.into_string().unwrap();
             let lines = run_init(Some(&h)).unwrap();
             assert_eq!(lines.len(), 3, "{lines:?}");
-            let full = format!("{PY_HEADER}{}", config_toml(&defaults(), true).unwrap());
+            let full = format!(
+                "{PY_HEADER}{}",
+                config_toml_value(&defaults_value(), true).unwrap()
+            );
             assert_eq!(
                 std::fs::read_to_string(format!("{h}/config.toml")).unwrap(),
                 full
@@ -409,7 +441,7 @@ mod tests {
             lines[2],
             format!("kept config {h}/config.toml (sm init never overwrites it)")
         );
-        assert!(!std::path::Path::new(&format!("{h}/elsewhere.toml")).exists());
+        assert!(!Path::new(&format!("{h}/elsewhere.toml")).exists());
         let f = format!("{d}/file");
         std::fs::write(&f, "not a folder").unwrap();
         let e = run_init(Some(&f)).unwrap_err();
@@ -432,42 +464,38 @@ mod tests {
 
     #[test]
     fn hook_snippet_gives_each_harness_fragment() {
-        let cc = hook_snippet("claude-code", "/x/bin/sm").unwrap();
+        let cc = hook_snippet_json("claude-code", "/x/bin/sm").unwrap();
         assert_eq!(
-            one_line(&cc),
+            dumps_ascii(&cc),
             r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/x/bin/sm hook prompt", "timeout": 15}]}]}}"#
         );
-        let agy = hook_snippet("agy", "/x/bin/sm").unwrap();
+        let agy = hook_snippet_json("agy", "/x/bin/sm").unwrap();
         assert_eq!(
-            one_line(&agy),
+            dumps_ascii(&agy),
             r#"{"sm-recall": {"PreInvocation": [{"type": "command", "command": "/x/bin/sm hook prompt --agy", "timeout": 15}]}}"#
         );
-        let mcp = hook_snippet("mcp", "/x/bin/sm").unwrap();
+        let mcp = hook_snippet_json("mcp", "/x/bin/sm").unwrap();
         assert_eq!(
-            one_line(&mcp),
+            dumps_ascii(&mcp),
             r#"{"mcpServers": {"simple-memory": {"type": "stdio", "command": "/x/bin/sm", "args": ["mcp"]}}}"#
         );
         let odd = "/x/My Tools/it's/sm";
-        let cc = hook_snippet("claude-code", odd).unwrap();
+        let cc = dumps_ascii(&hook_snippet_json("claude-code", odd).unwrap());
         assert!(
-            one_line(&cc).contains(r#""command": "'/x/My Tools/it'\"'\"'s/sm' hook prompt""#),
-            "{}",
-            one_line(&cc)
+            cc.contains(r#""command": "'/x/My Tools/it'\"'\"'s/sm' hook prompt""#),
+            "{cc}"
         );
-        let agy = hook_snippet("agy", odd).unwrap();
+        let agy = dumps_ascii(&hook_snippet_json("agy", odd).unwrap());
         assert!(
-            one_line(&agy)
-                .contains(r#""command": "'/x/My Tools/it'\"'\"'s/sm' hook prompt --agy""#),
-            "{}",
-            one_line(&agy)
+            agy.contains(r#""command": "'/x/My Tools/it'\"'\"'s/sm' hook prompt --agy""#),
+            "{agy}"
         );
-        let mcp = hook_snippet("mcp", odd).unwrap();
+        let mcp = dumps_ascii(&hook_snippet_json("mcp", odd).unwrap());
         assert!(
-            one_line(&mcp).contains(r#""command": "/x/My Tools/it's/sm", "args": ["mcp"]"#),
-            "{}",
-            one_line(&mcp)
+            mcp.contains(r#""command": "/x/My Tools/it's/sm", "args": ["mcp"]"#),
+            "{mcp}"
         );
-        let e = hook_snippet("vim", "/x/bin/sm").unwrap_err();
+        let e = hook_snippet_json("vim", "/x/bin/sm").unwrap_err();
         assert_eq!(
             e.python_text(),
             "ValueError: unknown harness 'vim'; expected one of claude-code, agy, mcp"

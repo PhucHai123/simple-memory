@@ -4,37 +4,41 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::config::{
-    aliases, get_db_path, get_home, load_config, resolve_repo_until, roots, scope_matchers, scopes,
+    aliases_val, db_path_for, home_dir_for, load_config_value, resolve_repo_until, roots_val,
+    scope_matchers, scopes_val,
 };
 use crate::core::fold::{fold, has_accents};
 use crate::core::item::Item;
+use crate::core::json::{dumps_ascii, json_py_str, json_truthy, loads_lenient};
+use crate::core::path::{
+    ensure_dir, expand_tilde, file_name_str, fs_path, path_mtime, read_text_strict,
+};
 use crate::core::rank::{is_hint_term, query_terms};
 use crate::core::redact::redact_text;
 use crate::core::terms::{quote_fts_term, stands_as_word, word_runs};
+use crate::core::text::{STAND_IN_BASE, char_slice, format_float, is_word, splitlines};
 use crate::error::{Base, SmError};
-use crate::py;
-use crate::py::io::fs_path;
-use crate::py::json::{Opts, dumps, loads};
-use crate::py::path::{Errors, PyPath, decode_text, encode_text};
-use crate::py::str::{PyRegex, is_word, len, slice, split, splitlines, strip, strip_chars};
 use crate::py::value::PyValue;
 #[cfg(test)]
 use crate::service::capture::timeout_expired;
 use crate::service::capture::{Completed, Run, run_process};
+use crate::service::import_::{float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name};
 use crate::service::query::{
     LocalFound, QueryArgs, StrList, default_bias_from_cfg, prefix_overlaps, resolve_scope_biases,
     run_local_query, run_query, scope_df,
 };
-use crate::sources::{s, value_get};
 use crate::store::connect::connect;
 use crate::store::search::{Filters, SearchOpts, count_scope, head, ids_matching, search_scored};
 
@@ -87,74 +91,62 @@ fn first_tag(text: &str) -> Option<&str> {
 }
 
 pub fn needs_recall(prompt: &str) -> bool {
-    let text = strip(prompt);
+    let text = prompt.trim();
     if text.is_empty() || text.starts_with('/') {
         return false;
     }
     if first_tag(text).is_some_and(|t| MACHINE_TAGS.contains(&t)) {
         return false;
     }
-    split(text).len() >= MIN_WORDS
+    text.split_whitespace().count() >= MIN_WORDS
 }
 
-/// `[prompt_hook] projects` as (code, words) pairs. A truthy non-dict value is an AttributeError
+/// `[prompt_hook] projects` as (code, words) pairs. A truthy non-table value is an AttributeError
 /// at `.items()`, as in Python.
-fn project_items(projects: &PyValue) -> Result<Vec<(String, String)>, SmError> {
+fn project_items(projects: &toml::Value) -> Result<Vec<(String, String)>, SmError> {
     match projects {
-        PyValue::Dict(pairs) => Ok(pairs
+        toml::Value::Table(pairs) => Ok(pairs
             .iter()
-            .map(|(k, v)| (k.py_str(), v.py_str()))
+            .map(|(k, v)| (k.clone(), toml_py_str(v)))
             .collect()),
-        other if !crate::sources::truthy(other) => Ok(Vec::new()),
+        other if !toml_truthy(other) => Ok(Vec::new()),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!("'{}' object has no attribute 'items'", type_name(other)),
+            format!(
+                "'{}' object has no attribute 'items'",
+                toml_type_name(other)
+            ),
         )),
     }
 }
 
-/// `for c in projects`: the keys of a dict, the chars of a str, the members of a list.
-fn project_codes(projects: &PyValue) -> Result<Vec<String>, SmError> {
+/// `for c in projects`: the keys of a table, the chars of a str, the members of an array.
+fn project_codes(projects: &toml::Value) -> Result<Vec<String>, SmError> {
     match projects {
-        PyValue::Dict(pairs) => Ok(pairs.iter().map(|(k, _)| k.py_str()).collect()),
-        PyValue::Str(s) => Ok(s.chars().map(String::from).collect()),
-        PyValue::List(v) | PyValue::Tuple(v) => v
+        toml::Value::Table(pairs) => Ok(pairs.keys().cloned().collect()),
+        toml::Value::String(s) => Ok(s.chars().map(String::from).collect()),
+        toml::Value::Array(v) => v
             .iter()
             .map(|c| match c {
-                PyValue::Str(s) => Ok(s.clone()),
+                toml::Value::String(s) => Ok(s.clone()),
                 other => Err(SmError::type_(format!(
                     "expected str, got {}",
-                    type_name(other)
+                    toml_type_name(other)
                 ))),
             })
             .collect(),
-        other if !crate::sources::truthy(other) => Ok(Vec::new()),
+        other if !toml_truthy(other) => Ok(Vec::new()),
         other => Err(SmError::type_(format!(
             "'{}' object is not iterable",
-            type_name(other)
+            toml_type_name(other)
         ))),
     }
 }
 
-fn type_name(v: &PyValue) -> String {
-    match v {
-        PyValue::Str(_) => "str".into(),
-        PyValue::Float(_) => "float".into(),
-        _ => match py::int::from_value(v) {
-            Ok(_) => "int".into(),
-            Err(e) => e
-                .msg
-                .rsplit_once("not '")
-                .map_or("object", |(_, t)| t.trim_end_matches('\''))
-                .to_string(),
-        },
-    }
-}
-
-pub fn build_rewrite_prompt(projects: &PyValue) -> Result<String, SmError> {
+pub fn build_rewrite_prompt(projects: &toml::Value) -> Result<String, SmError> {
     let items = project_items(projects)?;
     let mut parts = vec![RULES.to_string()];
-    if crate::sources::truthy(projects) {
+    if toml_truthy(projects) {
         let lines: Vec<String> = items
             .iter()
             .map(|(code, words)| format!("- {code}: {words}"))
@@ -169,81 +161,88 @@ pub fn build_rewrite_prompt(projects: &PyValue) -> Result<String, SmError> {
 
 pub fn clean_query(raw: &str) -> String {
     for line in splitlines(raw, false) {
-        let line = strip(strip_chars(strip(line), "`\"'"));
+        let line = line
+            .trim()
+            .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+            .trim();
         if !line.is_empty() {
             return if line.to_uppercase() == "NONE" {
                 String::new()
             } else {
-                slice(&redact_query(line), None, Some(MAX_QUERY_CHARS as isize)).to_string()
+                char_slice(&redact_query(line), None, Some(MAX_QUERY_CHARS as isize)).to_string()
             };
         }
     }
     String::new()
 }
 
-static REDACTED_MARK_RE: LazyLock<PyRegex> =
-    LazyLock::new(|| PyRegex::new(r"\[REDACTED:\w+\]").expect("the marker pattern compiles"));
+static REDACTED_MARK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[REDACTED:\w+\]").expect("the marker pattern compiles"));
 
 /// The text with each secret cut as the store cuts it on write, and no marker left to become a
 /// search term: both the model's query and the local path's prompt go through it.
 pub fn redact_query(text: &str) -> String {
-    split(&REDACTED_MARK_RE.sub(&redact_text(text, None, None), " ", 0)).join(" ")
+    REDACTED_MARK_RE
+        .replace_all(&redact_text(text, None, None), " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// `<pasted_content\b[^>]*>(.*?)(?:</pasted_content\b[^>]*>|\Z)` with re.DOTALL.
-/// PyRegex takes no `\b` inside a pattern, so `\b[^>]*>` is written as `(?:>|[^>\w][^>]*>)`:
-/// the char after the `\b` is a non-word char, or the end, where `[^>]*>` cannot match.
-static PASTED_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(
-        r"(?s)<pasted_content(?:>|[^>\w][^>]*>)(.*?)(?:</pasted_content(?:>|[^>\w][^>]*>)|\Z)",
-    )
-    .expect("the pasted-block pattern compiles")
+/// `<pasted_content\b[^>]*>(.*?)(?:</pasted_content\b[^>]*>|\z)` with DOTALL.
+static PASTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<pasted_content\b[^>]*>(.*?)(?:</pasted_content\b[^>]*>|\z)")
+        .expect("the pasted-block pattern compiles")
 });
 const CUT_MARK: &str = "\n[...]\n";
 const PASTED_MARK: &str = "\n\n[pasted]\n";
 
 pub fn head_and_tail(text: &str, budget: i64) -> String {
-    if len(text) as i64 <= budget {
+    if text.chars().count() as i64 <= budget {
         return text.to_string();
     }
-    let cut = len(CUT_MARK) as i64;
+    let cut = CUT_MARK.chars().count() as i64;
     let head = (budget - cut).div_euclid(2);
     let tail = budget - cut - head;
     format!(
         "{}{CUT_MARK}{}",
-        slice(text, None, Some(head as isize)),
-        slice(text, Some(-tail as isize), None)
+        char_slice(text, None, Some(head as isize)),
+        char_slice(text, Some(-tail as isize), None)
     )
 }
 
 fn pasted_blocks(prompt: &str) -> Vec<&str> {
     PASTED_RE
-        .finditer(prompt)
-        .iter()
-        .map(|m| m.group(1).unwrap_or(""))
+        .captures_iter(prompt)
+        .map(|cap| cap.get(1).map_or("", |m| m.as_str()))
         .collect()
 }
 
 /// The model's input, at most MAX_PROMPT_CHARS: the owner's words outside pasted blocks first,
 /// then the head of the pasted text.
 pub fn rewrite_input(prompt: &str) -> String {
-    let pasted: Vec<&str> = pasted_blocks(prompt).into_iter().map(strip).collect();
+    let pasted: Vec<&str> = pasted_blocks(prompt).into_iter().map(str::trim).collect();
     let max = MAX_PROMPT_CHARS as i64;
     if pasted.is_empty() {
         return head_and_tail(prompt, max);
     }
-    let owner = head_and_tail(&split(&PASTED_RE.sub(prompt, " ", 0)).join(" "), max);
+    let stripped_owner = PASTED_RE
+        .replace_all(prompt, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let owner = head_and_tail(&stripped_owner, max);
     let joined = pasted.join("\n\n");
     if owner.is_empty() {
-        return slice(&joined, None, Some(max as isize)).to_string();
+        return char_slice(&joined, None, Some(max as isize)).to_string();
     }
-    let room = max - len(&owner) as i64 - len(PASTED_MARK) as i64;
+    let room = max - owner.chars().count() as i64 - PASTED_MARK.chars().count() as i64;
     if room <= 0 {
         return owner;
     }
     format!(
         "{owner}{PASTED_MARK}{}",
-        slice(&joined, None, Some(room as isize))
+        char_slice(&joined, None, Some(room as isize))
     )
 }
 
@@ -267,15 +266,18 @@ pub const LOCAL_HEAD: usize = 20;
 pub const LOCAL_SLOTS: usize = LOCAL_TAIL + LOCAL_HEAD;
 
 /// Extract `[prompt_hook] extra_stopwords` folded to lowercase ASCII, ignoring invalid entries.
-fn extra_stopwords_from_cfg(cfg: &PyValue) -> std::collections::HashSet<String> {
+fn extra_stopwords_from_cfg(cfg: &toml::Value) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    let hook = get_or_none(cfg, "prompt_hook");
-    let PyValue::List(words) = get_or_none(hook, "extra_stopwords") else {
+    let Some(words) = cfg
+        .get("prompt_hook")
+        .and_then(|h| h.get("extra_stopwords"))
+        .and_then(toml::Value::as_array)
+    else {
         return out;
     };
     for item in words {
-        if let PyValue::Str(w) = item {
-            let trimmed = strip(w);
+        if let Some(w) = item.as_str() {
+            let trimmed = w.trim();
             if !trimmed.is_empty() {
                 let folded = fold(Some(trimmed));
                 if !folded.is_empty() {
@@ -318,10 +320,10 @@ pub fn local_words(text: &str) -> Vec<String> {
 /// (candidate terms, project codes) with an extra configurable stopword set.
 pub fn local_candidates_with_extra(
     prompt: &str,
-    projects: &PyValue,
+    projects: &toml::Value,
     extra: &std::collections::HashSet<String>,
 ) -> Result<(Vec<String>, Vec<String>), SmError> {
-    let mut owner = local_words_with_extra(&PASTED_RE.sub(prompt, " ", 0), extra);
+    let mut owner = local_words_with_extra(&PASTED_RE.replace_all(prompt, " "), extra);
     if owner.len() > LOCAL_SLOTS {
         let mut picked = owner[owner.len() - LOCAL_TAIL..].to_vec();
         picked.extend_from_slice(&owner[..LOCAL_HEAD]);
@@ -342,72 +344,44 @@ pub fn local_candidates_with_extra(
 #[cfg(test)]
 pub fn local_candidates(
     prompt: &str,
-    projects: &PyValue,
+    projects: &toml::Value,
 ) -> Result<(Vec<String>, Vec<String>), SmError> {
     local_candidates_with_extra(prompt, projects, &std::collections::HashSet::new())
 }
 
-fn get_or_none<'a>(d: &'a PyValue, key: &str) -> &'a PyValue {
-    value_get(d, key).unwrap_or(&PyValue::None)
+fn empty_toml_table() -> toml::Value {
+    toml::Value::Table(toml::map::Map::new())
 }
 
-/// `x or default` for a config value.
-fn or<'a>(v: &'a PyValue, default: &'a PyValue) -> &'a PyValue {
-    if crate::sources::truthy(v) {
-        v
-    } else {
-        default
-    }
-}
-
-/// Python `float(v)` of a config value.
-fn py_float(v: &PyValue) -> Result<f64, SmError> {
+fn toml_or<'a>(v: Option<&'a toml::Value>, default: &'a toml::Value) -> &'a toml::Value {
     match v {
-        PyValue::Bool(b) => Ok(f64::from(u8::from(*b))),
-        PyValue::Float(x) => Ok(*x),
-        PyValue::Str(s) => py::float::from_str(s),
-        PyValue::Int(s) => {
-            let x: f64 = s
-                .parse()
-                .map_err(|_| SmError::value(format!("bad int text {s}")))?;
-            if x.is_infinite() {
-                return Err(SmError::overflow("int too large to convert to float"));
-            }
-            Ok(x)
-        }
-        other => Err(SmError::type_(format!(
-            "float() argument must be a string or a real number, not '{}'",
-            type_name(other)
-        ))),
+        Some(x) if toml_truthy(x) => x,
+        _ => default,
     }
 }
 
-/// Python `int(v)` of a config value, saturated to i64 (a limit past i64 is an open item).
-fn py_int(v: &PyValue) -> Result<i64, SmError> {
-    let n = py::int::from_value(v)?;
-    Ok(n.to_i64().unwrap_or_else(|| {
-        if n.text().starts_with('-') {
-            i64::MIN / 4
-        } else {
-            i64::MAX / 4
-        }
-    }))
+fn json_get<'a>(d: &'a Value, key: &str) -> &'a Value {
+    d.get(key).unwrap_or(&Value::Null)
+}
+
+fn json_or<'a>(v: &'a Value, default: &'a Value) -> &'a Value {
+    if json_truthy(v) { v } else { default }
 }
 
 /// Resolve `[scopes]` paths matching any non-empty `[prompt_hook.projects]` key present as a
 /// whole word in `prompt` or `query`. Never parses `[scopes]` when no code matches, and degrades
 /// to empty if `[scopes]` is invalid.
 pub fn matching_scope_paths(
-    cfg: &PyValue,
+    cfg: &toml::Value,
     prompt: &str,
     query: &str,
-    projects: &PyValue,
+    projects: &toml::Value,
 ) -> Vec<String> {
     let matched_codes: Vec<String> = project_codes(projects)
         .unwrap_or_default()
         .into_iter()
         .filter(|code| {
-            !strip(code).is_empty()
+            !code.trim().is_empty()
                 && (stands_as_word(prompt, code)
                     || (!query.is_empty() && stands_as_word(query, code)))
         })
@@ -415,7 +389,7 @@ pub fn matching_scope_paths(
     if matched_codes.is_empty() {
         return Vec::new();
     }
-    let Ok(all_scopes) = crate::config::scopes(cfg) else {
+    let Ok(all_scopes) = scopes_val(cfg) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -440,17 +414,18 @@ pub fn local_query(
     prompt: &str,
     limit: i64,
     extra: i64,
-    projects: Option<&PyValue>,
+    projects: Option<&toml::Value>,
     repo: &str,
     home: Option<&str>,
     cwd: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<LocalFound, SmError> {
     let prompt = &redact_query(prompt);
+    let empty_tbl = empty_toml_table();
     let (cfg_opt, loaded);
     let (projects, extra_sw) = match projects {
         Some(p) => {
-            cfg_opt = load_config(home).ok();
+            cfg_opt = load_config_value(home).ok();
             let sw = cfg_opt
                 .as_ref()
                 .map(extra_stopwords_from_cfg)
@@ -458,11 +433,11 @@ pub fn local_query(
             (p, sw)
         }
         None => {
-            let cfg = load_config(home)?;
+            let cfg = load_config_value(home)?;
             let sw = extra_stopwords_from_cfg(&cfg);
-            loaded = or(
-                get_or_none(get_or_none(&cfg, "prompt_hook"), "projects"),
-                &PyValue::Dict(Vec::new()),
+            loaded = toml_or(
+                cfg.get("prompt_hook").and_then(|h| h.get("projects")),
+                &empty_tbl,
             )
             .clone();
             cfg_opt = Some(cfg);
@@ -513,7 +488,9 @@ pub fn rewrite_query(
     } else if let Some(found) = crate::service::setup::which("claude", None) {
         found
     } else {
-        py::path::expanduser_str("~/.local/bin/claude")?
+        expand_tilde("~/.local/bin/claude")?
+            .to_string_lossy()
+            .into_owned()
     };
     let cmd: Vec<String> = [
         binary.as_str(),
@@ -546,7 +523,7 @@ pub fn rewrite_query(
         workdir.filter(|w| !w.is_empty()),
     )?;
     if proc.returncode != 0 {
-        let tail = slice(strip(&proc.stderr), None, Some(200)).to_string();
+        let tail = char_slice(proc.stderr.trim(), None, Some(200)).to_string();
         return Err(SmError::runtime(format!(
             "claude exited {}: {tail}",
             proc.returncode
@@ -569,7 +546,7 @@ fn check_open_path(path: &str) -> Result<(), SmError> {
 /// Strip `agy` wrapper tags (`<USER_REQUEST>...</USER_REQUEST>`, `<ADDITIONAL_METADATA>...`,
 /// `<USER_SETTINGS_CHANGE>...`) so short/slash detection and query rewriting see only user text.
 fn unwrap_agy_user_input(content: &str) -> &str {
-    let trimmed = strip(content);
+    let trimmed = content.trim();
     let Some(after) = trimmed.strip_prefix("<USER_REQUEST>") else {
         return trimmed;
     };
@@ -582,7 +559,7 @@ fn unwrap_agy_user_input(content: &str) -> &str {
     .min()
     .unwrap_or(after.len());
     let end = after[..meta].rfind("</USER_REQUEST>").unwrap_or(meta);
-    strip(&after[..end])
+    after[..end].trim()
 }
 
 pub fn last_agy_user_input(transcript_path: &str) -> Result<String, SmError> {
@@ -602,26 +579,25 @@ pub fn last_agy_user_input(transcript_path: &str) -> Result<String, SmError> {
     let Ok((size, buf)) = read() else {
         return Ok(String::new());
     };
-    let text = decode_text(&buf, Errors::Replace)?;
-    let mut lines = splitlines(&text, false);
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = splitlines(&text, false);
     if size > TRANSCRIPT_TAIL_BYTES && !lines.is_empty() {
         lines.remove(0);
     }
     let mut found = String::new();
     for line in lines {
-        let entry = match loads(line) {
+        let entry = match loads_lenient(line) {
             Ok(v) => v,
             Err(e) if e.class == "JSONDecodeError" => continue,
             Err(e) => return Err(e),
         };
-        if let PyValue::Dict(_) = entry
-            && matches!(value_get(&entry, "type"), Some(PyValue::Str(t)) if t == "USER_INPUT")
-        {
-            let src = str_of(get_or_none(&entry, "source"));
+        if entry.is_object() && entry.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+            let src = str_of(json_get(&entry, "source"));
             if !src.is_empty() && src != "USER_EXPLICIT" {
                 continue;
             }
-            let raw = or(get_or_none(&entry, "content"), &PyValue::Str(String::new())).py_str();
+            let empty_str = Value::String(String::new());
+            let raw = json_py_str(json_or(json_get(&entry, "content"), &empty_str));
             let content = unwrap_agy_user_input(&raw);
             if !content.is_empty() {
                 found = content.to_string();
@@ -631,55 +607,55 @@ pub fn last_agy_user_input(transcript_path: &str) -> Result<String, SmError> {
     Ok(found)
 }
 
-pub fn extract_prompt(payload: &PyValue) -> Result<String, SmError> {
-    if let Some(PyValue::Str(v)) = value_get(payload, "prompt")
-        && !strip(v).is_empty()
+pub fn extract_prompt(payload: &Value) -> Result<String, SmError> {
+    if let Some(v) = payload.get("prompt").and_then(Value::as_str)
+        && !v.trim().is_empty()
     {
-        return Ok(strip(v).to_string());
+        return Ok(v.trim().to_string());
     }
-    if let Some(PyValue::Str(v)) = value_get(payload, "lastUserInput") {
+    if let Some(v) = payload.get("lastUserInput").and_then(Value::as_str) {
         let unwrapped = unwrap_agy_user_input(v);
         if !unwrapped.is_empty() {
             return Ok(unwrapped.to_string());
         }
     }
-    let transcript = or(
-        get_or_none(payload, "transcriptPath"),
-        get_or_none(payload, "transcript_path"),
+    let transcript = json_or(
+        json_get(payload, "transcriptPath"),
+        json_get(payload, "transcript_path"),
     );
-    if crate::sources::truthy(transcript) {
+    if json_truthy(transcript) {
         last_agy_user_input(&str_of(transcript))
     } else {
         Ok(String::new())
     }
 }
 
-fn sha_hex(text: &str) -> Result<String, SmError> {
-    let digest = Sha256::digest(encode_text(text)?);
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+fn sha_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Open an `agy` session state (`hook/agy-<sha16>.json`), gating same-prompt PreInvocation
 /// repeats and resetting on transcript shrink. Returns `None` on a repeat prompt in the same
 /// turn, else `Some((session_id, Option<Session>))` (`""` and `None` when `conversationId` is absent).
 fn open_agy_session(
-    home: &PyPath,
-    payload: &PyValue,
+    home: &Path,
+    payload: &Value,
     prompt: &str,
 ) -> Result<Option<(String, Option<Session>)>, SmError> {
-    let raw_conv = str_of(get_or_none(payload, "conversationId"));
-    let trimmed = strip(&raw_conv);
+    let raw_conv = str_of(json_get(payload, "conversationId"));
+    let trimmed = raw_conv.trim();
     let has_conv = !trimmed.is_empty();
     let conv_key = if has_conv { trimmed } else { "unknown" };
-    let tp_raw = str_of(or(
-        get_or_none(payload, "transcriptPath"),
-        get_or_none(payload, "transcript_path"),
+    let tp_raw = str_of(json_or(
+        json_get(payload, "transcriptPath"),
+        json_get(payload, "transcript_path"),
     ));
-    let tp = strip(&tp_raw);
-    let hash_prefix = &sha_hex(conv_key)?[..16];
-    let path = home.join("hook").join(&format!("agy-{hash_prefix}.json"));
-    let legacy_path = home.join("hook").join(&format!("agy-{hash_prefix}"));
-    let digest = sha_hex(prompt)?;
+    let tp = tp_raw.trim();
+    let hash_prefix = &sha_hex(conv_key)[..16];
+    let path = home.join("hook").join(format!("agy-{hash_prefix}.json"));
+    let legacy_path = home.join("hook").join(format!("agy-{hash_prefix}"));
+    let digest = sha_hex(prompt);
     let size = file_size(tp)?;
 
     let existing = SessionState::read_with_prompt(&path)?;
@@ -689,7 +665,7 @@ fn open_agy_session(
         size
     };
     let legacy_digest = if existing.is_none() {
-        match legacy_path.read_text(Errors::Strict) {
+        match read_text_strict(&legacy_path) {
             Ok(t) => Some(t),
             Err(e) if e.is(Base::Os) => None,
             Err(e) => return Err(e),
@@ -743,28 +719,26 @@ fn open_agy_session(
 }
 
 /// One hook.log row: keys keep the place they were first set in, as a dict does.
-pub type Row = IndexMap<String, PyValue>;
+pub type Row = IndexMap<String, Value>;
 
-fn log(home: &PyPath, row: &Row) {
-    let mut full = vec![(
-        PyValue::Str("ts".into()),
-        PyValue::Str(
+fn log(home: &Path, row: &Row) {
+    let mut full = Map::new();
+    full.insert(
+        "ts".into(),
+        Value::String(
             clock::now_utc()
                 .format("%Y-%m-%dT%H:%M:%S+00:00")
                 .to_string(),
         ),
-    )];
-    full.extend(
-        row.iter()
-            .map(|(k, v)| (PyValue::Str(k.clone()), v.clone())),
     );
-    let Ok(text) = dumps(&PyValue::Dict(full), &Opts::default()) else {
-        return;
-    };
+    for (k, v) in row {
+        full.insert(k.clone(), v.clone());
+    }
+    let text = dumps_ascii(&Value::Object(full));
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(home.join("hook.log").to_os())
+        .open(home.join("hook.log"))
     {
         let _ = f.write_all(format!("{text}\n").as_bytes());
     }
@@ -793,104 +767,108 @@ pub struct Recall {
 }
 
 /// A temp file beside it, then a rename.
-fn write_json(path: &PyPath, data: &PyValue) -> Result<(), SmError> {
-    path.parent().mkdir(true, true)?;
-    let dir = path.parent().to_os();
+fn write_json(path: &Path, data: &Value) -> Result<(), SmError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_dir(dir)?;
     let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{}.", path.name()))
+        .prefix(&format!(".{}.", file_name_str(path)))
         .rand_bytes(8)
-        .tempfile_in(&dir)
-        .map_err(|e| SmError::from_io(&e, Some(&dir)))?;
-    let text = dumps(data, &Opts::default())?;
+        .tempfile_in(dir)
+        .map_err(|e| SmError::from_io(&e, Some(dir)))?;
+    let text = dumps_ascii(data);
     tmp.write_all(text.as_bytes())
         .map_err(|e| SmError::from_io(&e, None))?;
     // `os.replace(tmp, path)` names both paths, and a failed replace leaves the temp file.
-    tmp.persist(path.to_os()).map_err(|e| {
+    tmp.persist(path).map_err(|e| {
         let errno = e.error.raw_os_error().unwrap_or(0);
         let kept = e.file.into_temp_path().keep().unwrap_or_default();
-        SmError::os(errno, Some(&kept), Some(&path.to_os()))
+        SmError::os(errno, Some(&kept), Some(path))
     })?;
     Ok(())
 }
 
 /// A missing or torn state file reads as no state.
-fn read_json(path: &PyPath) -> Result<Option<PyValue>, SmError> {
-    let text = match path.read_text(Errors::Strict) {
+fn read_json(path: &Path) -> Result<Option<Value>, SmError> {
+    let text = match read_text_strict(path) {
         Ok(t) => t,
         Err(e) if e.is(Base::Os) || e.is(Base::Value) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match loads(&text) {
-        Ok(v @ PyValue::Dict(_)) => Ok(Some(v)),
+    match loads_lenient(&text) {
+        Ok(v) if v.is_object() => Ok(Some(v)),
         Ok(_) => Ok(None),
         Err(e) if e.is(Base::Value) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// An int, else 0 (a bool is not an int here). Ints past i128 saturate.
-pub fn int_of(value: &PyValue) -> i128 {
+/// An int, else 0 (a bool is not an int here).
+pub fn int_of(value: &Value) -> i128 {
     match value {
-        PyValue::Int(s) => s.parse().unwrap_or(if s.starts_with('-') {
-            i128::MIN
-        } else {
-            i128::MAX
-        }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i128::from(i)
+            } else if let Some(u) = n.as_u64() {
+                i128::from(u)
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }
 
 /// A number the notice can format as a local time, else 0.0.
-pub fn time_of(value: &PyValue) -> f64 {
+pub fn time_of(value: &Value) -> f64 {
     let ok = match value {
-        PyValue::Int(s) => s
-            .parse::<i64>()
-            .ok()
-            .and_then(|t| clock::localtime_secs(t).ok())
-            .map(|_| s.parse::<f64>().unwrap_or(0.0)),
-        PyValue::Float(x) => clock::localtime(Some(*x)).ok().map(|_| *x),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                clock::localtime_secs(i).ok().map(|_| i as f64)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .ok()
+                    .and_then(|t| clock::localtime_secs(t).ok())
+                    .map(|_| u as f64)
+            } else if let Some(x) = n.as_f64() {
+                clock::localtime(Some(x)).ok().map(|_| x)
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     ok.unwrap_or(0.0)
 }
 
-pub fn str_of(value: &PyValue) -> String {
-    if let PyValue::Str(s) = value {
-        s.clone()
-    } else {
-        String::new()
-    }
+pub fn str_of(value: &Value) -> String {
+    value.as_str().unwrap_or("").to_string()
 }
 
-pub fn strs_of(value: &PyValue) -> Vec<String> {
-    match value {
-        PyValue::List(v) => v
+pub fn strs_of(value: &Value) -> Vec<String> {
+    match value.as_array() {
+        Some(v) => v
             .iter()
-            .filter_map(|x| {
-                if let PyValue::Str(s) = x {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|x| x.as_str().map(String::from))
             .collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
     }
 }
 
-fn opt_str_of(value: &PyValue) -> Option<String> {
-    if let PyValue::Str(s) = value {
-        Some(s.clone())
+fn opt_str_of(value: &Value) -> Option<String> {
+    value.as_str().map(String::from)
+}
+
+fn opt_finite_float_of(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|x| x.is_finite())
+}
+
+fn i128_json(v: i128) -> Value {
+    if let Ok(i) = i64::try_from(v) {
+        json!(i)
+    } else if let Ok(u) = u64::try_from(v) {
+        json!(u)
     } else {
-        None
-    }
-}
-
-fn opt_finite_float_of(value: &PyValue) -> Option<f64> {
-    match value {
-        PyValue::Int(s) => s.parse::<f64>().ok().filter(|x| x.is_finite()),
-        PyValue::Float(x) if x.is_finite() => Some(*x),
-        _ => None,
+        json!(v as f64)
     }
 }
 
@@ -907,14 +885,10 @@ pub struct Backoff {
     pub rewrite_timeout: Option<f64>,
 }
 
-fn strs_value(v: &[String]) -> PyValue {
-    PyValue::List(v.iter().map(|x| s(x)).collect())
-}
-
 impl Backoff {
-    pub fn read(path: &PyPath) -> Result<Backoff, SmError> {
-        let data = read_json(path)?.unwrap_or(PyValue::Dict(Vec::new()));
-        let g = |k| get_or_none(&data, k);
+    pub fn read(path: &Path) -> Result<Backoff, SmError> {
+        let data = read_json(path)?.unwrap_or_else(|| Value::Object(Map::new()));
+        let g = |k| json_get(&data, k);
         Ok(Backoff {
             failures: int_of(g("failures")),
             until: time_of(g("until")),
@@ -927,24 +901,23 @@ impl Backoff {
         })
     }
 
-    pub fn write(&self, path: &PyPath) -> Result<(), SmError> {
-        let mut pairs = vec![
-            (s("failures"), PyValue::Int(self.failures.to_string())),
-            (s("until"), PyValue::Float(self.until)),
-            (s("error"), s(&self.error)),
-            (s("cause"), s(&self.cause)),
-            (s("notified"), strs_value(&self.notified)),
-        ];
+    pub fn write(&self, path: &Path) -> Result<(), SmError> {
+        let mut map = Map::new();
+        map.insert("failures".into(), i128_json(self.failures));
+        map.insert("until".into(), json!(self.until));
+        map.insert("error".into(), json!(self.error));
+        map.insert("cause".into(), json!(self.cause));
+        map.insert("notified".into(), json!(self.notified));
         if let Some(cmd) = &self.rewrite_cmd {
-            pairs.push((s("rewrite_cmd"), s(cmd)));
+            map.insert("rewrite_cmd".into(), json!(cmd));
         }
         if let Some(model) = &self.rewrite_model {
-            pairs.push((s("rewrite_model"), s(model)));
+            map.insert("rewrite_model".into(), json!(model));
         }
         if let Some(timeout) = self.rewrite_timeout.filter(|x| x.is_finite()) {
-            pairs.push((s("rewrite_timeout"), PyValue::Float(timeout)));
+            map.insert("rewrite_timeout".into(), json!(timeout));
         }
-        write_json(path, &PyValue::Dict(pairs))
+        write_json(path, &Value::Object(map))
     }
 }
 
@@ -957,46 +930,39 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn read_with_prompt(
-        path: &PyPath,
+        path: &Path,
     ) -> Result<Option<(SessionState, Option<String>)>, SmError> {
         Ok(read_json(path)?.map(|d| {
-            let prompt_sha = match get_or_none(&d, "prompt_sha") {
-                PyValue::Str(s) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            };
+            let prompt_sha = d
+                .get("prompt_sha")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             (
                 SessionState {
-                    transcript_size: int_of(get_or_none(&d, "transcript_size")),
-                    injected: strs_of(get_or_none(&d, "injected")),
+                    transcript_size: int_of(json_get(&d, "transcript_size")),
+                    injected: strs_of(json_get(&d, "injected")),
                 },
                 prompt_sha,
             )
         }))
     }
 
-    pub fn read(path: &PyPath) -> Result<Option<SessionState>, SmError> {
+    pub fn read(path: &Path) -> Result<Option<SessionState>, SmError> {
         Ok(Self::read_with_prompt(path)?.map(|(st, _)| st))
     }
 
-    pub fn write_with_prompt(
-        &self,
-        path: &PyPath,
-        prompt_sha: Option<&str>,
-    ) -> Result<(), SmError> {
-        let mut pairs = vec![
-            (
-                s("transcript_size"),
-                PyValue::Int(self.transcript_size.to_string()),
-            ),
-            (s("injected"), strs_value(&self.injected)),
-        ];
+    pub fn write_with_prompt(&self, path: &Path, prompt_sha: Option<&str>) -> Result<(), SmError> {
+        let mut map = Map::new();
+        map.insert("transcript_size".into(), i128_json(self.transcript_size));
+        map.insert("injected".into(), json!(self.injected));
         if let Some(sha) = prompt_sha {
-            pairs.push((s("prompt_sha"), s(sha)));
+            map.insert("prompt_sha".into(), json!(sha));
         }
-        write_json(path, &PyValue::Dict(pairs))
+        write_json(path, &Value::Object(map))
     }
 
-    pub fn write(&self, path: &PyPath) -> Result<(), SmError> {
+    pub fn write(&self, path: &Path) -> Result<(), SmError> {
         self.write_with_prompt(path, None)
     }
 }
@@ -1067,7 +1033,7 @@ pub fn compacted_since(path: &str, start: i128, end: i128) -> Result<bool, SmErr
 }
 
 struct Session {
-    path: PyPath,
+    path: PathBuf,
     transcript_size: i128,
     injected: Vec<String>,
     pos: &'static str,
@@ -1075,14 +1041,10 @@ struct Session {
 }
 
 /// pos is first on the session's first run and after a compaction, a shrunk or a missing transcript.
-fn open_session(
-    home: &PyPath,
-    session_id: &str,
-    transcript_path: &str,
-) -> Result<Session, SmError> {
+fn open_session(home: &Path, session_id: &str, transcript_path: &str) -> Result<Session, SmError> {
     let path = home
         .join("hook")
-        .join(&format!("claude-{}.json", &sha_hex(session_id)?[..16]));
+        .join(format!("claude-{}.json", &sha_hex(session_id)[..16]));
     let size = file_size(transcript_path)?;
     let Some(state) = SessionState::read(&path)? else {
         return Ok(Session {
@@ -1112,15 +1074,13 @@ fn open_session(
     })
 }
 
-fn backoff_path(home: &PyPath) -> PyPath {
+fn backoff_path(home: &Path) -> PathBuf {
     home.join("hook").join("backoff.json")
 }
 
-fn clear_backoff(path: &PyPath) -> Result<(), SmError> {
-    match std::fs::remove_file(path.to_os()) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(SmError::from_io(&e, Some(&path.to_os())))
-        }
+fn clear_backoff(path: &Path) -> Result<(), SmError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SmError::from_io(&e, Some(path))),
         _ => Ok(()),
     }
 }
@@ -1150,7 +1110,7 @@ fn backoff_matches_config(
 }
 
 fn backoff_active(
-    home: &PyPath,
+    home: &Path,
     claude_bin: &str,
     model: &str,
     timeout: Option<f64>,
@@ -1169,7 +1129,7 @@ fn backoff_active(
 
 /// Two failures in a row skip the model for 10 minutes; the count stays unless rewrite config changed.
 fn record_rewrite(
-    home: &PyPath,
+    home: &Path,
     error: Option<&str>,
     cause: &str,
     claude_bin: &str,
@@ -1211,7 +1171,7 @@ fn record_rewrite(
 }
 
 /// The backoff line, once per window per session id, else "".
-fn take_backoff_notice(home: &PyPath, session_id: &str) -> Result<String, SmError> {
+fn take_backoff_notice(home: &Path, session_id: &str) -> Result<String, SmError> {
     let path = backoff_path(home);
     let state = Backoff::read(&path)?;
     if state.until <= clock::now_epoch() || state.notified.iter().any(|n| n == session_id) {
@@ -1236,34 +1196,35 @@ fn take_backoff_notice(home: &PyPath, session_id: &str) -> Result<String, SmErro
     ))
 }
 
-fn st_mtime(p: &PyPath) -> Result<Option<f64>, SmError> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(p.to_os()) {
-        Ok(m) => Ok(Some(m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(SmError::from_io(&e, Some(&p.to_os()))),
+fn st_mtime(p: &Path) -> Result<Option<f64>, SmError> {
+    match path_mtime(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.class == "FileNotFoundError" => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 /// Touch the stamp, then start the catch-up detached: no wait, no inherited pipes.
-fn start_catch_up(home: &PyPath, cfg: &PyValue, harness: &str) -> Result<(), SmError> {
-    if !value_get(cfg, "enabled").is_none_or(crate::sources::truthy) {
+fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Result<(), SmError> {
+    if !cfg.and_then(|c| c.get("enabled")).is_none_or(toml_truthy) {
         return Ok(());
     }
     let stamp = home.join("hook").join("catchup.stamp");
     if let Some(mtime) = st_mtime(&stamp)? {
-        let minutes = py_float(or(get_or_none(cfg, "interval_minutes"), &PyValue::int(10)))?;
+        let minutes = match cfg.and_then(|c| c.get("interval_minutes")) {
+            Some(v) if toml_truthy(v) => float_of_val(v)?,
+            _ => 10.0,
+        };
         if clock::now_epoch() - mtime < minutes * 60.0 {
             return Ok(());
         }
     }
     let started = (|| -> Result<(), SmError> {
-        stamp.parent().mkdir(true, true)?;
+        ensure_dir(stamp.parent().unwrap_or_else(|| Path::new(".")))?;
         touch(&stamp)?;
         let exe = std::env::current_exe().map_err(|e| SmError::from_io(&e, None))?;
         let mut c = Command::new(exe);
-        c.args(CATCH_UP_ARGS)
-            .env("SIMPLE_MEMORY_HOME", fs_path(home.as_str()));
+        c.args(CATCH_UP_ARGS).env("SIMPLE_MEMORY_HOME", home);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1283,10 +1244,11 @@ fn start_catch_up(home: &PyPath, cfg: &PyValue, harness: &str) -> Result<(), SmE
     match started {
         Err(e) if e.is(Base::Os) || e.is(Base::Value) => {
             let mut row = Row::new();
-            row.insert("harness".into(), s(harness));
+            row.insert("harness".into(), json!(harness));
+            let collapsed = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
             row.insert(
                 "catch_up_error".into(),
-                s(slice(&split(&e.msg).join(" "), None, Some(200))),
+                json!(char_slice(&collapsed, None, Some(200))),
             );
             log(home, &row);
             Ok(())
@@ -1296,25 +1258,23 @@ fn start_catch_up(home: &PyPath, cfg: &PyValue, harness: &str) -> Result<(), SmE
 }
 
 /// `Path.touch()`: create the file, or set its times to now.
-fn touch(p: &PyPath) -> Result<(), SmError> {
-    let os = p.to_os();
+fn touch(p: &Path) -> Result<(), SmError> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&os)
-        .map_err(|e| SmError::from_io(&e, Some(&os)))?;
+        .open(p)
+        .map_err(|e| SmError::from_io(&e, Some(p)))?;
     f.set_modified(std::time::SystemTime::now())
-        .map_err(|e| SmError::from_io(&e, Some(&os)))
+        .map_err(|e| SmError::from_io(&e, Some(p)))
 }
 
-pub fn catch_up_failure_line(home: &PyPath) -> Result<String, SmError> {
+pub fn catch_up_failure_line(home: &Path) -> Result<String, SmError> {
     let log_path = home.join("catchup.log");
     let read = || -> std::io::Result<Vec<u8>> {
-        let os = log_path.to_os();
-        if os.is_dir() {
+        if log_path.is_dir() {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
-        let mut f = std::fs::File::open(os)?;
+        let mut f = std::fs::File::open(&log_path)?;
         let size = f.seek(SeekFrom::End(0))?;
         f.seek(SeekFrom::Start(
             size.saturating_sub(CATCH_UP_LOG_TAIL_BYTES),
@@ -1326,42 +1286,33 @@ pub fn catch_up_failure_line(home: &PyPath) -> Result<String, SmError> {
     let buf = match read() {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(e) => return Err(SmError::from_io(&e, Some(&log_path.to_os()))),
+        Err(e) => return Err(SmError::from_io(&e, Some(&log_path))),
     };
-    let text = decode_text(&buf, Errors::Replace)?;
+    let text = String::from_utf8_lossy(&buf);
     let Some(last) = splitlines(&text, false)
         .into_iter()
         .rev()
-        .find(|l| !strip(l).is_empty())
+        .find(|l| !l.trim().is_empty())
     else {
         return Ok(String::new());
     };
-    let row = match loads(last) {
+    let row = match loads_lenient(last) {
         Ok(v) => v,
-        Err(e) if e.class == "JSONDecodeError" => PyValue::Dict(vec![
-            (s("ts"), s("unknown time")),
-            (s("ok"), PyValue::Bool(false)),
-            (
-                s("parts"),
-                PyValue::Dict(vec![(
-                    s("log"),
-                    PyValue::Dict(vec![(s("error"), s("last catchup.log row is not JSON"))]),
-                )]),
-            ),
-        ]),
+        Err(e) if e.class == "JSONDecodeError" => json!({
+            "ts": "unknown time",
+            "ok": false,
+            "parts": {"log": {"error": "last catchup.log row is not JSON"}},
+        }),
         Err(e) => return Err(e),
     };
-    if !matches!(row, PyValue::Dict(_)) || value_get(&row, "ok").is_some_and(crate::sources::truthy)
-    {
+    if !row.is_object() || row.get("ok").is_some_and(json_truthy) {
         return Ok(String::new());
     }
     let mut errors = Vec::new();
-    if let Some(PyValue::Dict(parts)) = value_get(&row, "parts") {
-        for (_, p) in parts {
-            if let PyValue::Dict(_) = p
-                && let Some(e) = value_get(p, "error").filter(|e| crate::sources::truthy(e))
-            {
-                errors.push(e.py_str());
+    if let Some(parts) = row.get("parts").and_then(Value::as_object) {
+        for p in parts.values() {
+            if let Some(e) = p.get("error").filter(|e| json_truthy(e)) {
+                errors.push(json_py_str(e));
             }
         }
     }
@@ -1369,13 +1320,13 @@ pub fn catch_up_failure_line(home: &PyPath) -> Result<String, SmError> {
         .first()
         .cloned()
         .unwrap_or_else(|| "no error text".into());
-    let error = split(&first).join(" ");
+    let error = first.split_whitespace().collect::<Vec<_>>().join(" ");
     let error = if error.contains(crate::service::doctor::FIX_ENTRY) {
         error
     } else {
-        slice(&error, None, Some(CATCH_UP_ERROR_CHARS as isize)).to_string()
+        char_slice(&error, None, Some(CATCH_UP_ERROR_CHARS as isize)).to_string()
     };
-    let ts = str_of(get_or_none(&row, "ts"));
+    let ts = str_of(json_get(&row, "ts"));
     let ts = if ts.is_empty() {
         "unknown time".to_string()
     } else {
@@ -1386,20 +1337,19 @@ pub fn catch_up_failure_line(home: &PyPath) -> Result<String, SmError> {
     ))
 }
 
-/// Python `seq[:n]`.
-fn ids_value(items: &[Item]) -> PyValue {
-    PyValue::List(items.iter().map(|it| s(&it.id)).collect())
+fn ids_value(items: &[Item]) -> Value {
+    Value::Array(items.iter().map(|it| json!(it.id)).collect())
 }
 
-/// Parse and validate `[prompt_hook] min_idf`: default `DEFAULT_HAIKU_MIN_IDF` when missing or
-/// None; rejects booleans, non-finite floats, negative numbers, and non-numeric values.
-pub fn haiku_min_idf(hook_cfg: &PyValue) -> Result<f64, SmError> {
+/// Parse and validate `[prompt_hook] min_idf`: default `DEFAULT_HAIKU_MIN_IDF` when missing;
+/// rejects booleans, non-finite floats, negative numbers, and non-numeric values.
+pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
     const ERR: &str = "[prompt_hook] min_idf must be a finite number >= 0";
-    match value_get(hook_cfg, "min_idf") {
-        None | Some(PyValue::None) => Ok(DEFAULT_HAIKU_MIN_IDF),
-        Some(PyValue::Bool(_)) => Err(SmError::value(ERR)),
+    match hook_cfg.get("min_idf") {
+        None => Ok(DEFAULT_HAIKU_MIN_IDF),
+        Some(toml::Value::Boolean(_)) => Err(SmError::value(ERR)),
         Some(v) => {
-            let x = py_float(v)?;
+            let x = float_of_val(v)?;
             if !x.is_finite() || x < 0.0 {
                 Err(SmError::value(ERR))
             } else {
@@ -1411,7 +1361,7 @@ pub fn haiku_min_idf(hook_cfg: &PyValue) -> Result<f64, SmError> {
 
 #[allow(clippy::too_many_arguments)]
 fn haiku_search_and_floor(
-    cfg: &PyValue,
+    cfg: &toml::Value,
     query: &str,
     fetch_limit: i64,
     matched_scopes: &[String],
@@ -1427,16 +1377,21 @@ fn haiku_search_and_floor(
     let extra_scope = if matched_scopes.is_empty() {
         None
     } else {
-        Some(scope_matchers(&scopes(cfg)?, matched_scopes)?)
+        Some(scope_matchers(&scopes_val(cfg)?, matched_scopes)?)
     };
     let scope_biases = resolve_scope_biases(cfg, &bias_list, matched_scopes)?;
-    let resolved = resolve_repo_until(Some(cwd), &aliases(cfg), &roots(cfg)?, Some(deadline))?;
+    let resolved = resolve_repo_until(
+        Some(cwd),
+        &aliases_val(cfg),
+        &roots_val(cfg)?,
+        Some(deadline),
+    )?;
     let f = Filters {
         repo: Some(resolved),
         extra_scope,
         ..Default::default()
     };
-    let conn = connect(get_db_path(home)?.as_str(), Some(deadline))?;
+    let conn = connect(&db_path_for(home)?.to_string_lossy(), Some(deadline))?;
     let opts = SearchOpts {
         bias: &bias_list,
         scope_biases: &scope_biases,
@@ -1519,10 +1474,66 @@ pub fn subprocess_run(
     })
 }
 
-/// `run_prompt_hook(payload, agy=..., home=..., runner=...)`: the query, items and notice to
-/// inject for this prompt, or None to inject nothing.
+fn sanitize_standins(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let cp = c as u32;
+            if (STAND_IN_BASE + 0x80..=STAND_IN_BASE + 0xFF).contains(&cp) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Convert a `PyValue` payload from Stream C (`cli/hook.rs`) to `serde_json::Value`,
+/// replacing lone-surrogate stand-in codepoints with U+FFFD so recall still runs.
+fn py_payload_to_json(v: &PyValue) -> Value {
+    match v {
+        PyValue::None => Value::Null,
+        PyValue::Bool(b) => Value::Bool(*b),
+        PyValue::Int(s) => s
+            .parse::<i64>()
+            .map(|i| json!(i))
+            .or_else(|_| s.parse::<u64>().map(|u| json!(u)))
+            .unwrap_or_else(|_| {
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or(Value::Null, Value::Number)
+            }),
+        PyValue::Float(x) => serde_json::Number::from_f64(*x).map_or(Value::Null, Value::Number),
+        PyValue::Str(s) => Value::String(sanitize_standins(s)),
+        PyValue::List(xs) | PyValue::Tuple(xs) | PyValue::Set(xs) => {
+            Value::Array(xs.iter().map(py_payload_to_json).collect())
+        }
+        PyValue::Dict(pairs) => {
+            let mut map = Map::new();
+            for (k, val) in pairs {
+                map.insert(sanitize_standins(&k.py_str()), py_payload_to_json(val));
+            }
+            Value::Object(map)
+        }
+        other => Value::String(sanitize_standins(&other.py_str())),
+    }
+}
+
+/// Stream C boundary wrapper: `cli/hook.rs` passes `&PyValue`; converts to `serde_json::Value`
+/// and delegates to `run_prompt_hook_json`.
 pub fn run_prompt_hook(
     payload: &PyValue,
+    agy: bool,
+    home: Option<&str>,
+    runner: Runner,
+) -> Result<Option<Recall>, SmError> {
+    run_prompt_hook_json(&py_payload_to_json(payload), agy, home, runner)
+}
+
+/// `run_prompt_hook_json(payload, agy=..., home=..., runner=...)`: the query, items and notice to
+/// inject for this prompt, or None to inject nothing.
+pub fn run_prompt_hook_json(
+    payload: &Value,
     agy: bool,
     home: Option<&str>,
     runner: Runner,
@@ -1530,35 +1541,44 @@ pub fn run_prompt_hook(
     let started = Instant::now();
     // drop the git time of earlier work on this thread, so the row's git_ms is this run's
     crate::config::take_git_ms();
-    let cfg = load_config(home)?;
-    let home_path = get_home(home)?;
+    let cfg = load_config_value(home)?;
+    let home_path = home_dir_for(home)?;
+    let home_str = home_path.to_string_lossy().into_owned();
     let harness = if agy { "agy" } else { "claude" };
-    start_catch_up(&home_path, get_or_none(&cfg, "catch_up"), harness)?;
-    let hook_cfg = get_or_none(&cfg, "prompt_hook");
-    if !value_get(hook_cfg, "enabled").is_none_or(crate::sources::truthy) {
+    start_catch_up(&home_path, cfg.get("catch_up"), harness)?;
+    let empty_tbl = empty_toml_table();
+    let hook_cfg = cfg.get("prompt_hook").unwrap_or(&empty_tbl);
+    if !hook_cfg.get("enabled").is_none_or(toml_truthy) {
         return Ok(None);
     }
     let prompt = extract_prompt(payload)?;
     if !needs_recall(&prompt) {
         return Ok(None);
     }
+    let empty_json_str = Value::String(String::new());
     let (session_id, session) = if agy {
         let Some(res) = open_agy_session(&home_path, payload, &prompt)? else {
             return Ok(None);
         };
         res
     } else {
-        let sid = or(get_or_none(payload, "session_id"), &s("")).py_str();
+        let sid = json_py_str(json_or(json_get(payload, "session_id"), &empty_json_str));
         let sess = if sid.is_empty() {
             None
         } else {
-            let tp = or(get_or_none(payload, "transcript_path"), &s("")).py_str();
+            let tp = json_py_str(json_or(
+                json_get(payload, "transcript_path"),
+                &empty_json_str,
+            ));
             Some(open_session(&home_path, &sid, &tp)?)
         };
         (sid, sess)
     };
     let first = session.as_ref().is_some_and(|s| s.pos == "first");
-    let model = or(get_or_none(hook_cfg, "model"), &s("haiku")).py_str();
+    let model = match hook_cfg.get("model") {
+        Some(v) if toml_truthy(v) => toml_py_str(v),
+        _ => "haiku".to_string(),
+    };
     let mut notices = vec![if first {
         catch_up_failure_line(&home_path)?
     } else {
@@ -1573,24 +1593,24 @@ pub fn run_prompt_hook(
     if let Err(e) = bias {
         notices.push(format!(
             "sm recall is off: {}: {}",
-            home_path.join("config.toml"),
+            home_path.join("config.toml").display(),
             e.msg
         ));
     }
     let mut row = Row::new();
-    row.insert("harness".into(), s(harness));
-    let short = slice(&session_id, None, Some(8));
+    row.insert("harness".into(), json!(harness));
+    let short = char_slice(&session_id, None, Some(8));
     row.insert(
         "session".into(),
         if short.is_empty() {
-            PyValue::None
+            Value::Null
         } else {
-            s(short)
+            json!(short)
         },
     );
     row.insert(
         "pos".into(),
-        session.as_ref().map_or(PyValue::None, |x| s(x.pos)),
+        session.as_ref().map_or(Value::Null, |x| json!(x.pos)),
     );
 
     // `db_ms` is the store query, repo lookup included; `git_ms` the git call in that lookup.
@@ -1620,26 +1640,23 @@ pub fn run_prompt_hook(
             }
         }
         let fin_ms = fin_started.elapsed().as_millis() as i64;
-        row.insert("path".into(), s(path));
-        row.insert(
-            "ms".into(),
-            PyValue::int(started.elapsed().as_millis() as i64),
-        );
-        row.insert("rewrite_ms".into(), PyValue::int(rewrite_ms));
-        row.insert("db_ms".into(), PyValue::int(db_ms));
-        row.insert("git_ms".into(), PyValue::int(crate::config::take_git_ms()));
-        row.insert("fin_ms".into(), PyValue::int(fin_ms));
-        row.insert("dropped".into(), strs_value(&dropped));
+        row.insert("path".into(), json!(path));
+        row.insert("ms".into(), json!(started.elapsed().as_millis() as i64));
+        row.insert("rewrite_ms".into(), json!(rewrite_ms));
+        row.insert("db_ms".into(), json!(db_ms));
+        row.insert("git_ms".into(), json!(crate::config::take_git_ms()));
+        row.insert("fin_ms".into(), json!(fin_ms));
+        row.insert("dropped".into(), json!(dropped));
         if path == "haiku" || path == "none" {
             row.insert(
                 "query".into(),
-                s(if query.is_empty() { "NONE" } else { query }),
+                json!(if query.is_empty() { "NONE" } else { query }),
             );
             row.insert("ids".into(), ids_value(&items));
         }
         if path == "local" {
-            row.insert("fallback".into(), s(fallback));
-            row.insert("query".into(), s(query));
+            row.insert("fallback".into(), json!(fallback));
+            row.insert("query".into(), json!(query));
             row.insert("ids".into(), ids_value(&items));
         }
         log(&home_path, row);
@@ -1661,32 +1678,35 @@ pub fn run_prompt_hook(
         Ok(None)
     };
 
-    let agy_workspace = match value_get(payload, "workspacePaths") {
-        Some(PyValue::List(w)) if !w.is_empty() => w[0].clone(),
-        _ => s(""),
-    };
-    let cwd_v = or(
-        get_or_none(payload, "cwd"),
-        or(&agy_workspace, &PyValue::None),
-    )
-    .clone();
-    let cwd = if crate::sources::truthy(&cwd_v) {
-        cwd_v.py_str()
+    let agy_workspace = payload
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .and_then(|w| w.first())
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let cwd_v = json_or(
+        json_get(payload, "cwd"),
+        json_or(&agy_workspace, &Value::Null),
+    );
+    let cwd = if json_truthy(cwd_v) {
+        json_py_str(cwd_v)
     } else {
-        py::path::getcwd()?
+        std::env::current_dir()
+            .map_err(|e| SmError::from_io(&e, None))?
+            .to_string_lossy()
+            .into_owned()
     };
     let deadline = started + Duration::from_secs_f64(HOOK_BUDGET_S);
-    let limit = py_int(or(get_or_none(hook_cfg, "limit"), &PyValue::int(4)))?;
+    let limit = match hook_cfg.get("limit") {
+        Some(v) if toml_truthy(v) => int_of_val(v)?,
+        _ => 4,
+    };
     let injected: std::collections::HashSet<String> = session
         .as_ref()
         .map(|x| x.injected.iter().cloned().collect())
         .unwrap_or_default();
     let fetch_limit = (limit + injected.len() as i64).min(MAX_QUERY_LIMIT);
-    let projects = or(
-        get_or_none(hook_cfg, "projects"),
-        &PyValue::Dict(Vec::new()),
-    )
-    .clone();
+    let projects = toml_or(hook_cfg.get("projects"), &empty_tbl).clone();
     // The store's lock wait ended (at the deadline or at its own cap), or the repo lookup's git
     // call ran into the deadline.
     let ran_out = |e: &SmError| {
@@ -1708,7 +1728,7 @@ pub fn run_prompt_hook(
      -> Result<Option<Recall>, SmError> {
         let matched_scopes = matching_scope_paths(&cfg, &prompt, "", &projects);
         if !matched_scopes.is_empty() {
-            row.insert("scopes".into(), strs_value(&matched_scopes));
+            row.insert("scopes".into(), json!(matched_scopes));
         }
         let db_started = Instant::now();
         let found = local_query(
@@ -1727,14 +1747,13 @@ pub fn run_prompt_hook(
                 let text = if ran_out(&e) {
                     give_up().to_string()
                 } else {
-                    slice(
-                        &split(&format!("{}: {}", e.class, e.msg)).join(" "),
-                        None,
-                        Some(200),
-                    )
-                    .to_string()
+                    let collapsed = format!("{}: {}", e.class, e.msg)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    char_slice(&collapsed, None, Some(200)).to_string()
                 };
-                row.insert("local_error".into(), s(&text));
+                row.insert("local_error".into(), json!(text));
                 finish(
                     row,
                     notices,
@@ -1751,11 +1770,8 @@ pub fn run_prompt_hook(
             Ok((query, fetched, below)) => {
                 let query = match below {
                     Some(b) => {
-                        row.insert("local_min_idf".into(), PyValue::Float(b.min_idf));
-                        row.insert(
-                            "best_idf".into(),
-                            PyValue::Float((b.best * 100.0).round() / 100.0),
-                        );
+                        row.insert("local_min_idf".into(), json!(b.min_idf));
+                        row.insert("best_idf".into(), json!((b.best * 100.0).round() / 100.0));
                         b.query
                     }
                     None => query,
@@ -1788,16 +1804,24 @@ pub fn run_prompt_hook(
     if model == "none" {
         return local(&mut row, &notices, "off", 0);
     }
-    let claude_bin = or(get_or_none(hook_cfg, "claude_bin"), &s("")).py_str();
-    let cfg_timeout_opt = py_float(or(get_or_none(hook_cfg, "timeout"), &PyValue::Float(8.0)))
-        .ok()
-        .filter(|x| x.is_finite());
+    let claude_bin = match hook_cfg.get("claude_bin") {
+        Some(v) if toml_truthy(v) => toml_py_str(v),
+        _ => String::new(),
+    };
+    let timeout_val = hook_cfg.get("timeout").filter(|v| toml_truthy(v));
+    let cfg_timeout_opt = match timeout_val {
+        Some(v) => float_of_val(v).ok().filter(|x| x.is_finite()),
+        None => Some(8.0),
+    };
     if backoff_active(&home_path, &claude_bin, &model, cfg_timeout_opt)? {
         notices.push(take_backoff_notice(&home_path, &session_id)?);
         return local(&mut row, &notices, "backoff", 0);
     }
     let system = build_rewrite_prompt(&projects)?;
-    let cfg_timeout = py_float(or(get_or_none(hook_cfg, "timeout"), &PyValue::Float(8.0)))?;
+    let cfg_timeout = match timeout_val {
+        Some(v) => float_of_val(v)?,
+        None => 8.0,
+    };
     let min_idf = haiku_min_idf(hook_cfg)?;
     // `min(cfg, deadline - time.monotonic())`: the first argument unless the second is smaller, so
     // a NaN from the config stays, and a spent budget gives a negative timeout.
@@ -1819,7 +1843,7 @@ pub fn run_prompt_hook(
         &model,
         timeout,
         &claude_bin,
-        Some(home_path.as_str()),
+        Some(&home_str),
         runner,
     );
     let rewrite_ms = rewrite_started.elapsed().as_millis() as i64;
@@ -1828,11 +1852,12 @@ pub fn run_prompt_hook(
         Err(e) if e.is(Base::Os) || e.is(Base::Runtime) || e.class == "TimeoutExpired" => {
             let timed_out = e.class == "TimeoutExpired";
             let error = if timed_out {
-                format!("rewrite timed out after {} s", py::float::repr(timeout))
+                format!("rewrite timed out after {} s", format_float(timeout))
             } else {
-                slice(&split(&e.msg).join(" "), None, Some(200)).to_string()
+                let collapsed = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                char_slice(&collapsed, None, Some(200)).to_string()
             };
-            row.insert("error".into(), s(&error));
+            row.insert("error".into(), json!(error));
             let cause = if timed_out { "timeout" } else { "error" };
             record_rewrite(
                 &home_path,
@@ -1864,7 +1889,7 @@ pub fn run_prompt_hook(
     }
     let matched_scopes = matching_scope_paths(&cfg, &prompt, &query, &projects);
     if !matched_scopes.is_empty() {
-        row.insert("scopes".into(), strs_value(&matched_scopes));
+        row.insert("scopes".into(), json!(matched_scopes));
     }
     let db_started = Instant::now();
     let fetched = if min_idf == 0.0 {
@@ -1896,9 +1921,9 @@ pub fn run_prompt_hook(
     let (fetched, floor_dropped) = match fetched {
         Ok(f) => f,
         Err(e) if ran_out(&e) => {
-            row.insert("query".into(), s(&query));
-            row.insert("ids".into(), PyValue::List(Vec::new()));
-            row.insert("error".into(), s(give_up()));
+            row.insert("query".into(), json!(query));
+            row.insert("ids".into(), json!([]));
+            row.insert("error".into(), json!(give_up()));
             return finish(
                 &mut row,
                 &notices,
@@ -1915,7 +1940,7 @@ pub fn run_prompt_hook(
         Err(e) => return Err(e),
     };
     if !floor_dropped.is_empty() {
-        row.insert("floor_dropped".into(), strs_value(&floor_dropped));
+        row.insert("floor_dropped".into(), json!(floor_dropped));
     }
     let dropped = fetched
         .iter()
@@ -1947,10 +1972,17 @@ pub(crate) mod port_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::dict;
     use std::cell::RefCell;
 
     use crate::store::connect::connect;
+
+    fn toml_projects(pairs: &[(&str, &str)]) -> toml::Value {
+        let mut t = toml::map::Map::new();
+        for (k, v) in pairs {
+            t.insert((*k).into(), toml::Value::String((*v).into()));
+        }
+        toml::Value::Table(t)
+    }
 
     /// The `[scopes]` filter's SQL word check (`sm_word`) and `stands_as_word` give the same
     /// answer on the edges of Python's `\w`: ASCII and non-ASCII letters, `_`, digits, `-`, case.
@@ -2091,32 +2123,38 @@ mod tests {
         }
     }
 
-    fn payload(prompt: &str, session: &str, transcript: &str) -> PyValue {
-        let mut p = vec![(s("prompt"), s(prompt)), (s("cwd"), s("/nonexistent-sm-r"))];
+    fn payload(prompt: &str, session: &str, transcript: &str) -> Value {
+        let mut p = Map::new();
+        p.insert("prompt".into(), json!(prompt));
+        p.insert("cwd".into(), json!("/nonexistent-sm-r"));
         if !session.is_empty() {
-            p.push((s("session_id"), s(session)));
-            p.push((s("transcript_path"), s(transcript)));
+            p.insert("session_id".into(), json!(session));
+            p.insert("transcript_path".into(), json!(transcript));
         }
-        PyValue::Dict(p)
+        Value::Object(p)
     }
 
     fn hook(h: &Home, fake: &Fake, prompt: &str, session: &str) -> Option<Recall> {
         let run = |c: &[String], i: &str, t: f64, e: &[(&str, &str)], w: Option<&str>| {
             fake.run(c, i, t, e, w)
         };
-        run_prompt_hook(&payload(prompt, session, ""), false, Some(&h.path), &run).unwrap()
+        run_prompt_hook_json(&payload(prompt, session, ""), false, Some(&h.path), &run).unwrap()
     }
 
-    fn rows(h: &Home) -> Vec<PyValue> {
+    fn rows(h: &Home) -> Vec<Value> {
         std::fs::read_to_string(format!("{}/hook.log", h.path))
             .unwrap_or_default()
             .lines()
-            .map(|l| loads(l).unwrap())
+            .map(|l| loads_lenient(l).unwrap())
             .collect()
     }
 
-    fn field(row: &PyValue, key: &str) -> String {
-        value_get(row, key).map_or("-".into(), PyValue::py_repr)
+    fn field(row: &Value, key: &str) -> String {
+        match row.get(key) {
+            None => "-".into(),
+            Some(Value::String(s)) => crate::core::text::quote_str(s),
+            Some(other) => json_py_str(other),
+        }
     }
 
     #[test]
@@ -2139,7 +2177,7 @@ mod tests {
     fn model_input_keeps_owner_words_first_and_the_head_and_tail_of_long_text() {
         let long = format!("{}{}", "h".repeat(1500), "t".repeat(1500));
         let got = rewrite_input(&long);
-        assert_eq!(len(&got), 2000);
+        assert_eq!(got.chars().count(), 2000);
         // (2000 - 7) // 2 = 996 head chars, 997 tail chars
         assert_eq!(
             got,
@@ -2183,13 +2221,13 @@ mod tests {
         assert_eq!(clean_query(" none "), "");
         assert_eq!(clean_query("NONE\nloader"), "");
         assert_eq!(clean_query("\u{2028}q"), "q");
-        assert_eq!(len(&clean_query(&"x".repeat(300))), 200);
+        assert_eq!(clean_query(&"x".repeat(300)).chars().count(), 200);
         assert_eq!(clean_query(""), "");
     }
 
     #[test]
     fn local_candidates_order_slots_and_codes() {
-        let projects = PyValue::Dict(vec![(s("DB"), s("db.pool")), (s("ABC"), s("abc"))]);
+        let projects = toml_projects(&[("DB", "db.pool"), ("ABC", "abc")]);
         let (terms, codes) = local_candidates(
             "Café check the DB loader please x <pasted_content>pasted loader words</pasted_content>",
             &projects,
@@ -2200,7 +2238,7 @@ mod tests {
         let (_, codes) = local_candidates("DBx xDB DB_1 db", &projects).unwrap();
         assert!(codes.is_empty());
         let words: Vec<String> = (0..45).map(|i| format!("w{i:02}")).collect();
-        let (terms, _) = local_candidates(&words.join(" "), &PyValue::Dict(vec![])).unwrap();
+        let (terms, _) = local_candidates(&words.join(" "), &empty_toml_table()).unwrap();
         assert_eq!(terms.len(), 40);
         assert_eq!(
             (terms[0].as_str(), terms[19].as_str(), terms[20].as_str()),
@@ -2252,35 +2290,23 @@ mod tests {
         std::fs::write(&t, "{\"type\":\"USER_INPUT\",\"content\":\" first \"}\nnot json\n{\"type\":\"USER_INPUT\",\"content\":\"last one\"}\n{\"type\":\"USER_INPUT\",\"content\":\"\"}\n").unwrap();
         let tp = t.to_str().unwrap();
         assert_eq!(
-            extract_prompt(&dict(vec![
-                ("prompt", s("  hi  ")),
-                ("lastUserInput", s("x"))
-            ]))
-            .unwrap(),
+            extract_prompt(&json!({"prompt": "  hi  ", "lastUserInput": "x"})).unwrap(),
             "hi"
         );
         assert_eq!(
-            extract_prompt(&dict(vec![
-                ("prompt", s(" ")),
-                ("lastUserInput", s(" agy "))
-            ]))
-            .unwrap(),
+            extract_prompt(&json!({"prompt": " ", "lastUserInput": " agy "})).unwrap(),
             "agy"
         );
         assert_eq!(
-            extract_prompt(&dict(vec![
-                ("prompt", PyValue::int(5)),
-                ("transcriptPath", s(tp))
-            ]))
-            .unwrap(),
+            extract_prompt(&json!({"prompt": 5, "transcriptPath": tp})).unwrap(),
             "last one"
         );
         assert_eq!(
-            extract_prompt(&dict(vec![("transcript_path", s("/nonexistent-sm-r/t"))])).unwrap(),
+            extract_prompt(&json!({"transcript_path": "/nonexistent-sm-r/t"})).unwrap(),
             ""
         );
         assert_eq!(
-            extract_prompt(&dict(vec![("transcriptPath", s("a\0b"))]))
+            extract_prompt(&json!({"transcriptPath": "a\0b"}))
                 .unwrap_err()
                 .msg,
             "embedded null byte"
@@ -2289,18 +2315,18 @@ mod tests {
 
     #[test]
     fn state_values_read_as_their_defaults() {
-        assert_eq!(int_of(&PyValue::Bool(true)), 0);
-        assert_eq!(int_of(&PyValue::int(-3)), -3);
-        assert_eq!(time_of(&PyValue::Float(f64::INFINITY)), 0.0);
-        assert_eq!(time_of(&PyValue::Float(f64::NAN)), 0.0);
-        assert_eq!(time_of(&PyValue::Int("99999999999999999999".into())), 0.0);
-        assert_eq!(time_of(&PyValue::int(1_793_000_000)), 1_793_000_000.0);
-        assert_eq!(time_of(&PyValue::Bool(true)), 0.0);
+        assert_eq!(int_of(&json!(true)), 0);
+        assert_eq!(int_of(&json!(-3)), -3);
+        assert_eq!(time_of(&loads_lenient("Infinity").unwrap()), 0.0);
+        assert_eq!(time_of(&loads_lenient("NaN").unwrap()), 0.0);
         assert_eq!(
-            strs_of(&PyValue::List(vec![s("a"), PyValue::int(1), s("b")])),
-            ["a", "b"]
+            time_of(&loads_lenient("99999999999999999999").unwrap()),
+            0.0
         );
-        assert_eq!(str_of(&PyValue::None), "");
+        assert_eq!(time_of(&json!(1_793_000_000)), 1_793_000_000.0);
+        assert_eq!(time_of(&json!(true)), 0.0);
+        assert_eq!(strs_of(&json!(["a", 1, "b"])), ["a", "b"]);
+        assert_eq!(str_of(&Value::Null), "");
     }
 
     #[test]
@@ -2362,8 +2388,8 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(got.map(|g| g.items.len()), Some(1));
         let r = &rows(&h)[0];
-        let ms = |k: &str| match value_get(r, k) {
-            Some(PyValue::Int(t)) => t.parse::<i64>().unwrap(),
+        let ms = |k: &str| match r.get(k).and_then(Value::as_i64) {
+            Some(t) => t,
             other => panic!("{k}: {other:?}"),
         };
         let (all, rewrite, db, git, fin) = (
@@ -2384,9 +2410,9 @@ mod tests {
         // 200,000 injected ids make a state file of about 2.4 MB, whose write takes over 1 ms.
         let h = home("", &[]);
         let session = "s-long";
-        let path = PyPath::new(&h.path)
+        let path = Path::new(&h.path)
             .join("hook")
-            .join(&format!("claude-{}.json", &sha_hex(session).unwrap()[..16]));
+            .join(format!("claude-{}.json", &sha_hex(session)[..16]));
         SessionState {
             transcript_size: 0,
             injected: (0..200_000).map(|n| format!("m_{n:06}")).collect(),
@@ -2418,7 +2444,7 @@ mod tests {
             fake.run(c, i, t, e, w)
         };
         let p = payload("why does the loader fail on retry?", "", "");
-        let err = run_prompt_hook(&p, false, Some(&h.path), &run).unwrap_err();
+        let err = run_prompt_hook_json(&p, false, Some(&h.path), &run).unwrap_err();
         assert_eq!(
             err.msg,
             format!(
@@ -2460,7 +2486,7 @@ mod tests {
         let second = hook(&h, &failing, "why does the zebra loader fail?", "s-one").unwrap();
         let end = clock::strftime_hm(
             &clock::localtime(Some(
-                Backoff::read(&backoff_path(&PyPath::new(&h.path)))
+                Backoff::read(&backoff_path(Path::new(&h.path)))
                     .unwrap()
                     .until,
             ))
@@ -2490,7 +2516,7 @@ mod tests {
         assert_eq!(field(&r[2], "fallback"), "'backoff'");
         assert_eq!(field(&r[2], "error"), "-");
         // a good answer after the window clears the state file
-        let state = backoff_path(&PyPath::new(&h.path));
+        let state = backoff_path(Path::new(&h.path));
         Backoff {
             failures: 2,
             until: 1.0,
@@ -2508,7 +2534,7 @@ mod tests {
             .map(|r| r.fallback),
             Some(String::new())
         );
-        assert!(!state.to_os().exists());
+        assert!(!state.exists());
     }
 
     #[test]
@@ -2528,7 +2554,7 @@ mod tests {
             "'rewrite timed out after 8.0 s'"
         );
         assert_eq!(
-            Backoff::read(&backoff_path(&PyPath::new(&h.path)))
+            Backoff::read(&backoff_path(Path::new(&h.path)))
                 .unwrap()
                 .cause,
             "timeout"
@@ -2542,7 +2568,7 @@ mod tests {
             "why does the loader time out?",
             "",
         );
-        let b = Backoff::read(&backoff_path(&PyPath::new(&h2.path))).unwrap();
+        let b = Backoff::read(&backoff_path(Path::new(&h2.path))).unwrap();
         assert_eq!(
             (b.cause.as_str(), b.error.as_str()),
             ("error", "[Errno 2] No such file or directory: '/x/claude'")
@@ -2567,7 +2593,7 @@ mod tests {
             fake.run(c, i, tm, e, w)
         };
         let go = || {
-            run_prompt_hook(
+            run_prompt_hook_json(
                 &payload("tell me about the zebra loader", "s1", tp),
                 false,
                 Some(&h.path),
@@ -2743,24 +2769,24 @@ mod tests {
     #[test]
     fn catch_up_failure_line_reads_the_last_row() {
         let d = tempfile::tempdir().unwrap();
-        let h = PyPath::new(d.path().to_str().unwrap());
-        assert_eq!(catch_up_failure_line(&h).unwrap(), "");
+        let h = d.path();
+        assert_eq!(catch_up_failure_line(h).unwrap(), "");
         let log = d.path().join("catchup.log");
         std::fs::write(&log, "{\"ts\": \"T1\", \"ok\": false, \"parts\": {\"a\": {\"error\": \"\"}, \"b\": {\"error\": \"bad\\n  line\"}}}\n\n").unwrap();
         assert_eq!(
-            catch_up_failure_line(&h).unwrap(),
+            catch_up_failure_line(h).unwrap(),
             "sm catch-up failed at T1: bad line; run sm doctor --imports"
         );
         std::fs::write(&log, "{\"ok\": true}\n").unwrap();
-        assert_eq!(catch_up_failure_line(&h).unwrap(), "");
+        assert_eq!(catch_up_failure_line(h).unwrap(), "");
         std::fs::write(&log, "torn {\n").unwrap();
         assert_eq!(
-            catch_up_failure_line(&h).unwrap(),
+            catch_up_failure_line(h).unwrap(),
             "sm catch-up failed at unknown time: last catchup.log row is not JSON; run sm doctor --imports"
         );
         std::fs::write(&log, "{\"ts\": 5, \"ok\": 0}\n").unwrap();
         assert_eq!(
-            catch_up_failure_line(&h).unwrap(),
+            catch_up_failure_line(h).unwrap(),
             "sm catch-up failed at unknown time: no error text; run sm doctor --imports"
         );
     }
@@ -2773,12 +2799,13 @@ mod tests {
             fake.run(c, i, tm, e, w)
         };
         let p = |prompt: &str| {
-            PyValue::Dict(vec![
-                (s("lastUserInput"), s(prompt)),
-                (s("conversationId"), s("conv-1")),
-            ])
+            json!({
+                "lastUserInput": prompt,
+                "conversationId": "conv-1",
+            })
         };
-        let go = |prompt: &str| run_prompt_hook(&p(prompt), true, Some(&h.path), &run).unwrap();
+        let go =
+            |prompt: &str| run_prompt_hook_json(&p(prompt), true, Some(&h.path), &run).unwrap();
         assert_eq!(
             go("why does the zebra loader fail?").map(|r| r.items.len()),
             Some(1)
@@ -2787,6 +2814,36 @@ mod tests {
         assert!(go("and the zebra loader retry?").is_some());
         assert_eq!(fake.calls.borrow().len(), 2);
         assert_eq!(field(&rows(&h)[0], "harness"), "'agy'");
+    }
+
+    #[test]
+    fn lone_surrogates_in_hook_prompt_become_fffd_and_recall_still_runs() {
+        let h = home(
+            "[prompt_hook]\nmin_idf = 0.0\n",
+            &[("m_1", "zebra loader retry note", "")],
+        );
+        let fake = Fake::new(Ok((0, "zebra loader")));
+        let run = |c: &[String], i: &str, tm: f64, e: &[(&str, &str)], w: Option<&str>| {
+            fake.run(c, i, tm, e, w)
+        };
+        for raw in [r#"{"prompt":"a\ud83dz"}"#, r#"{"prompt":"a\udc80z"}"#] {
+            let parsed = loads_lenient(raw).unwrap();
+            assert_eq!(parsed["prompt"], "a\u{fffd}z", "raw={raw}");
+            // With three words so needs_recall passes and recall runs end-to-end:
+            let full = raw.replace("z\"", "z zebra loader\"");
+            let p = loads_lenient(&full).unwrap();
+            assert_eq!(p["prompt"], "a\u{fffd}z zebra loader", "full={full}");
+            let got = run_prompt_hook_json(&p, false, Some(&h.path), &run)
+                .unwrap()
+                .expect("recall must still run after surrogate sanitization");
+            assert_eq!(got.query, "zebra loader");
+            assert_eq!(ids(&got), vec!["m_1"]);
+        }
+        let inputs: Vec<String> = fake.calls.borrow().iter().map(|c| c.1.clone()).collect();
+        assert_eq!(
+            inputs,
+            vec!["a\u{fffd}z zebra loader", "a\u{fffd}z zebra loader"]
+        );
     }
 
     #[test]
@@ -2811,18 +2868,10 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (x >> 33) as usize % n
         };
+        let db_proj = toml_projects(&[("DB", "d")]);
         let ids = |p: &str| {
-            let (_, items, _) = local_query(
-                p,
-                4,
-                0,
-                Some(&PyValue::Dict(vec![(s("DB"), s("d"))])),
-                "",
-                Some(&h.path),
-                None,
-                None,
-            )
-            .unwrap();
+            let (_, items, _) =
+                local_query(p, 4, 0, Some(&db_proj), "", Some(&h.path), None, None).unwrap();
             items.into_iter().map(|it| it.id).collect::<Vec<_>>()
         };
         let mut nonempty = 0;

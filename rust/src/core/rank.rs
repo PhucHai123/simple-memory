@@ -7,8 +7,8 @@ use crate::core::item::{Item, parse_as_of_epoch};
 use crate::core::refs::{RefsArg, extract_refs, split_refs};
 use crate::core::tags::{VALID_KINDS, VALID_TAGS};
 use crate::core::terms::{folded_words, search_word_literal, stands_as_word, word_runs};
+use crate::core::text::{char_slice, quote_str, round_ndigits};
 use crate::error::SmError;
-use crate::py;
 
 pub const WEIGHT_REFS: f64 = 10.0;
 pub const WEIGHT_TITLE: f64 = 5.0;
@@ -98,7 +98,7 @@ fn parse_bias_items<I: IntoIterator<Item = (String, String)>>(
     let allowed = bias_values();
     let mut out: Vec<String> = Vec::new();
     for (text, repr) in raw {
-        let trimmed = py::str::strip(&text);
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -107,7 +107,7 @@ fn parse_bias_items<I: IntoIterator<Item = (String, String)>>(
             .get(..BIAS_SCOPE_PREFIX.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(BIAS_SCOPE_PREFIX.as_bytes()))
         {
-            let path = py::str::strip(&trimmed[BIAS_SCOPE_PREFIX.len()..]);
+            let path = trimmed[BIAS_SCOPE_PREFIX.len()..].trim();
             if path.is_empty() || !path.split('/').all(scope_level_ok) {
                 return Err(SmError::value(format!(
                     "Invalid bias {repr}; scope path levels must match [A-Za-z0-9_.-]+"
@@ -115,7 +115,7 @@ fn parse_bias_items<I: IntoIterator<Item = (String, String)>>(
             }
             format!("{BIAS_SCOPE_PREFIX}{path}")
         } else {
-            let cleaned = py::str::lower(trimmed);
+            let cleaned = trimmed.to_lowercase();
             if !allowed.contains(&cleaned.as_str()) {
                 return Err(SmError::value(format!(
                     "Invalid bias {repr}; expected one of {}, or scope:<path>",
@@ -137,7 +137,7 @@ fn parse_bias_items<I: IntoIterator<Item = (String, String)>>(
 /// `parse_bias(values)` for a str: split on ",", strip, lower, dedupe in order; nothing left
 /// gives `DEFAULT_BIAS`.
 pub fn parse_bias(values: &str) -> Result<Vec<String>, SmError> {
-    parse_bias_items(values.split(',').map(|v| (v.to_string(), py::str::repr(v))))
+    parse_bias_items(values.split(',').map(|v| (v.to_string(), quote_str(v))))
 }
 
 /// `parse_bias(values)` for an iterable of str, or None (the default).
@@ -146,7 +146,7 @@ pub fn parse_bias_list(values: Option<&[String]>) -> Result<Vec<String>, SmError
         values
             .unwrap_or(&[])
             .iter()
-            .map(|v| (v.clone(), py::str::repr(v))),
+            .map(|v| (v.clone(), quote_str(v))),
     )
 }
 
@@ -160,7 +160,7 @@ const FTS_OPERATOR_WORDS: [&str; 4] = ["and", "or", "not", "near"];
 
 /// `is_hint_term(term)`: 2 or more characters, no FTS operator word.
 pub fn is_hint_term(term: &str) -> bool {
-    py::str::len(term) > 1 && !FTS_OPERATOR_WORDS.contains(&term)
+    term.chars().count() > 1 && !FTS_OPERATOR_WORDS.contains(&term)
 }
 
 /// `query_terms(query)`: folded query words in order, deduped.
@@ -183,7 +183,7 @@ pub fn strip_bool_words(query: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let ch = query[i..].chars().next().expect("i < bytes.len()");
-        if py::str::isspace(ch) {
+        if ch.is_whitespace() {
             i += ch.len_utf8();
             continue;
         }
@@ -200,7 +200,7 @@ pub fn strip_bool_words(query: &str) -> String {
         } else {
             while i < bytes.len() {
                 let c = query[i..].chars().next().expect("i < bytes.len()");
-                if py::str::isspace(c) {
+                if c.is_whitespace() {
                     break;
                 }
                 i += c.len_utf8();
@@ -222,7 +222,7 @@ fn haystack_words(item: &Item) -> Vec<String> {
 }
 
 fn simple_word_matches(qw: &str, haystack: &[&str]) -> bool {
-    if py::str::len(qw) >= 4 && qw.is_ascii() && py::str::all_chars(qw, py::str::isalpha) {
+    if qw.len() >= 4 && qw.is_ascii() && qw.bytes().all(|b| b.is_ascii_alphabetic()) {
         return haystack.iter().any(|hw| hw.starts_with(qw));
     }
     haystack.contains(&qw)
@@ -260,7 +260,7 @@ fn terms_held(item: &Item, terms: &[String]) -> Vec<String> {
 /// `_norm_ws(text)` = `re.sub(r"\s+", " ", text.strip())`: after strip every whitespace run is
 /// inside, so this is `" ".join(text.split())`.
 fn norm_ws(text: &str) -> String {
-    py::str::split(text).join(" ")
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Python `max(0.0, x)`: x only when it is greater, so nan gives 0.0.
@@ -352,7 +352,7 @@ pub fn score_candidates(
     let q_has_accents = has_accents(Some(query));
     let q_folded_phrase = word_runs(&fold(Some(query))).join(" ");
     let q_phrase_needle = format!(" {q_folded_phrase}");
-    let q_raw_phrase = py::str::lower(&q_clean);
+    let q_raw_phrase = q_clean.to_lowercase();
     let q_accented_words: Vec<&str> = word_runs(&q_raw_phrase)
         .into_iter()
         .filter(|w| *w != fold(Some(w)))
@@ -402,10 +402,11 @@ pub fn score_candidates(
             (hits, distinct.len())
         };
 
-        let raw_fields = py::str::lower(&norm_ws(&format!(
+        let raw_fields = norm_ws(&format!(
             "{} {} {} {}",
             item.refs, item.title, item.tags, item.body
-        )));
+        ))
+        .to_lowercase();
         let title_body_fold = format!(
             " {}",
             word_runs(&fold(Some(&format!("{} {}", item.title, item.body)))).join(" ")
@@ -414,7 +415,7 @@ pub fn score_candidates(
         let matches_all_accented_words = q_accented_words
             .iter()
             .all(|w| search_word_literal(w, &raw_fields));
-        let fold_phrase_hit = py::str::len(&q_folded_phrase) >= 2
+        let fold_phrase_hit = q_folded_phrase.chars().count() >= 2
             && title_body_fold.contains(&q_phrase_needle)
             && matches_all_accented_words;
 
@@ -476,7 +477,7 @@ pub fn score_candidates(
             phrase: fold_phrase_hit,
             accent: accent_hit,
             bias: bias_hits,
-            score: py::float::round_ndigits(score, 4)?,
+            score: round_ndigits(score, 4),
             ..Why::default()
         };
         let key = Key {
@@ -600,7 +601,7 @@ fn find_earliest_match_span(
     let mut tok_start: Option<(usize, usize)> = None;
     let mut char_idx = 0usize;
     for (byte_idx, c) in text.char_indices() {
-        if py::str::isspace(c) {
+        if c.is_whitespace() {
             if let Some((b_start, c_start)) = tok_start.take()
                 && check_tok(&text[b_start..byte_idx])
             {
@@ -623,18 +624,18 @@ fn snap_win_start(chars: &[char], win_start: usize, start_char: usize) -> usize 
     if win_start == 0 || win_start >= start_char {
         return win_start;
     }
-    if py::str::isspace(chars[win_start - 1]) && !py::str::isspace(chars[win_start]) {
+    if chars[win_start - 1].is_whitespace() && !chars[win_start].is_whitespace() {
         return win_start;
     }
     let limit = (win_start + 16).min(start_char);
     let mut i = win_start;
-    while i <= limit && !py::str::isspace(chars[i]) {
+    while i <= limit && !chars[i].is_whitespace() {
         i += 1;
     }
-    while i <= limit && py::str::isspace(chars[i]) {
+    while i <= limit && chars[i].is_whitespace() {
         i += 1;
     }
-    if i <= limit && !py::str::isspace(chars[i]) {
+    if i <= limit && !chars[i].is_whitespace() {
         i
     } else {
         win_start
@@ -644,24 +645,24 @@ fn snap_win_start(chars: &[char], win_start: usize, start_char: usize) -> usize 
 /// `text` when it fits in `cap` characters, else its first `cap - 3` characters, right-trimmed,
 /// plus `...`.
 pub fn clip(text: &str, cap: usize) -> String {
-    if py::str::len(text) <= cap {
+    if text.chars().count() <= cap {
         return text.to_string();
     }
     format!(
         "{}...",
-        py::str::rstrip(py::str::slice(text, None, Some(cap as isize - 3)))
+        char_slice(text, None, Some(cap as isize - 3)).trim_end()
     )
 }
 
 /// Build a snippet of at most `cap` characters, centering on the earliest matched term or ref
 /// when it falls past the prefix cut; short and front matches keep the prefix cut.
 pub fn match_snippet(text: &str, terms: &[String], ref_hits: &[String], cap: usize) -> String {
-    let total_chars = py::str::len(text);
+    let total_chars = text.chars().count();
     if total_chars <= cap {
         return text.to_string();
     }
     if cap <= 3 {
-        return py::str::slice(text, None, Some(cap as isize)).to_string();
+        return char_slice(text, None, Some(cap as isize)).to_string();
     }
     let prefix_cut = || clip(text, cap);
     if cap <= 6 {
@@ -702,12 +703,12 @@ pub fn match_snippet(text: &str, terms: &[String], ref_hits: &[String], cap: usi
     } else {
         win_start + inner_both
     };
-    let mut piece = py::str::slice(text, Some(win_start as isize), Some(win_end as isize));
+    let mut piece = char_slice(text, Some(win_start as isize), Some(win_end as isize));
     if win_start > 0 {
-        piece = py::str::lstrip(piece);
+        piece = piece.trim_start();
     }
     if win_end < total_chars {
-        piece = py::str::rstrip(piece);
+        piece = piece.trim_end();
     }
     let mut out = String::new();
     if win_start > 0 {
@@ -717,7 +718,7 @@ pub fn match_snippet(text: &str, terms: &[String], ref_hits: &[String], cap: usi
     if win_end < total_chars {
         out.push_str("...");
     }
-    assert!(py::str::len(&out) <= cap);
+    assert!(out.chars().count() <= cap);
     out
 }
 
@@ -1458,7 +1459,7 @@ mod tests {
         let early_long = format!("foo {}", "a".repeat(56));
         let out_early = match_snippet(&early_long, &s(&["aaaa"]), &[], 30);
         assert_eq!(out_early, format!("foo {}...", "a".repeat(23)));
-        assert_eq!(py::str::len(&out_early), 30);
+        assert_eq!(out_early.chars().count(), 30);
     }
 
     #[test]
@@ -1470,28 +1471,28 @@ mod tests {
         let text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar";
         let out = match_snippet(text, &s(&["juliet"]), &[], 36);
         assert_eq!(out, "...india juliet kilo lima mike no...");
-        assert_eq!(py::str::len(&out), 36);
+        assert_eq!(out.chars().count(), 36);
 
         // Long unbreakable token > 16 chars before match: does not snap past 16-char limit.
         let unbroken = format!("{} target {}", "z".repeat(40), "w".repeat(40));
         let out = match_snippet(&unbroken, &s(&["target"]), &[], 30);
         // inner_both = 24, lead = 8 -> win_start = 41 - 8 = 33; next word is at 41 (delta = 8 <= 16)
         assert_eq!(out, "...target wwwwwwwwwwwwwwwww...");
-        assert_eq!(py::str::len(&out), 30);
+        assert_eq!(out.chars().count(), 30);
 
         let far_unbroken = format!("{} target {}", "z".repeat(80), "w".repeat(40));
         // cap = 72 => inner_both = 66, lead = 22 => win_start = 81 - 22 = 59; next word is at 81 (delta 22 > 16), so no snap.
         let out_no_snap = match_snippet(&far_unbroken, &s(&["target"]), &[], 72);
         assert!(out_no_snap.starts_with("...zzzzzz"), "{out_no_snap}");
         assert!(out_no_snap.contains(" target "), "{out_no_snap}");
-        assert_eq!(py::str::len(&out_no_snap), 72);
+        assert_eq!(out_no_snap.chars().count(), 72);
 
         // Tail match drops trailing "..." and pulls win_start left to fill cap.
         let tail = format!("{} finalword", "x".repeat(60));
         // total = 70, cap = 30 => win_start pulled to 70 - 27 = 43, no space within 16 chars (space at 60, delta 17 > 16)
         let out_tail = match_snippet(&tail, &s(&["finalword"]), &[], 30);
         assert_eq!(out_tail, format!("...{} finalword", "x".repeat(17)));
-        assert_eq!(py::str::len(&out_tail), 30);
+        assert_eq!(out_tail.chars().count(), 30);
     }
 
     #[test]
@@ -1505,7 +1506,7 @@ mod tests {
         let out = match_snippet(&nfd, &s(&["cafe"]), &[], 48);
         assert!(out.starts_with("...") && out.ends_with("..."), "{out}");
         assert!(out.contains("cafe\u{0301} Đorđe"), "{out}");
-        assert!(py::str::len(&out) <= 48, "len={}", py::str::len(&out));
+        assert!(out.chars().count() <= 48, "len={}", out.chars().count());
 
         // Ref hits with wrapping punctuation and file:line suffix.
         let ref_text = format!(
@@ -1515,11 +1516,11 @@ mod tests {
         );
         let out_r5 = match_snippet(&ref_text, &[], &s(&["R5"]), 36);
         assert!(out_r5.contains("(R5),"), "{out_r5}");
-        assert!(py::str::len(&out_r5) <= 36);
+        assert!(out_r5.chars().count() <= 36);
 
         let out_path = match_snippet(&ref_text, &[], &s(&["src/a.py"]), 36);
         assert!(out_path.contains("src/a.py:42."), "{out_path}");
-        assert!(py::str::len(&out_path) <= 36);
+        assert!(out_path.chars().count() <= 36);
 
         // Short term "ab" requires whole-word match (must not match "abc" earlier); 4+ ASCII letter
         // term "deploy" matches prefix "deploying".

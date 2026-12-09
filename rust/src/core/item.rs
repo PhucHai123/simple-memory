@@ -8,10 +8,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::clock;
+use crate::core::text::quote_str;
 use crate::error::SmError;
-use crate::py::str::{ci_literal, repr, strip, translate};
-use crate::py::tables;
-use crate::py::value::days_in_month;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -39,7 +37,7 @@ pub fn new_item_id(ts_ms: Option<i128>) -> String {
 
 /// `compute_content_hash(body)`: sha256 hex of the stripped body.
 pub fn compute_content_hash(body: &str) -> String {
-    Sha256::digest(strip(body).as_bytes())
+    Sha256::digest(body.trim().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -75,58 +73,43 @@ pub fn now_iso() -> String {
 }
 
 static ISO_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&translate(
-        r"^(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?)(?:\s+.*)?(?:\n?\z)",
-    ))
+    Regex::new(
+        r"^([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?)(?:\s+.*)?(?:\n?\z)",
+    )
     .expect("ISO prefix pattern compiles")
 });
 static ISO_FULL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&translate(
-        r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?:\n?\z)",
-    ))
+    Regex::new(
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?(?:\n?\z)",
+    )
     .expect("ISO full pattern compiles")
 });
-// re.IGNORECASE as sre's case sets (py::str::ci_literal).
-static AS_OF_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&translate(&format!(r"^{}\s+", ci_literal("as_of"))))
-        .expect("as_of pattern compiles")
-});
-static DATE_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&translate(r"\A\d{4}-\d{2}-\d{2}\z")).expect("date pattern compiles")
-});
+static AS_OF_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^as_of\s+").expect("as_of pattern compiles"));
+static DATE_ONLY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z").expect("date pattern compiles"));
 
-/// The decimal value of a char `\d` matches: Nd chars come in runs of ten from 0, and the
-/// generated ranges are unions of whole runs.
-fn digit_value(c: char) -> Option<u32> {
-    let cp = c as u32;
-    tables::RE_DIGIT
-        .iter()
-        .find(|&&(a, b)| a <= cp && cp <= b)
-        .map(|&(a, _)| (cp - a) % 10)
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    }
 }
 
-/// `datetime.strptime(s, "%Y-%m-%d")` for an s that fullmatches `\d{4}-\d{2}-\d{2}`: `%Y` takes
-/// any four `\d` (Unicode) digits, `%m` only ASCII `1[0-2]|0[1-9]`, `%d` `3[01]|[12]\d|0[1-9]`.
+/// Parse an ASCII `YYYY-MM-DD` date in year `1..=9999`.
 fn strptime_date(s: &str) -> Option<NaiveDate> {
-    let c: Vec<char> = s.chars().collect();
-    let year = c[..4]
-        .iter()
-        .try_fold(0i32, |acc, &d| digit_value(d).map(|v| acc * 10 + v as i32))?;
-    let month = match (c[5], c[6]) {
-        ('1', m @ '0'..='2') => 10 + m.to_digit(10)?,
-        ('0', m @ '1'..='9') => m.to_digit(10)?,
-        _ => return None,
-    };
-    let day = match (c[8], c[9]) {
-        ('3', d @ '0'..='1') => 30 + d.to_digit(10)?,
-        (t @ '1'..='2', d) => t.to_digit(10)? * 10 + digit_value(d)?,
-        ('0', d @ '1'..='9') => d.to_digit(10)?,
-        _ => return None,
-    };
+    if !s.is_ascii() || s.len() != 10 {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
     if !(1..=9999).contains(&year) {
         return None;
     }
-    // from_ymd_opt rejects a day past the month's end.
     NaiveDate::from_ymd_opt(year, month, day)
 }
 
@@ -252,18 +235,18 @@ pub fn validate_as_of(
     allow_prefix: bool,
 ) -> Result<String, SmError> {
     let value = match value {
-        Some(v) if !strip(v).is_empty() => v,
+        Some(v) if !v.trim().is_empty() => v,
         _ => return Err(SmError::value("Invalid ISO 8601 timestamp: empty value")),
     };
     let invalid = || {
         SmError::value(format!(
             "Invalid ISO 8601 timestamp {}, for example 2026-11-21T09:30:00Z",
-            repr(value)
+            quote_str(value)
         ))
     };
-    let s0 = strip(value);
+    let s0 = value.trim();
     let replaced = AS_OF_WORD_RE.replace(s0, "");
-    let mut s: String = strip(&replaced).to_string();
+    let mut s: String = replaced.trim().to_string();
     if allow_prefix {
         let Some(m) = ISO_PREFIX_RE.captures(&s) else {
             return Err(invalid());
@@ -363,7 +346,7 @@ fn parse_relative_bound(raw: &str, stripped: &str, now_epoch: f64) -> Result<Opt
     else {
         return Err(SmError::value(format!(
             "Invalid relative date {}; expected <N><m|h|d|w> with N in 1..={MAX_RELATIVE_COUNT}",
-            repr(raw)
+            quote_str(raw)
         )));
     };
     Ok(Some(now_epoch - (n as f64) * unit_secs))
@@ -374,7 +357,7 @@ fn parse_date_bound_at(
     end_of_day: bool,
     now_epoch: f64,
 ) -> Result<(f64, bool), SmError> {
-    let s0 = strip(value);
+    let s0 = value.trim();
     if let Some(ep) = parse_relative_bound(value, s0, now_epoch)? {
         return Ok((ep, false));
     }
@@ -386,7 +369,7 @@ fn parse_date_bound_at(
         e
     })?;
     let replaced = AS_OF_WORD_RE.replace(s0, "");
-    let stripped = strip(&replaced);
+    let stripped = replaced.trim();
     if end_of_day && DATE_ONLY_RE.is_match(stripped) {
         let d = strptime_date(stripped).expect("validate_as_of already validated date-only input");
         if let Some(next_day) = d.succ_opt().filter(|n| n.year() <= 9999) {
@@ -607,18 +590,9 @@ mod tests {
 
     #[test]
     fn validate_as_of_python_quirks() {
-        // strptime takes Unicode digits in %Y and in %d's second place, fromisoformat takes 24:00,
-        // and astimezone with an explicit offset goes through UTC.
+        // fromisoformat takes 24:00, and astimezone with an explicit offset goes through UTC.
         let v =
             |s: &str, utc: bool| validate_as_of(Some(s), utc, false).map_err(|e| e.python_text());
-        assert_eq!(
-            v("２０２６-01-01", false).unwrap(),
-            naive_local_iso(2026, 1, 1, 0, 0, 0)
-        );
-        assert_eq!(
-            v("2026-01-1٥", false).unwrap(),
-            naive_local_iso(2026, 1, 15, 0, 0, 0)
-        );
         assert!(v("2026-1٣-01", false).is_err());
         assert!(v("2026-02-29", false).is_err());
         assert_eq!(
@@ -806,11 +780,6 @@ mod tests {
         assert_eq!(
             parse_date_bound("2026-06-15", true).unwrap(),
             (local_ep(2026, 6, 16, 0, 0, 0), true)
-        );
-        // Unicode digits handled identically to validate_as_of.
-        assert_eq!(
-            parse_date_bound("２０２６-01-01", true).unwrap(),
-            (local_ep(2026, 1, 2, 0, 0, 0), true)
         );
         // 9999-12-31 end_of_day stays in year 9999 at 23:59:59 local with exclusive=false.
         assert_eq!(

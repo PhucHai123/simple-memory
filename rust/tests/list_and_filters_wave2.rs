@@ -424,7 +424,7 @@ fn date_boundaries_cover_9999_unicode_digits_1970_pre1970_and_unparseable_as_of(
     assert_eq!(code, 0, "{err}");
     assert_eq!(json_item_ids(&parse_json(&out)), ["m_zero", "m_pre70"]);
 
-    // Full-width Unicode digits `２０２６-01-01` work identically for --since and --until.
+    // Standard ASCII ISO 8601 date matches `m_uni_in`, while non-ASCII full-width digits are rejected.
     let (code, out, err) = sm(
         &home,
         &[
@@ -432,15 +432,21 @@ fn date_boundaries_cover_9999_unicode_digits_1970_pre1970_and_unparseable_as_of(
             "--repo",
             "anvil",
             "--since",
-            "２０２６-01-01",
+            "2026-01-01",
             "--until",
-            "２０２６-01-01",
+            "2026-01-01",
             "--format",
             "json",
         ],
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(json_item_ids(&parse_json(&out)), ["m_uni_in"]);
+    let (bad_code, _, bad_err) = sm(
+        &home,
+        &["list", "--repo", "anvil", "--since", "２０２６-01-01"],
+    );
+    assert_eq!(bad_code, 1);
+    assert!(bad_err.contains("Invalid ISO 8601 timestamp"), "{bad_err}");
 
     // --until 9999-12-31 includes m_max_date (23:59:59 local) and still excludes m_bad (NULL epoch).
     let (code, out, err) = sm(

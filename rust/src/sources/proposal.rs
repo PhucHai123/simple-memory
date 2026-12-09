@@ -1,41 +1,50 @@
+use serde_json::{Map, Value};
+
 use crate::core::item::{Item, check_stored_as_of, new_item_id, validate_as_of};
+use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::path::{
+    expand_tilde, read_text_strict, resolve_path, rglob_suffix, sorted_pathbufs,
+};
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::{validate_kind, validate_tag};
+use crate::core::text::splitlines;
 use crate::error::{Base, SmError};
-use crate::py::json::loads;
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{splitlines, strip};
-use crate::py::value::{PyValue, type_name};
-use crate::sources::{dict_get, file_error, sorted_paths, truthy};
+use crate::sources::file_error;
 
-fn coerce_str_or_list(val: Option<&PyValue>) -> Result<String, SmError> {
+fn coerce_str_or_list(val: Option<&Value>) -> Result<String, SmError> {
     match val {
-        None | Some(PyValue::None) => Ok(String::new()),
-        Some(PyValue::Str(s)) => Ok(strip(s).to_string()),
-        Some(PyValue::List(items)) => Ok(items
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.trim().to_string()),
+        Some(Value::Array(items)) => Ok(items
             .iter()
-            .filter(|x| !matches!(x, PyValue::None) && !strip(&x.py_str()).is_empty())
-            .map(|x| strip(&x.py_str()).to_string())
+            .filter_map(|x| {
+                if x.is_null() {
+                    return None;
+                }
+                let s = json_py_str(x);
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
             .collect::<Vec<_>>()
             .join(" ")),
         Some(other) => Err(SmError::value(format!(
             "Expected string or list of strings, got {}",
-            type_name(other)
+            json_type_name(other)
         ))),
     }
 }
 
 /// `str(raw.get(key) or "").strip()`.
-fn field(raw: &[(PyValue, PyValue)], key: &str) -> String {
-    match dict_get(raw, key) {
-        Some(v) if truthy(v) => strip(&v.py_str()).to_string(),
+fn field(raw: &Map<String, Value>, key: &str) -> String {
+    match raw.get(key) {
+        Some(v) if json_truthy(v) => json_py_str(v).trim().to_string(),
         _ => String::new(),
     }
 }
 
 /// `parse_proposal_line(line)`.
 pub fn parse_proposal_line(line: &str) -> Result<Item, SmError> {
-    let PyValue::Dict(raw) = loads(line)? else {
+    let Value::Object(raw) = loads_lenient(line)? else {
         return Err(SmError::type_("Proposal line must be a JSON object"));
     };
 
@@ -54,12 +63,18 @@ pub fn parse_proposal_line(line: &str) -> Result<Item, SmError> {
     }
     let kind = validate_kind(Some(&kind_raw))?;
 
-    let sup_list: Vec<String> = match dict_get(&raw, "supersedes") {
-        None | Some(PyValue::None) => Vec::new(),
-        Some(PyValue::List(items)) => items
+    let sup_list: Vec<String> = match raw.get("supersedes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
             .iter()
-            .filter(|x| !matches!(x, PyValue::None) && !strip(&x.py_str()).is_empty())
-            .map(|x| strip(&x.py_str()).to_string())
+            .filter_map(|x| {
+                if x.is_null() {
+                    return None;
+                }
+                let s = json_py_str(x);
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
             .collect(),
         Some(_) => {
             return Err(SmError::value(
@@ -68,11 +83,11 @@ pub fn parse_proposal_line(line: &str) -> Result<Item, SmError> {
         }
     };
 
-    let refs_raw = coerce_str_or_list(dict_get(&raw, "refs"))?;
-    let tags_raw = coerce_str_or_list(dict_get(&raw, "tags"))?;
+    let refs_raw = coerce_str_or_list(raw.get("refs"))?;
+    let tags_raw = coerce_str_or_list(raw.get("tags"))?;
     let source = field(&raw, "source");
-    let as_of_raw = match dict_get(&raw, "as_of") {
-        Some(v) if truthy(v) => v.py_str(),
+    let as_of_raw = match raw.get("as_of") {
+        Some(v) if json_truthy(v) => json_py_str(v),
         _ => String::new(),
     };
     let as_of = validate_as_of(Some(&as_of_raw), false, false)?;
@@ -99,42 +114,40 @@ pub fn parse_proposal_line(line: &str) -> Result<Item, SmError> {
 
 /// `strip_code_fences(text)`.
 pub fn strip_code_fences(text: &str) -> String {
-    let cleaned = strip(text);
+    let cleaned = text.trim();
     if !cleaned.starts_with("```") {
         return cleaned.to_string();
     }
     let lines: Vec<&str> = splitlines(cleaned, false)
         .into_iter()
-        .filter(|ln| !strip(ln).starts_with("```"))
+        .filter(|ln| !ln.trim().starts_with("```"))
         .collect();
-    strip(&lines.join("\n")).to_string()
+    lines.join("\n").trim().to_string()
 }
 
 /// `load_proposals_with_rejects(path)`: the items, and the count of lines that raised: a line
 /// is one proposal, so its error (a bad JSON row, a field that cannot convert) rejects it alone.
 pub fn load_proposals_with_rejects(path: &str) -> Result<(Vec<Item>, usize), SmError> {
-    let p = PyPath::new(path).expanduser()?.resolve()?;
+    let p = resolve_path(&expand_tilde(path)?)?;
     let files = if p.is_file() {
         vec![p]
     } else if p.is_dir() {
-        sorted_paths(p.rglob("*.jsonl")?)
+        sorted_pathbufs(rglob_suffix(&p, ".jsonl")?)
     } else {
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
-            format!("Proposal path not found: {p}"),
+            format!("Proposal path not found: {}", p.display()),
         ));
     };
 
     let mut items = Vec::new();
     let mut rejected = 0;
     for f in &files {
-        let text = f
-            .read_text(Errors::Strict)
-            .map_err(|e| file_error(f.as_str(), e))?;
+        let text = read_text_strict(f).map_err(|e| file_error(&f.to_string_lossy(), e))?;
         let cleaned = strip_code_fences(&text);
         for raw_line in splitlines(&cleaned, false) {
-            let s = strip(raw_line);
+            let s = raw_line.trim();
             if s.is_empty() {
                 continue;
             }
@@ -150,11 +163,10 @@ pub fn load_proposals_with_rejects(path: &str) -> Result<(Vec<Item>, usize), SmE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::fs;
 
     fn row(over: &[(&str, &str)]) -> String {
-        let mut m: serde_json::Map<String, Value> = serde_json::from_str(
+        let mut m: Map<String, Value> = serde_json::from_str(
             r#"{"id": "custom_id_to_ignore", "repo": "anvil", "kind": "decision", "title": "Use FTS5 unicode61",
                 "body": "Use FTS5 unicode61 with CLI fold for R5.", "refs": ["D9"], "tags": ["fts5", "search"],
                 "tag": "verified", "evidence": "docs/fts_test.py", "as_of": "2026-10-25T10:00:00+00:00",

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::core::fold::fold;
-use crate::py;
+use crate::core::text::is_word;
 
 pub const COSINE_THRESHOLD: f64 = 0.8;
 pub const VETO_DF: usize = 10;
@@ -18,21 +18,21 @@ pub fn normalize_title(title: Option<&str>) -> String {
     let spaced: String = s
         .chars()
         .map(|c| {
-            if c == '_' || !(py::str::is_word(c) || py::str::isspace(c)) {
+            if c == '_' || !(is_word(c) || c.is_whitespace()) {
                 ' '
             } else {
                 c
             }
         })
         .collect();
-    py::str::split(&spaced).join(" ")
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `title_tokens(title)`.
 #[cfg(test)]
 pub fn title_tokens(title: Option<&str>) -> Vec<String> {
-    py::str::split(&normalize_title(title))
-        .into_iter()
+    normalize_title(title)
+        .split_whitespace()
         .map(String::from)
         .collect()
 }

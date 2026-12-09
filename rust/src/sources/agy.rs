@@ -8,16 +8,19 @@
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::path::Path;
 
+use serde_json::Value;
+
+use crate::core::json::loads_lenient;
+use crate::core::path::{file_name_str, read_text_strict};
+use crate::core::text::char_slice;
 use crate::error::SmError;
-use crate::py::path::{Errors, PyPath, decode_text};
-use crate::py::str::{slice, strip};
-use crate::py::value::PyValue;
+use crate::sources::TextLines;
 use crate::sources::transcript::{
-    COMMIT_LINE_RE, COMMIT_RE, Dialogue, MAX_MESSAGE_CHARS, SessionScan, TASK_ID_RE, add_unique,
-    contains, epoch_of, newest, puts_to_store, row_of,
+    Dialogue, MAX_MESSAGE_CHARS, SessionScan, add_unique, contains, epoch_of, find_commit_lines,
+    find_task_ids, has_commit_cmd, newest, puts_to_store, row_of,
 };
-use crate::sources::{TextLines, dict_get};
 
 /// The log of each conversation, below the brain folder (`[capture] agy_root`).
 pub const LOG_GLOB: &str = "*/.system_generated/logs/transcript.jsonl";
@@ -31,13 +34,18 @@ const WRITE_TOOLS: [&str; 4] = [
 ];
 
 /// The conversation id of a log path: the folder three levels up.
-pub fn conversation_id(log: &PyPath) -> String {
-    log.parent().parent().parent().name().to_string()
+pub fn conversation_id(log: &Path) -> String {
+    log.parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(file_name_str)
+        .unwrap_or("")
+        .to_string()
 }
 
-fn str_of(v: Option<&PyValue>) -> &str {
+fn str_of(v: Option<&Value>) -> &str {
     match v {
-        Some(PyValue::Str(s)) => s,
+        Some(Value::String(s)) => s,
         _ => "",
     }
 }
@@ -51,13 +59,13 @@ fn request_text(content: &str) -> &str {
             .split_once("<ADDITIONAL_METADATA>")
             .map_or(content, |(b, _)| b),
     };
-    strip(body)
+    body.trim()
 }
 
 /// A tool argument as the tool got it: the JSON-decoded str, else the raw str.
 fn arg_text(raw: &str) -> String {
-    match crate::py::json::loads(raw) {
-        Ok(PyValue::Str(s)) => s,
+    match loads_lenient(raw) {
+        Ok(Value::String(s)) => s,
         _ => raw.to_string(),
     }
 }
@@ -72,19 +80,24 @@ const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// The full output a cut `GENERIC` row names, read only from this conversation's
 /// `.system_generated/steps/` folder (after symlinks resolve) and only its first
 /// MAX_OUTPUT_BYTES; "" when the row is whole or the file is gone or outside.
-fn full_output(log: &PyPath, content: &str) -> String {
+fn full_output(log: &Path, content: &str) -> String {
     let Some((_, rest)) = content.split_once(CUT_OUTPUT) else {
         return String::new();
     };
     let named = rest.split(char::is_whitespace).next().unwrap_or("");
     let named = named.strip_suffix('.').unwrap_or(named);
-    let steps = format!("{}/", log.parent().parent().join("steps").as_str());
+    let steps_dir = log
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("steps"))
+        .unwrap_or_default();
+    let steps = format!("{}/", steps_dir.to_string_lossy());
     if !named.starts_with(&steps) || named.split('/').any(|part| part == "..") {
         return String::new();
     }
     let (Ok(real), Ok(real_steps)) = (
         std::fs::canonicalize(named),
-        std::fs::canonicalize(steps.trim_end_matches('/')),
+        std::fs::canonicalize(&steps_dir),
     ) else {
         return String::new();
     };
@@ -95,7 +108,9 @@ fn full_output(log: &PyPath, content: &str) -> String {
     let read =
         std::fs::File::open(&real).and_then(|f| f.take(MAX_OUTPUT_BYTES).read_to_end(&mut bytes));
     match read {
-        Ok(_) => decode_text(&bytes, Errors::Replace).unwrap_or_default(),
+        Ok(_) => String::from_utf8_lossy(&bytes)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n"),
         Err(_) => String::new(),
     }
 }
@@ -114,7 +129,7 @@ fn arg_path(text: &str) -> Option<&str> {
 /// Tool paths come from every row; with `after`, prompts, commits, ids, writes and the dialogue
 /// come only from rows later than it.
 pub fn scan_agy(
-    path: &PyPath,
+    path: &Path,
     dialogue_chars: i64,
     after: Option<f64>,
 ) -> Result<SessionScan, SmError> {
@@ -126,7 +141,7 @@ pub fn scan_agy(
     let mut dialogue = Dialogue::new(dialogue_chars.div_euclid(2));
     let mut puts: Vec<(String, f64)> = Vec::new();
     let mut commit_step = false;
-    let mut lines = TextLines::open(path)?;
+    let mut lines = TextLines::open_path(path)?;
     while let Some(raw) = lines.next_bytes()? {
         let prompt_row = contains(&raw, br#""type":"USER_INPUT""#);
         let step_row = contains(&raw, br#""type":"PLANNER_RESPONSE""#);
@@ -134,20 +149,20 @@ pub fn scan_agy(
         if !prompt_row && !step_row && !output_row {
             continue;
         }
-        let Some(PyValue::Dict(row)) = row_of(&raw)? else {
+        let Some(Value::Object(row)) = row_of(&raw)? else {
             continue;
         };
-        let ts = str_of(dict_get(&row, "created_at")).to_string();
+        let ts = str_of(row.get("created_at")).to_string();
         if !ts.is_empty() {
             scan.last_ts = ts;
         }
         let at = epoch_of(&scan.last_ts)?;
         let later = after.is_none_or(|t| at.is_some_and(|r| r > t));
-        let content = str_of(dict_get(&row, "content"));
-        let kind = str_of(dict_get(&row, "type"));
+        let content = str_of(row.get("content"));
+        let kind = str_of(row.get("type"));
         if kind == "USER_INPUT" {
             let prompt = request_text(content);
-            if !later || str_of(dict_get(&row, "source")) != "USER_EXPLICIT" || prompt.is_empty() {
+            if !later || str_of(row.get("source")) != "USER_EXPLICIT" || prompt.is_empty() {
                 continue;
             }
             scan.prompts += 1;
@@ -155,54 +170,55 @@ pub fn scan_agy(
             if scan.first_prompt.is_empty() {
                 scan.first_prompt = prompt.to_string();
             }
-            for m in TASK_ID_RE.finditer(prompt) {
-                add_unique(&mut scan.task_ids, m.as_str());
+            for id in find_task_ids(prompt) {
+                add_unique(&mut scan.task_ids, id);
             }
             dialogue.add(format!(
                 "Owner: {}",
-                slice(prompt, None, Some(MAX_MESSAGE_CHARS))
+                char_slice(prompt, None, Some(MAX_MESSAGE_CHARS))
             ));
         } else if kind == "GENERIC" {
             if !later {
                 continue;
             }
             let full = full_output(path, content);
-            let mut found = COMMIT_LINE_RE.finditer(content);
-            found.extend(COMMIT_LINE_RE.finditer(&full));
-            for m in found {
-                let sha = m.group(1).unwrap_or("");
+            let mut found = find_commit_lines(content);
+            found.extend(find_commit_lines(&full));
+            for (sha, subject) in found {
                 if scan.shas.iter().any(|s| s == sha) {
                     continue;
                 }
                 add_unique(&mut scan.shas, sha);
-                add_unique(&mut scan.commit_subjects, strip(m.group(2).unwrap_or("")));
+                add_unique(&mut scan.commit_subjects, subject.trim());
                 scan.commits += 1;
                 scan.commit_times.push(at.unwrap_or(0.0));
             }
         } else if kind == "PLANNER_RESPONSE" {
             commit_step = false;
-            let text = strip(content);
+            let text = content.trim();
             if later && !text.is_empty() {
-                for m in TASK_ID_RE.finditer(text) {
-                    add_unique(&mut scan.task_ids, m.as_str());
+                for id in find_task_ids(text) {
+                    add_unique(&mut scan.task_ids, id);
                 }
                 dialogue.add(format!(
                     "Agent: {}",
-                    slice(text, None, Some(MAX_MESSAGE_CHARS))
+                    char_slice(text, None, Some(MAX_MESSAGE_CHARS))
                 ));
             }
-            let calls = match dict_get(&row, "tool_calls") {
-                Some(PyValue::List(calls)) => calls.as_slice(),
+            let calls = match row.get("tool_calls") {
+                Some(Value::Array(calls)) => calls.as_slice(),
                 _ => &[],
             };
             for call in calls {
-                let PyValue::Dict(call) = call else { continue };
-                let name = str_of(dict_get(call, "name"));
-                let Some(PyValue::Dict(args)) = dict_get(call, "args") else {
+                let Value::Object(call) = call else { continue };
+                let name = str_of(call.get("name"));
+                let Some(Value::Object(args)) = call.get("args") else {
                     continue;
                 };
                 for (key, value) in args {
-                    let PyValue::Str(value) = value else { continue };
+                    let Value::String(value) = value else {
+                        continue;
+                    };
                     let text = arg_text(value);
                     if let Some(p) = arg_path(&text) {
                         scan.tool_paths.push(p.to_string());
@@ -210,11 +226,11 @@ pub fn scan_agy(
                             add_unique(&mut scan.files_written, p);
                         }
                     }
-                    if name != "run_command" || str_of(Some(key)) != "CommandLine" {
+                    if name != "run_command" || key != "CommandLine" {
                         continue;
                     }
                     // a cut command may hide its `git commit`; the output lines still decide
-                    let may_commit = COMMIT_RE.search(&text).is_some() || text.contains(CUT_ARG);
+                    let may_commit = has_commit_cmd(&text) || text.contains(CUT_ARG);
                     if later && may_commit && !text.contains("--dry-run") {
                         commit_step = true;
                     }
@@ -234,28 +250,28 @@ pub fn scan_agy(
 /// The conversation ids agy-dispatch started (the `session.id` in each ledger row's
 /// `task_dir`); empty when the ledger file is missing. A row that is not UTF-8 JSON, or whose
 /// folder or id file is gone or unreadable, names no id.
-pub fn dispatched_ids(ledger: &PyPath) -> Result<HashSet<String>, SmError> {
+pub fn dispatched_ids(ledger: &Path) -> Result<HashSet<String>, SmError> {
     let mut ids = HashSet::new();
     if !ledger.is_file() {
         return Ok(ids);
     }
-    let mut lines = TextLines::open(ledger)?;
+    let mut lines = TextLines::open_path(ledger)?;
     while let Some(raw) = lines.next_bytes()? {
         // a row that is not UTF-8 JSON names no id, like one that is not JSON
-        let Ok(Some(PyValue::Dict(row))) = row_of(&raw) else {
+        let Ok(Some(Value::Object(row))) = row_of(&raw) else {
             continue;
         };
-        let dir = str_of(dict_get(&row, "task_dir"));
+        let dir = str_of(row.get("task_dir"));
         if dir.is_empty() {
             continue;
         }
-        let id_file = PyPath::new(dir).join("session.id");
+        let id_file = Path::new(dir).join("session.id");
         // an id file that cannot be read as UTF-8 names no id
         if id_file.is_file()
-            && let Ok(text) = id_file.read_text(Errors::Strict)
-            && !strip(&text).is_empty()
+            && let Ok(text) = read_text_strict(&id_file)
+            && !text.trim().is_empty()
         {
-            ids.insert(strip(&text).to_string());
+            ids.insert(text.trim().to_string());
         }
     }
     Ok(ids)

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 
-use crate::py::str::repr;
+use crate::core::text::{quote_bytes, quote_str};
 
 /// The Python base class an `except` clause catches. `Other` holds classes outside the six
 /// builtins sm catches (OverflowError, TimeoutExpired, CalledProcessError, YAML errors); the CLI
@@ -76,8 +76,8 @@ pub fn repr_path(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     match std::str::from_utf8(bytes) {
-        Ok(s) => repr(s),
-        Err(_) => crate::py::str::repr_surrogateescape(bytes),
+        Ok(s) => quote_str(s),
+        Err(_) => quote_bytes(bytes),
     }
 }
 
@@ -107,7 +107,7 @@ impl SmError {
 
     /// `KeyError(key)`: `str()` of a KeyError is the repr of its key.
     pub fn key(key: &str) -> Self {
-        Self::new(Base::Key, "KeyError", repr(key))
+        Self::new(Base::Key, "KeyError", quote_str(key))
     }
 
     /// A KeyError for an item id the store does not hold: `item <id> not found`, plus a hint when

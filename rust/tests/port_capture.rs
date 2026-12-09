@@ -10,11 +10,9 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use simple_memory::config::load_config;
+use simple_memory::config::load_config_value;
 use simple_memory::core::item::{Item, epoch_to_as_of};
-use simple_memory::py::path::PyPath;
-use simple_memory::py::value::PyValue;
-use simple_memory::service::capture::{CaptureResult, capture_sessions, run};
+use simple_memory::service::capture::{CaptureResult, capture_sessions_val, run};
 use simple_memory::sources::transcript::{SessionScan, scan_transcript};
 use simple_memory::store::items::put_items_batch;
 
@@ -186,13 +184,13 @@ impl Env {
     }
 
     /// config.toml with the capture root and the stub, plus `capture_extra` lines under
-    /// `[capture]` and `other` sections; the cfg `load_config` gives.
-    fn cfg_with(&self, capture_extra: &str, other: &str) -> PyValue {
+    /// `[capture]` and `other` sections; the cfg `load_config_value` gives.
+    fn cfg_with(&self, capture_extra: &str, other: &str) -> toml::Value {
         self.write_config(capture_extra, other, Some(&self.stub.join("claude")));
-        load_config(Some(self.home_str())).unwrap()
+        load_config_value(Some(self.home_str())).unwrap()
     }
 
-    fn cfg(&self) -> PyValue {
+    fn cfg(&self) -> toml::Value {
         self.cfg_with("", "")
     }
 
@@ -213,8 +211,8 @@ impl Env {
         common::write(&self.home.join("config.toml"), &text);
     }
 
-    fn capture(&self, cfg: &PyValue, now: f64) -> CaptureResult {
-        capture_sessions(Some(self.home_str()), cfg, false, None, None, Some(now)).unwrap()
+    fn capture(&self, cfg: &toml::Value, now: f64) -> CaptureResult {
+        capture_sessions_val(Some(self.home_str()), cfg, false, None, None, Some(now)).unwrap()
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -320,7 +318,7 @@ fn sources(home: &Path) -> Vec<String> {
 
 fn scan(dir: &Path, rows: &[Value]) -> SessionScan {
     let path = write_rows(&dir.join("p").join(format!("{SID_A}.jsonl")), rows, NOW);
-    scan_transcript(&PyPath::new(path.to_str().unwrap()), 30000, None).unwrap()
+    scan_transcript(&path, 30000, None).unwrap()
 }
 
 // ---------------------------------------------------------------- scan_transcript
@@ -430,7 +428,7 @@ fn dialogue_keeps_start_and_end_within_the_cap() {
         &rows,
         NOW,
     );
-    let s = scan_transcript(&PyPath::new(path.to_str().unwrap()), 500, None).unwrap();
+    let s = scan_transcript(&path, 500, None).unwrap();
     let heads: Vec<String> = s
         .dialogue
         .iter()
@@ -837,7 +835,7 @@ fn transcript_older_than_since_days_is_not_counted() {
     let cfg = env.cfg();
     let res = env.capture(&cfg, NOW);
     assert_eq!(res.counts.values().sum::<i64>(), 0);
-    let wider = capture_sessions(
+    let wider = capture_sessions_val(
         Some(env.home_str()),
         &cfg,
         false,
@@ -871,7 +869,7 @@ fn second_run_writes_nothing_and_reads_no_transcript_bytes() {
         |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
     mode(&carded, 0);
     mode(&light, 0);
-    let second = capture_sessions(Some(env.home_str()), &cfg, false, None, None, Some(NOW));
+    let second = capture_sessions_val(Some(env.home_str()), &cfg, false, None, None, Some(NOW));
     mode(&carded, 0o644);
     mode(&light, 0o644);
     let second = second.unwrap();
@@ -1241,7 +1239,6 @@ fn catch_up_part_runs_claude_from_config_and_honors_max_per_run() {
     );
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
     env.write_config("max_per_run = 1\n", "", Some(&own));
-    let cfg = load_config(Some(env.home_str())).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1249,7 +1246,8 @@ fn catch_up_part_runs_claude_from_config_and_honors_max_per_run() {
     for (k, sid) in [SID_A, SID_B].iter().enumerate() {
         env.transcript(sid, &work_rows(&env.repo, 5), now - (2.0 + k as f64) * HOUR);
     }
-    let counts = run(&PyPath::new(env.home_str()), &cfg, false).unwrap();
+    let cfg = simple_memory::config::load_config_value(Some(env.home_str())).unwrap();
+    let counts = run(&env.home, &cfg, false).unwrap();
     assert_eq!(
         (counts["candidates"], counts["carded"], counts["plain"]),
         (1, 1, 0)
@@ -1277,7 +1275,8 @@ fn dry_run_counts_by_repo_and_writes_nothing() {
         env.transcript(sid, &work_rows(&env.repo, 5), NOW - (2.0 + k as f64) * HOUR);
     }
     let cfg = env.cfg_with("max_per_run = 1\n", "");
-    let res = capture_sessions(Some(env.home_str()), &cfg, true, None, None, Some(NOW)).unwrap();
+    let res =
+        capture_sessions_val(Some(env.home_str()), &cfg, true, None, None, Some(NOW)).unwrap();
     assert_eq!((n(&res, "candidates"), n(&res, "carded")), (3, 0));
     assert_eq!(
         res.by_repo
@@ -1301,9 +1300,9 @@ fn missing_transcript_root_raises() {
         env.tmp.join("nowhere").to_str().unwrap(),
     );
     common::write(&env.home.join("config.toml"), &text);
-    let cfg = load_config(Some(env.home_str())).unwrap();
+    let cfg = load_config_value(Some(env.home_str())).unwrap();
     let err =
-        capture_sessions(Some(env.home_str()), &cfg, false, None, None, Some(NOW)).unwrap_err();
+        capture_sessions_val(Some(env.home_str()), &cfg, false, None, None, Some(NOW)).unwrap_err();
     assert_eq!(err.class, "FileNotFoundError");
     assert!(err.msg.contains("nowhere"), "{}", err.msg);
 }
@@ -1427,7 +1426,7 @@ fn a_card_the_store_refuses_raises_and_keeps_the_session_open() {
     .unwrap();
     drop(conn);
     env.transcript(SID_A, &work_rows(&env.repo, 5), NOW - 2.0 * HOUR);
-    let err = capture_sessions(
+    let err = capture_sessions_val(
         Some(env.home_str()),
         &env.cfg(),
         false,
@@ -1449,7 +1448,7 @@ fn a_card_the_store_refuses_raises_and_keeps_the_session_open() {
 fn state_file_that_is_not_an_object_raises() {
     let env = Env::new();
     common::write(&env.home.join("capture-state.json"), "[]");
-    let err = capture_sessions(
+    let err = capture_sessions_val(
         Some(env.home_str()),
         &env.cfg(),
         false,
