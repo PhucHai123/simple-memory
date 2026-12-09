@@ -374,7 +374,7 @@ fn query_bias_with_an_unknown_value_exits_2_and_lists_the_values() {
     assert_eq!(o.code, 2);
     assert!(
         o.err.contains(
-            "argument --bias: Invalid bias 'newest'; expected one of recency, relevance, executed,"
+            "invalid value 'newest' for '--bias <bias>': Invalid bias 'newest'; expected one of recency, relevance, executed,"
         ),
         "{}",
         o.err
@@ -386,11 +386,8 @@ fn query_recent_was_removed_and_is_an_unrecognized_argument() {
     let c = Cli::new();
     let o = c.run(&["query", "kiwi", "--recent"]);
     assert_eq!(
-        (o.code, o.err.lines().last()),
-        (
-            2,
-            Some("sm query: error: unrecognized arguments: --recent; see sm query --help")
-        )
+        (o.code, o.err.lines().next()),
+        (2, Some("error: unexpected argument '--recent' found"))
     );
 }
 
@@ -1124,7 +1121,8 @@ fn query_bias_given_twice_still_rejects_an_unknown_value() {
     let o = c.run(&["query", "kiwi", "--bias", "executed", "--bias", "newest"]);
     assert_eq!(o.code, 2);
     assert!(
-        o.err.contains("argument --bias: Invalid bias 'newest'"),
+        o.err
+            .contains("invalid value 'newest' for '--bias <bias>': Invalid bias 'newest'"),
         "{}",
         o.err
     );

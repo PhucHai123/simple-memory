@@ -1045,7 +1045,7 @@ fn list_scopes_exact_repo_mutex_status_and_unknown_scope() {
     ] {
         let (code, _, err) = sm(&home, &bad_args);
         assert_eq!(code, 2, "expected exit 2 for {bad_args:?}, got {err}");
-        assert!(err.contains("not allowed with argument"), "{err}");
+        assert!(err.contains("cannot be used with"), "{err}");
     }
 
     // Status variants: superseded vs retired vs all vs --include-history.
@@ -1104,7 +1104,7 @@ fn list_scopes_exact_repo_mutex_status_and_unknown_scope() {
     // Status mutex: --status and --include-history cannot combine.
     let (code, _, err) = sm(&home, &["list", "--status", "active", "--include-history"]);
     assert_eq!(code, 2);
-    assert!(err.contains("not allowed with argument"), "{err}");
+    assert!(err.contains("cannot be used with"), "{err}");
 }
 
 #[test]

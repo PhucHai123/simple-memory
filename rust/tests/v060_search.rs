@@ -1080,27 +1080,21 @@ fn clearer_tag_and_bias_errors_list_valid_options() {
 #[test]
 fn a_dash_word_after_the_query_is_an_unknown_option_and_snake_subtokens_match() {
     let (_d, home) = scratch();
-    // 1. `-term` exclusions were removed in 0.7.0: an unquoted `-staging` is an unknown option.
+    // 1. `-term` exclusions were removed in 0.7.0: an unquoted `-staging` is an unknown option
+    //    (clap reads it as the short flags -s -t ... and names the first).
     let (code, out, err) = sm(&home, &["query", "connection", "pool", "-staging"]);
     assert_eq!(
-        (code, out.as_str(), err.lines().last()),
-        (
-            2,
-            "",
-            Some("sm query: error: unrecognized arguments: -staging; see sm query --help")
-        )
+        (code, out.as_str(), err.lines().next()),
+        (2, "", Some("error: unexpected argument '-s' found"))
     );
-    // Leading `-staging` with no query term fails with the required query error; single-letter
-    // `-z` fails as an unrecognized argument.
+    // Leading `-staging` with no query term and single-letter `-z` both fail as an unexpected
+    // argument (clap names `-s` before it checks for the missing query).
     let (code, _, err) = sm(&home, &["query", "--repo", "anvil", "-staging"]);
     assert_eq!(code, 2);
-    assert!(
-        err.contains("the following arguments are required: query"),
-        "{err}"
-    );
+    assert!(err.contains("unexpected argument '-s' found"), "{err}");
     let (code, _, err) = sm(&home, &["query", "connection", "-z", "--repo", "anvil"]);
     assert_eq!(code, 2);
-    assert!(err.contains("unrecognized arguments: -z"), "{err}");
+    assert!(err.contains("unexpected argument '-z' found"), "{err}");
 
     // 2. Bare query term matching inside a snake_case haystack token reports full terms match and no false missing.
     let (c4, _, e4) = sm(

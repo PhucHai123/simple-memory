@@ -80,12 +80,10 @@ fn version_flags_print_060() {
         let (code, out, err) = fx.sm(&[flag]);
         assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.7.0\n", ""));
     }
-    let (code, _, err) = fx.sm(&["-v=1"]);
-    assert_eq!(code, 2);
-    assert!(
-        err.contains("argument -v/--version: ignored explicit argument '1'"),
-        "{err}"
-    );
+    // clap reads `-v=1` as -v with a value the flag ignores: the version, exit 0 (argparse
+    // refused it with exit 2).
+    let (code, out, err) = fx.sm(&["-v=1"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.7.0\n", ""));
 }
 
 #[test]
@@ -122,7 +120,7 @@ fn query_unquoted_multi_word_and_in_repo_conflict() {
     let (code, _, err) = fx.sm(&["query", "cobalt", "--in", "acme", "--repo", "anvil"]);
     assert_eq!(code, 2);
     assert!(
-        err.contains("sm query: error: argument --repo: not allowed with argument --in"),
+        err.starts_with("error: the argument '--in <in>' cannot be used with '--repo <repo>'"),
         "{err}"
     );
 }
@@ -133,13 +131,8 @@ fn search_was_removed_and_is_an_invalid_command() {
     let (code, out, err) = fx.sm(&["search", "cobalt", "--repo", "anvil"]);
     assert_eq!((code, out.as_str()), (2, ""));
     assert_eq!(
-        err.lines().last(),
-        Some(
-            "sm: error: argument command: invalid choice: 'search' (choose from 'put', 'query', \
-             'show', 'related', 'supersede', 'retire', 'amend', 'list', 'import', 'export', \
-             'backup', 'hook', 'doctor', 'upkeep', 'stats', 'init', 'config', 'hooks', 'mcp', \
-             'update')"
-        ),
+        err.lines().next(),
+        Some("error: unrecognized subcommand 'search'"),
         "{err}"
     );
 }
@@ -335,7 +328,10 @@ fn show_format_json_emits_full_provenance_array_and_handles_missing() {
     // Invalid format exits 2.
     let (code, _, err) = fx.sm(&["show", &id1, "--format", "xml"]);
     assert_eq!(code, 2);
-    assert!(err.contains("invalid choice: 'xml'"), "{err}");
+    assert!(
+        err.starts_with("error: invalid value 'xml' for '--format <format>'"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -877,16 +873,16 @@ fn help_names_defaults_separators_stdin_and_what_apply_writes() {
     for (args, line) in [
         (
             &["hooks"][..],
-            "sm hooks: error: the following arguments are required: {print}\n",
+            "error: 'sm hooks' requires a subcommand but one was not provided",
         ),
         (
             &["hooks", "print"][..],
-            "sm hooks print: error: the following arguments are required: {claude-code,agy,mcp}\n",
+            "error: the following required arguments were not provided:",
         ),
     ] {
         let (code, _, err) = fx.sm(args);
         assert_eq!(code, 2);
-        assert!(err.ends_with(line), "{args:?}: {err}");
+        assert_eq!(err.lines().next(), Some(line), "{args:?}: {err}");
     }
 }
 
@@ -895,32 +891,29 @@ fn a_wrong_flag_on_a_subcommand_prints_that_subcommands_usage() {
     let fx = Fx::new();
     let (code, out, err) = fx.sm(&["amend", "m_X", "--text", "x"]);
     assert_eq!((code, out.as_str()), (2, ""));
-    let lines: Vec<&str> = err.lines().collect();
     assert!(
-        lines[0].starts_with("usage: sm amend [-h] [--repo REPO]"),
+        err.starts_with("error: unexpected argument '--text' found\n"),
         "{err}"
     );
-    assert_eq!(
-        lines[1..],
-        ["sm amend: error: unrecognized arguments: --text x; see sm amend --help"]
-    );
+    assert!(err.contains("\nUsage: sm amend <id>\n"), "{err}");
     let (code, _, err) = fx.sm(&["import", "tasklog", "p", "extra"]);
     assert_eq!(code, 2);
-    assert!(err.starts_with("usage: sm import tasklog [-h]"), "{err}");
     assert!(
-        err.ends_with(
-            "sm import tasklog: error: unrecognized arguments: extra; see sm import tasklog --help\n"
-        ),
+        err.starts_with("error: unexpected argument 'extra' found\n"),
+        "{err}"
+    );
+    assert!(
+        err.contains("\nUsage: sm import tasklog [OPTIONS] <path>\n"),
         "{err}"
     );
     // A flag before the command is the top-level parser's: its usage stays.
     let (code, _, err) = fx.sm(&["--zz", "list"]);
     assert_eq!(code, 2);
-    assert!(err.starts_with("usage: sm [-h] [-v]"), "{err}");
     assert!(
-        err.ends_with("sm: error: unrecognized arguments: --zz\n"),
+        err.starts_with("error: unexpected argument '--zz' found\n"),
         "{err}"
     );
+    assert!(err.contains("\nUsage: sm <COMMAND>\n"), "{err}");
 }
 
 #[test]

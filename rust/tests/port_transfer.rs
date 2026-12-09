@@ -128,7 +128,10 @@ fn cli_export_repo_and_all_are_exclusive() {
     let (_d, tmp) = tmpdir();
     let (code, out, err) = sm(&tmp.join("h"), &["export", "--repo", "a", "--all"]);
     assert_eq!((code, out.as_str()), (2, ""));
-    assert!(err.contains("not allowed with argument"), "{err}");
+    assert!(
+        err.contains("the argument '--repo <repo>' cannot be used with '--all'"),
+        "{err}"
+    );
 }
 
 #[test]

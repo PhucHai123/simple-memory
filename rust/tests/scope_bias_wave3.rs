@@ -232,16 +232,19 @@ fn parse_bias_handles_scope_case_validation_utf8_and_surrogate_boundaries() {
     assert!(!is_pure_relevance(&["recency"]));
     assert!(!is_pure_relevance::<&str>(&[]));
 
-    // CLI raw non-UTF-8 argv bytes around the 6-byte prefix boundary: zero panic!
+    // CLI raw non-UTF-8 argv bytes around the 6-byte prefix boundary: zero panic! clap shows a
+    // byte that is not UTF-8 as U+FFFD.
     let (_d, home) = scratch();
     for (raw_bias, want_fragment) in [
         (
             b"scope\xff".as_slice(),
-            format!("argument --bias: Invalid bias 'scope\\udcff'; {EXPECTED_TAIL}"),
+            format!(
+                "invalid value 'scope\u{fffd}' for '--bias <bias>': Invalid bias 'scope\u{fffd}'; {EXPECTED_TAIL}"
+            ),
         ),
         (
             b"scope:\xff".as_slice(),
-            "argument --bias: Invalid bias 'scope:\\udcff'; scope path levels must match [A-Za-z0-9_.-]+"
+            "invalid value 'scope:\u{fffd}' for '--bias <bias>': Invalid bias 'scope:\u{fffd}'; scope path levels must match [A-Za-z0-9_.-]+"
                 .to_string(),
         ),
     ] {
