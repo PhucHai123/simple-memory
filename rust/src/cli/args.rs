@@ -23,6 +23,7 @@ pub struct CliInt {
 }
 
 impl CliInt {
+    #[cfg(test)]
     pub fn from_i64(n: i64) -> CliInt {
         CliInt {
             text: n.to_string(),
