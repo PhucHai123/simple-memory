@@ -118,14 +118,22 @@ struct OpenNode {
     key_next: Option<bool>,
 }
 
-/// Per-document limits, checked on each parser event before the loader sees it: nesting depth,
-/// value depth through aliases, total alias copies, and an alias inside the node of its own
-/// anchor, which saphyr would load as null.
+/// Limits checked on each parser event before the loader sees it: one document only, nesting
+/// depth, value depth through aliases, total alias copies, and an alias inside the node of its
+/// own anchor, which saphyr would load as null.
 #[derive(Default)]
 struct YamlGuard {
     open: Vec<OpenNode>,
     anchors: std::collections::HashMap<usize, (usize, usize, usize)>,
     copies: usize,
+    /// A document has started. The loader builds each document in full, and the alias budget is
+    /// per document, so a second document is refused at its start, before it is built.
+    in_document: bool,
+}
+
+/// `at line L, column C` for a parser position, as the YAML 1.1 loader wrote it.
+fn at(mark: saphyr_parser::Marker) -> String {
+    format!("at line {}, column {}", mark.line(), mark.col() + 1)
 }
 
 impl YamlGuard {
@@ -192,7 +200,15 @@ impl YamlGuard {
                 }
                 self.close(0, size, cost, height);
             }
-            Event::DocumentStart(_) => *self = Self::default(),
+            Event::DocumentStart(_) => {
+                if self.in_document {
+                    return Err(format!(
+                        "expected a single document in the stream but found another document {}",
+                        at(span.start)
+                    ));
+                }
+                self.in_document = true;
+            }
             _ => {}
         }
         Ok(())
@@ -218,11 +234,8 @@ pub(crate) fn load_yaml_single(text: &str) -> Result<YamlOwned, String> {
     if let Some(e) = loader.error() {
         return Err(e.to_string());
     }
-    let mut docs = loader.into_documents();
-    if docs.len() > 1 {
-        return Err("expected a single document in the stream".into());
-    }
-    Ok(match docs.pop() {
+    // YamlGuard refuses a second document at its start, so there is at most one.
+    Ok(match loader.into_documents().pop() {
         Some(YamlOwned::BadValue) | None => YamlOwned::Value(ScalarOwned::Null),
         Some(doc) => resolve_yaml_node(doc),
     })
@@ -948,6 +961,43 @@ mod tests {
             "H:\n- fixed X (tests: 14 passed)\n- tests: 14\n- blocked on:\n- {'k': ['v']}\n\
              - {None: 'v'}\n- {'a': '1', 'b': '2'}",
             "a list item that is a one-key mapping of two scalars reads as its line"
+        );
+    }
+
+    #[test]
+    fn a_second_document_is_refused_at_its_start() {
+        let e = load_yaml_single("id: a\n---\nid: b\n").unwrap_err();
+        assert_eq!(
+            e,
+            "expected a single document in the stream but found another document at line 2, column 1"
+        );
+        let e = load_yaml_single("id: a\n...\n- &m [x, x]\n- *m\n").unwrap_err();
+        assert_eq!(
+            e,
+            "expected a single document in the stream but found another document at line 3, column 1",
+            "a bare document after `...` is a second document too"
+        );
+        // the guard stops at the second start event, before the loader sees anything of it
+        let mut guard = YamlGuard::default();
+        let mut refused_at = None;
+        for (i, next) in
+            Parser::new(BufferedInput::new("a: 1\n---\n- &m [x]\n- *m\n".chars())).enumerate()
+        {
+            let (ev, span) = next.unwrap();
+            if guard.check(&ev, span).is_err() {
+                refused_at = Some((i, ev));
+                break;
+            }
+        }
+        assert_eq!(
+            refused_at,
+            Some((7, saphyr_parser::Event::DocumentStart(true))),
+            "StreamStart, DocumentStart, MappingStart, a, 1, MappingEnd, DocumentEnd, then the second start"
+        );
+        assert_eq!(
+            load_yaml_single("id: a\n...\n").unwrap(),
+            load_yaml_single("id: a\n").unwrap(),
+            "an end marker with no document after it is one document"
         );
     }
 

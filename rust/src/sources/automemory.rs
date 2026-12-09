@@ -592,6 +592,22 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_with_a_second_document_reads_known_lines() {
+        let d = tmp();
+        let mf = parse_memory_file(&write(
+            d.path(),
+            "p/memory/two.md",
+            "---\nname: two\ndescription: Two docs\n...\n- &m [x]\n- *m\n---\nT\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            (mf.yaml_error, mf.name.as_str(), mf.title.as_str()),
+            (true, "two", "Two docs"),
+            "the YAML loader refuses the second document, so the known keys are read line by line"
+        );
+    }
+
+    #[test]
     fn parse_horizontal_rule_without_frontmatter_keeps_whole_text() {
         let d = tmp();
         let mf = parse_memory_file(&write(
