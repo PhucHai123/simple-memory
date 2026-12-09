@@ -20,38 +20,6 @@ pub const USAGE_LOG: &str = "usage.log";
 pub const LOG_MAX_BYTES: u64 = 5_000_000;
 pub const LOG_KEEP_ROWS: usize = 5_000;
 
-fn py_to_json(v: &PyValue) -> Result<Value, SmError> {
-    Ok(match v {
-        PyValue::None => Value::Null,
-        PyValue::Bool(b) => Value::Bool(*b),
-        PyValue::Int(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                json!(i)
-            } else if let Ok(u) = s.parse::<u64>() {
-                json!(u)
-            } else {
-                Value::String(s.clone())
-            }
-        }
-        PyValue::Float(x) => serde_json::Number::from_f64(*x).map_or(Value::Null, Value::Number),
-        PyValue::Str(s) => Value::String(s.clone()),
-        PyValue::List(items) | PyValue::Tuple(items) | PyValue::Set(items) => Value::Array(
-            items
-                .iter()
-                .map(py_to_json)
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        PyValue::Dict(pairs) => {
-            let mut m = Map::new();
-            for (k, val) in pairs {
-                m.insert(k.try_py_str()?, py_to_json(val)?);
-            }
-            Value::Object(m)
-        }
-        other => Value::String(other.try_py_str()?),
-    })
-}
-
 /// The row `log_usage_json` appends, without its newline.
 pub fn usage_row_json(
     cmd: &str,
@@ -76,16 +44,7 @@ pub fn usage_row_json(
     dumps_spaced(&row)
 }
 
-/// Append one row (native `serde_json::Value` flags). An OSError is dropped, because a usage row
-/// must never fail the command; a UnicodeEncodeError (a stand-in byte) propagates after opening.
-pub fn log_usage_json(
-    cmd: &str,
-    ids: &[String],
-    repo: Option<&str>,
-    flags: Option<&Value>,
-    home: Option<&str>,
-) -> Result<(), SmError> {
-    let line = usage_row_json(cmd, ids, repo, flags) + "\n";
+fn append_usage_line(line: String, home: Option<&str>) -> Result<(), SmError> {
     let log = home_dir_for(home)?.join(USAGE_LOG);
     let mut fh = match std::fs::OpenOptions::new()
         .append(true)
@@ -109,6 +68,19 @@ pub fn log_usage_json(
     }
 }
 
+/// Append one row (native `serde_json::Value` flags). An OSError is dropped, because a usage row
+/// must never fail the command; a UnicodeEncodeError (a stand-in byte) propagates after opening.
+pub fn log_usage_json(
+    cmd: &str,
+    ids: &[String],
+    repo: Option<&str>,
+    flags: Option<&Value>,
+    home: Option<&str>,
+) -> Result<(), SmError> {
+    let line = usage_row_json(cmd, ids, repo, flags) + "\n";
+    append_usage_line(line, home)
+}
+
 /// Stream C boundary wrapper accepting `Option<&PyValue>` for `flags`.
 pub fn log_usage(
     cmd: &str,
@@ -117,8 +89,21 @@ pub fn log_usage(
     flags: Option<&PyValue>,
     home: Option<&str>,
 ) -> Result<(), SmError> {
-    let flags_json = flags.map(py_to_json).transpose()?;
-    log_usage_json(cmd, ids, repo, flags_json.as_ref(), home)
+    let ts = crate::clock::now_utc()
+        .format("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string();
+    let flags_str = match flags {
+        None | Some(PyValue::None) => "{}".to_string(),
+        Some(f) => crate::py::json::dumps(f, &crate::py::json::Opts::unicode())?,
+    };
+    let head = dumps_spaced(&json!({
+        "ts": ts,
+        "cmd": cmd,
+        "ids": ids,
+        "repo": repo,
+    }));
+    let line = format!("{}, \"flags\": {flags_str}}}\n", &head[..head.len() - 1]);
+    append_usage_line(line, home)
 }
 
 /// Rewrite the log with its newest `keep` rows (Python's `[-keep:]`, so 0 keeps them all) through

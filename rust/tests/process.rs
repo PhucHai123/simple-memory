@@ -5,8 +5,9 @@
 use std::time::Instant;
 
 use simple_memory::error::SmError;
-use simple_memory::py::value::PyValue;
-use simple_memory::service::capture::{Run, called_process_error, capture_sessions, run_process};
+use simple_memory::service::capture::{
+    Run, called_process_error, capture_sessions_val, run_process,
+};
 
 const SCRATCH: &str = "/tmp/sm-parity-f6";
 
@@ -485,17 +486,13 @@ fn a_malformed_prompt_hook_does_not_raise_before_a_claude_call() {
         format!("[capture]\nroot = \"{root}\"\nagy_root = \"\"\n"),
     )
     .unwrap();
-    let mut cfg = simple_memory::config::load_config(Some(&home)).unwrap();
-    let PyValue::Dict(sections) = &mut cfg else {
-        panic!("config is a dict")
+    let mut cfg = simple_memory::config::load_config_value(Some(&home)).unwrap();
+    let toml::Value::Table(sections) = &mut cfg else {
+        panic!("config is a table")
     };
-    let slot = sections
-        .iter_mut()
-        .find(|(k, _)| *k == PyValue::Str("prompt_hook".into()))
-        .unwrap();
-    slot.1 = PyValue::Int("5".into());
+    sections.insert("prompt_hook".into(), toml::Value::Integer(5));
     for dry_run in [true, false] {
-        let got = capture_sessions(Some(&home), &cfg, dry_run, None, None, None).unwrap();
+        let got = capture_sessions_val(Some(&home), &cfg, dry_run, None, None, None).unwrap();
         assert_eq!(got.counts["candidates"], 0, "dry_run={dry_run}");
     }
 }

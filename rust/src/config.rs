@@ -259,11 +259,6 @@ pub(crate) fn py_to_toml(v: &PyValue) -> Result<toml::Value, SmError> {
     }
 }
 
-/// `DEFAULTS`: every key `load_config` knows, with its default, in canonical order.
-pub fn defaults() -> PyValue {
-    toml_to_py(&defaults_value())
-}
-
 /// `NOTES`: the one-line note `config_toml(commented=True)` writes above a section or key.
 pub const NOTES: &[(&str, &str)] = &[
     (
@@ -345,8 +340,8 @@ fn note(key: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------- TOML
 
 fn toml_decode_error(text: &str, err: &toml::de::Error, path: Option<&Path>) -> SmError {
-    let what = err.message();
-    let at = match err.span() {
+    let raw_what = err.message();
+    let (at, line_no) = match err.span() {
         Some(span) if span.start < text.len() => {
             let prefix = &text[..span.start];
             let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -354,9 +349,22 @@ fn toml_decode_error(text: &str, err: &toml::de::Error, path: Option<&Path>) -> 
                 Some(nl) => prefix[nl + 1..].chars().count() + 1,
                 None => prefix.chars().count() + 1,
             };
-            format!("line {line}, column {col}")
+            (format!("line {line}, column {col}"), Some(line))
         }
-        _ => "the end of the file".to_string(),
+        _ => ("the end of the file".to_string(), None),
+    };
+    let dup_header = (raw_what == "duplicate key")
+        .then(|| line_no.and_then(|ln| text.lines().nth(ln - 1)))
+        .flatten()
+        .map(str::trim)
+        .and_then(|t| t.strip_prefix('['))
+        .filter(|r| !r.starts_with('['))
+        .and_then(|r| r.find(']').map(|end| r[..end].trim()));
+    let what = match dup_header {
+        Some(h) if !h.is_empty() => {
+            format!("[{h}] is declared twice; keep one header and put the keys under it")
+        }
+        _ => raw_what.to_string(),
     };
     let msg = match path {
         Some(p) => format!(
@@ -373,10 +381,6 @@ pub fn toml_loads_value(text: &str) -> Result<toml::Value, SmError> {
     toml::from_str::<toml::Table>(text)
         .map(toml::Value::Table)
         .map_err(|e| toml_decode_error(text, &e, None))
-}
-
-pub fn toml_loads(text: &str) -> Result<PyValue, SmError> {
-    toml_loads_value(text).map(|v| toml_to_py(&v))
 }
 
 /// The path of a home's config.toml and the tables it holds, or None when there is no file. A file
@@ -694,11 +698,6 @@ pub fn scopes_val(cfg: &toml::Value) -> Result<Scopes, SmError> {
     Ok(out)
 }
 
-/// `[scopes]` of a loaded config; a bad path or value is a ValueError naming the path.
-pub fn scopes(cfg: &PyValue) -> Result<Scopes, SmError> {
-    scopes_val(&py_to_toml(cfg)?)
-}
-
 /// The matchers of each path and of every path below it, deduplicated in first-seen order; an
 /// unknown path is an `UNKNOWN_SCOPE` error that lists the known ones, or with no scopes, names
 /// the config.toml and the line to add (`sm init` writes an empty `[scopes]` header, and a second
@@ -753,11 +752,6 @@ pub fn aliases_val(cfg: &toml::Value) -> Aliases {
     }
 }
 
-/// `repo_aliases` of a loaded config: its str-to-str pairs.
-pub fn aliases(cfg: &PyValue) -> Aliases {
-    py_to_toml(cfg).map(|v| aliases_val(&v)).unwrap_or_default()
-}
-
 /// Native `cfg["repos"]["roots"]` reader on `toml::Value`.
 pub fn roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     let repos = cfg.get("repos").ok_or_else(|| SmError::key("repos"))?;
@@ -784,18 +778,9 @@ pub fn roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     }
 }
 
-pub fn roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
-    roots_val(&py_to_toml(cfg)?)
-}
-
 /// Native `repo_roots_val(cfg)`.
 pub fn repo_roots_val(cfg: &toml::Value) -> Result<RepoRoots, SmError> {
     RepoRoots::scan(&roots_val(cfg)?)
-}
-
-/// `repo_roots(cfg)`.
-pub fn repo_roots(cfg: &PyValue) -> Result<RepoRoots, SmError> {
-    RepoRoots::scan(&roots(cfg)?)
 }
 
 /// `project_dir_repo(name, repo_aliases, roots)`: the repo a Claude Code project folder name (or
@@ -1183,8 +1168,8 @@ mod tests {
             format!("[repos]\nroots = [\"{}\"]\n[repo_aliases]\n\"proj-wt\" = \"proj\"\n[keyword_aliases]\n\"k8s\" = \"kubernetes\"\n", code.display()),
         )
         .unwrap();
-        let cfg = load_config(Some(home)).unwrap();
-        let (al, rs) = (aliases(&cfg), roots(&cfg).unwrap());
+        let cfg = load_config_value(Some(home)).unwrap();
+        let (al, rs) = (aliases_val(&cfg), roots_val(&cfg).unwrap());
         assert_eq!(al.get("proj-wt").map(String::as_str), Some("proj"));
         let k = key_of(&code);
         let pad = h
@@ -1526,8 +1511,8 @@ mod tests {
         let h = home_with(
             "[scopes]\nacme = [\"repo:ops\", \"GLX\"]\n\"acme/globex\" = [\"GLX\", \"repo:web\", \"GLX\"]\n\"acme/globex/web\" = [\"repo:web\", \"WEB\"]\n",
         );
-        let cfg = load_config(h.path().to_str()).unwrap();
-        let sc = scopes(&cfg).unwrap();
+        let cfg = load_config_value(h.path().to_str()).unwrap();
+        let sc = scopes_val(&cfg).unwrap();
         assert_eq!(
             scope_matchers(&sc, &["acme", "acme/globex"]).unwrap(),
             vec!["repo:ops", "GLX", "repo:web", "WEB"]

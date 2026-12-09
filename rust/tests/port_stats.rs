@@ -8,7 +8,6 @@ use chrono::{DateTime, Duration, Utc};
 use common::{open, put, scratch, sm};
 use serde_json::{Value, json};
 use simple_memory::core::item::{Item, epoch_to_as_of, parse_as_of_epoch};
-use simple_memory::py::json::{Opts, dumps};
 use simple_memory::service::stats::run_stats;
 use simple_memory::store::items::put_item;
 
@@ -80,8 +79,7 @@ fn write_rows(path: &Path, rows: &[String]) {
 
 /// `run_stats(days=..., now=...)` as the dict Python returns, read back as JSON.
 fn stats_at(home: &Path, days: f64, now: Option<f64>) -> Value {
-    let st = run_stats(days, home.to_str(), now).unwrap();
-    serde_json::from_str(&dumps(&st.value(), &Opts::unicode()).unwrap()).unwrap()
+    run_stats(days, home.to_str(), now).unwrap().json_value()
 }
 
 fn stats(home: &Path) -> Value {

@@ -1457,7 +1457,7 @@ fn a_line_nested_past_the_depth_limit_is_a_parse_error_and_the_server_keeps_runn
         ]
     );
     assert!(
-        err.contains("sm mcp: parse error: maximum nesting depth (10000) exceeded"),
+        err.contains("sm mcp: parse error: recursion limit exceeded"),
         "{err}"
     );
 }
@@ -2043,9 +2043,9 @@ fn memory_amend_and_memory_retire_round_trip_and_validate_guards() {
     }));
 }
 
-/// A request line holding the escape \udcff (a lone low surrogate, which UTF-8 cannot write) gets
-/// one error reply, the next request is answered and the server exits 0 at end of input.
-fn a_lone_surrogate_in_a_request_gets_an_error_reply(line: &'static [u8], reply_id: Value) {
+/// A request line holding the escape \udcff (a lone low surrogate, invalid RFC 8259 JSON) gets
+/// one Parse error reply, the next request is answered and the server exits 0 at end of input.
+fn a_lone_surrogate_in_a_request_gets_an_error_reply(line: &'static [u8]) {
     let fx = Fx::new();
     let repo = fx.repo_dir();
     let (out, err) = fx.converse(vec![ping(1).into(), Line::Raw(line), ping(3).into()], &repo);
@@ -2053,12 +2053,12 @@ fn a_lone_surrogate_in_a_request_gets_an_error_reply(line: &'static [u8], reply_
         out,
         vec![
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
-            json!({"jsonrpc": "2.0", "id": reply_id, "error": {"code": -32600, "message": "Invalid Request"}}),
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}),
             json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
         ]
     );
     assert!(
-        err.contains("sm mcp: reply error: 'utf-8' codec can't encode character '\\udcff'"),
+        err.contains("sm mcp: parse error:") && err.contains("surrogate"),
         "{err}"
     );
 }
@@ -2067,7 +2067,6 @@ fn a_lone_surrogate_in_a_request_gets_an_error_reply(line: &'static [u8], reply_
 fn a_lone_surrogate_in_the_id_gets_an_error_reply_with_a_null_id() {
     a_lone_surrogate_in_a_request_gets_an_error_reply(
         b"{\"jsonrpc\":\"2.0\",\"id\":\"x\\udcff\",\"method\":\"ping\"}\n",
-        Value::Null,
     );
 }
 
@@ -2075,7 +2074,6 @@ fn a_lone_surrogate_in_the_id_gets_an_error_reply_with_a_null_id() {
 fn a_lone_surrogate_in_the_method_gets_an_error_reply_with_the_id() {
     a_lone_surrogate_in_a_request_gets_an_error_reply(
         b"{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"x\\udcff\"}\n",
-        json!("m1"),
     );
 }
 
@@ -2083,7 +2081,6 @@ fn a_lone_surrogate_in_the_method_gets_an_error_reply_with_the_id() {
 fn a_lone_surrogate_in_the_tool_name_gets_an_error_reply_with_the_id() {
     a_lone_surrogate_in_a_request_gets_an_error_reply(
         b"{\"jsonrpc\":\"2.0\",\"id\":\"t1\",\"method\":\"tools/call\",\"params\":{\"name\":\"x\\udcff\"}}\n",
-        json!("t1"),
     );
 }
 
@@ -2091,7 +2088,6 @@ fn a_lone_surrogate_in_the_tool_name_gets_an_error_reply_with_the_id() {
 fn a_lone_surrogate_in_the_meta_version_gets_an_error_reply_with_the_id() {
     a_lone_surrogate_in_a_request_gets_an_error_reply(
         b"{\"jsonrpc\":\"2.0\",\"id\":\"v1\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"\\udcff\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}\n",
-        json!("v1"),
     );
 }
 
@@ -2111,7 +2107,7 @@ fn a_put_whose_id_cannot_be_written_back_is_refused_before_it_runs() {
     );
     assert_eq!(
         out[1],
-        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid Request"}})
+        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}})
     );
     // the query answers with no hit: the put never ran
     assert_eq!(payload(&out[2])["results"], json!([]));
@@ -2120,7 +2116,7 @@ fn a_put_whose_id_cannot_be_written_back_is_refused_before_it_runs() {
         (4, &json!({"jsonrpc": "2.0", "id": 4, "result": {}}))
     );
     assert!(
-        err.contains("sm mcp: reply error: 'utf-8' codec can't encode character '\\udcff'"),
+        err.contains("sm mcp: parse error:") && err.contains("surrogate"),
         "{err}"
     );
 }

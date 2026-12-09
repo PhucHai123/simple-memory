@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{busy_reference, column, git, hold_catchup_lock, open, sm, write};
-use serde_json::{Value, json};
-use simple_memory::config::load_config;
-use simple_memory::py::json::{Opts, dumps};
+use serde_json::json;
+use simple_memory::config::load_config_value;
 use simple_memory::service::doctor::{AutomemoryLag, ImportLag, run_doctor};
 use simple_memory::service::import_::{AutomemoryResult, run_automemory_import};
 use simple_memory::service::put::{PutArgs, run_put};
@@ -492,12 +491,7 @@ fn sync_missing_root_is_an_error() {
 fn config_merges_automemory_and_backup_sections() {
     let d = tempfile::tempdir().unwrap();
     let h = d.path().to_str().unwrap();
-    let cfg = |h| {
-        serde_json::from_str::<Value>(
-            &dumps(&load_config(Some(h)).unwrap(), &Opts::unicode()).unwrap(),
-        )
-        .unwrap()
-    };
+    let cfg = |h| serde_json::to_value(load_config_value(Some(h)).unwrap()).unwrap();
     assert_eq!(cfg(h)["backup"], json!({"interval_hours": 24, "keep": 7}));
     write(
         &d.path().join("config.toml"),

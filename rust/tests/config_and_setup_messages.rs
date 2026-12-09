@@ -46,7 +46,7 @@ fn a_config_that_does_not_parse_gives_the_same_message_on_every_surface() {
         "[prompt_hook]\nlimit = 2\n\n[prompt_hook]\nmodel = \"none\"\n",
     );
     let want = format!(
-        "{}: line 4, column 13: [prompt_hook] is declared twice; keep one header and put the keys under it; fix the line, then run sm config",
+        "{}: line 4, column 2: [prompt_hook] is declared twice; keep one header and put the keys under it; fix the line, then run sm config",
         cfg.display()
     );
     for args in [&["query", "pool"][..], &["config"], &["doctor"]] {
@@ -931,7 +931,7 @@ fn init_with_a_config_that_does_not_parse_prints_its_lines_and_warns_of_the_erro
     assert_eq!(
         err,
         format!(
-            "warning: {h}/config.toml: line 1, column 8: Expected ']' at the end of a table declaration; fix the line, then run sm config\n"
+            "warning: {h}/config.toml: line 1, column 8: unclosed table, expected `]`; fix the line, then run sm config\n"
         )
     );
 }
