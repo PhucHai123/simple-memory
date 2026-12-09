@@ -6,7 +6,19 @@
 
 - The command line parser is now clap. `--help` pages have a new layout, parser errors read differently, and an option can no longer be shortened (`--lim` for `--limit` is now an unknown argument). Exit codes stay the same. For example, `sm query x --bogus` printed `sm query: error: unrecognized arguments: --bogus; see sm query --help` after a usage line, and now prints `error: unexpected argument '--bogus' found`, then a tip, a usage line and `For more information, try '--help'.`
 - `sm -v=1` now prints the version and exits 0 (it exited 2).
-- Task log and auto-memory YAML is read as YAML 1.2. A value that YAML 1.1 read as a boolean, a date or a special number now changes: `yes`, `no`, `on` and `off` stay as written (they became `True` and `False`); an impossible date such as `2026-13-01` is text, so the file imports instead of being refused; `1_000`, `1:30` and `0b101` stay as written (they became 1000, 90 and 5); `017` and `0777` are read as decimal 17 and 777 (they were octal 15 and 511), and `0o17` is 15 (it was text). A flow list or mapping nested more than 255 levels deep is refused. A number with a decimal point and an unsigned exponent, such as `1.5e3`, is now a number and prints as `1500.0` (YAML 1.1 kept it as written). A date or time inside a body stays as written (`2026-10-25T10:30:00Z` read `2026-10-25 10:30:00+00:00`); `as_of` and `modified` still read every YAML 1.1 date and time form. A tag outside the YAML 1.2 core schema refuses the file, as unknown tags did before; `!!binary`, `!!set`, `!!omap`, `!!pairs` and `!!timestamp`, which imported before, are now refused too, and so is a core tag on a value that does not fit it (`!!bool yes`). A mapping with two merge keys `<<` is refused (one `<<` with a list of mappings still merges). A plain `<<` or `=` that is not a merge key is text (it was refused), and `commits: 2026-10-25` is one commit id (it was refused). Other values import as before.
+- Task log and auto-memory YAML is read as YAML 1.2. Values import as before, except:
+  - `yes`, `no`, `on` and `off` stay as written. YAML 1.1 read them as `True` and `False`.
+  - `1_000`, `1_000.5`, `1:30` and `0b101` stay as written. They were 1000, 1000.5, 90 and 5.
+  - `017` and `0777` are decimal 17 and 777. They were octal 15 and 511. `0o17` is now 15; it was text.
+  - A number with a decimal point and an exponent with no sign, such as `1.5e3`, is a number and prints as `1500.0`. It stayed as written.
+  - A whole number too large for 64 bits keeps its digits as written, so `+12345678901234567890` keeps its `+`, and `0x1FFFFFFFFFFFFFFFFF` stays in hex. They were printed in decimal without the sign.
+  - A date or time in a body or list stays as written. `2026-10-25T10:30:00Z` used to read `2026-10-25 10:30:00+00:00`. `as_of` and `modified` still read every date and time form YAML 1.1 read.
+  - An impossible date such as `2026-13-01` is text, so the file imports. It was refused.
+  - A tag outside the YAML 1.2 core schema refuses the file, as an unknown tag did before. This now includes `!!binary`, `!!set`, `!!omap`, `!!pairs` and `!!timestamp`, which used to import. A core tag on a value that does not fit it, such as `!!bool yes`, also refuses the file.
+  - A mapping with two `<<` merge keys is refused. Put the mappings in one list: `<<: [*a, *b]`. One `<<` key still merges.
+  - A plain `<<` or `=` that is not a merge key is text, and `commits: 2026-10-25` is one commit id. Each was refused.
+  - A flow list or mapping nested more than 255 levels deep is refused.
+  - Messages for a file the YAML reader refuses read differently. A refused file is still refused.
 - Word matching next to Unicode combining marks follows Rust's standard rules: a word character is a letter or digit by `char::is_alphanumeric`, or `_`. Case folding is unchanged.
 - Parse errors from JSON input read differently. A hook payload of `not json` gave `sm hook: Expecting value: line 1 column 1 (char 0)` and now gives `sm hook: expected ident at line 1 column 2`.
 
