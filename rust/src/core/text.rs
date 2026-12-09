@@ -1,5 +1,35 @@
 //! Native std string and float formatting helpers.
 
+use crate::error::{Base, SmError};
+
+/// Plane-16 range used for non-UTF-8 byte stand-ins (`0x10FD80..=0x10FDFF`).
+pub const STAND_IN_BASE: u32 = 0x10_FD00;
+
+/// Reject any plane-16 surrogate stand-in bytes with a `UnicodeEncodeError`, else return UTF-8 bytes.
+pub fn check_utf8(s: &str) -> Result<Vec<u8>, SmError> {
+    let chars: Vec<char> = s.chars().collect();
+    let is_standin = |c: char| (STAND_IN_BASE + 0x80..=STAND_IN_BASE + 0xFF).contains(&(c as u32));
+    if let Some(start) = chars.iter().position(|&c| is_standin(c)) {
+        let mut end = start + 1;
+        while end < chars.len() && is_standin(chars[end]) {
+            end += 1;
+        }
+        let msg = if end == start + 1 {
+            let b = (chars[start] as u32 - STAND_IN_BASE) as u8;
+            format!(
+                "'utf-8' codec can't encode character '\\udc{b:02x}' in position {start}: surrogates not allowed"
+            )
+        } else {
+            format!(
+                "'utf-8' codec can't encode characters in position {start}-{}: surrogates not allowed",
+                end - 1
+            )
+        };
+        return Err(SmError::new(Base::Value, "UnicodeEncodeError", msg));
+    }
+    Ok(s.as_bytes().to_vec())
+}
+
 /// Word character matching Rust std Unicode alphanumeric plus `_`.
 pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -142,6 +172,95 @@ pub fn round_ndigits(x: f64, n: usize) -> f64 {
         return x;
     }
     format!("{x:.n$}").parse().unwrap_or(x)
+}
+
+fn float_digits(spec: &str) -> (String, i32) {
+    let (mant, exp) = spec.split_once('e').expect("scientific format");
+    let mant = mant.trim_start_matches('-');
+    let mut d: String = mant.chars().filter(|&c| c != '.').collect();
+    while d.len() > 1 && d.ends_with('0') {
+        d.pop();
+    }
+    let exp: i32 = exp.parse().expect("exponent");
+    (d, exp + 1)
+}
+
+fn float_exp_form(d: &str, decpt: i32) -> String {
+    let e = decpt - 1;
+    let mut s = d[..1].to_string();
+    if d.len() > 1 {
+        s.push('.');
+        s.push_str(&d[1..]);
+    }
+    let sign = if e < 0 { '-' } else { '+' };
+    s.push_str(&format!("e{sign}{:02}", e.abs()));
+    s
+}
+
+/// Shortest round-trip float string (`1.0`, `1e+16`, `nan`, `inf`, `-inf`).
+pub fn format_float(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x == f64::INFINITY {
+        return "inf".into();
+    }
+    if x == f64::NEG_INFINITY {
+        return "-inf".into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x == 0.0 {
+        return format!("{sign}0.0");
+    }
+    let raw = format!("{:e}", x.abs());
+    let n = raw
+        .split_once('e')
+        .map_or(0, |(m, _)| m.chars().filter(char::is_ascii_digit).count());
+    let even = format!("{:.prec$e}", x.abs(), prec = n.saturating_sub(1));
+    let best = if even.parse::<f64>() == Ok(x.abs()) {
+        even
+    } else {
+        raw
+    };
+    let (d, decpt) = float_digits(&best);
+    let body = if decpt <= -4 || decpt > 16 {
+        float_exp_form(&d, decpt)
+    } else if decpt <= 0 {
+        format!("0.{}{d}", "0".repeat((-decpt) as usize))
+    } else if decpt as usize >= d.len() {
+        format!("{d}{}.0", "0".repeat(decpt as usize - d.len()))
+    } else {
+        format!("{}.{}", &d[..decpt as usize], &d[decpt as usize..])
+    };
+    format!("{sign}{body}")
+}
+
+/// Format float with 6 significant digits, dropping trailing zeros (`1.0` -> `"1"`).
+pub fn format_g(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x == f64::INFINITY {
+        return "inf".into();
+    }
+    if x == f64::NEG_INFINITY {
+        return "-inf".into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x == 0.0 {
+        return format!("{sign}0");
+    }
+    let (d, decpt) = float_digits(&format!("{:.5e}", x.abs()));
+    let body = if decpt <= -4 || decpt > 6 {
+        float_exp_form(&d, decpt)
+    } else if decpt <= 0 {
+        format!("0.{}{d}", "0".repeat((-decpt) as usize))
+    } else if decpt as usize >= d.len() {
+        format!("{d}{}", "0".repeat(decpt as usize - d.len()))
+    } else {
+        format!("{}.{}", &d[..decpt as usize], &d[decpt as usize..])
+    };
+    format!("{sign}{body}")
 }
 
 #[cfg(test)]

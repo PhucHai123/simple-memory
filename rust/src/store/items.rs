@@ -15,8 +15,8 @@ use crate::core::tags::{
     LEGACY_NA_TAG, RETIRED_TAG_PREFIX, append_tag, has_retired_tag, strip_retired_tags,
     validate_kind, validate_tag,
 };
+use crate::core::text::{char_slice, check_utf8, splitlines};
 use crate::error::{Base, SmError};
-use crate::py::str::{slice, split, splitlines, strip};
 use crate::store::connect::{execute, transaction};
 
 /// `_ITEM_COLUMNS`: the columns every item SELECT reads, in this order.
@@ -64,7 +64,7 @@ pub fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 /// Python's sqlite3 binds a str as UTF-8: a stand-in (a surrogateescape byte from argv or a
 /// `\udcXX` JSON escape) raises UnicodeEncodeError, positions counted in that parameter.
 pub fn bind_text(s: &str) -> Result<(), SmError> {
-    crate::py::path::encode_text(s).map(|_| ())
+    check_utf8(s).map(|_| ())
 }
 
 /// Every str parameter of one statement, in binding order.
@@ -74,7 +74,7 @@ pub fn bind_all(params: &[&str]) -> Result<(), SmError> {
 
 /// `compute_content_hash(body)` with the encode error Python's `body.strip().encode()` raises.
 pub fn content_hash_checked(body: &str) -> Result<String, SmError> {
-    bind_text(strip(body))?;
+    bind_text(body.trim())?;
     Ok(compute_content_hash(body))
 }
 
@@ -82,7 +82,7 @@ pub fn content_hash_checked(body: &str) -> Result<String, SmError> {
 pub fn redact_checked(item: &Item) -> Result<Item, SmError> {
     let r = redact_for_store(item, None);
     if r.body != item.body {
-        bind_text(strip(&r.body))?;
+        bind_text(r.body.trim())?;
     }
     Ok(r)
 }
@@ -115,8 +115,8 @@ pub fn validate_and_supersede_one(
     old_id: &str,
     new_id: &str,
 ) -> Result<i64, SmError> {
-    let oid = strip(old_id);
-    let nid = strip(new_id);
+    let oid = old_id.trim();
+    let nid = new_id.trim();
     if oid == nid {
         return Err(SmError::value("Cannot supersede an item with itself"));
     }
@@ -139,7 +139,7 @@ pub fn validate_and_supersede_one(
             break;
         };
         // `str(x).strip() if x else None`: a blank pointer is Some(""), which is falsy below.
-        let nxt = sup.filter(|s| !s.is_empty()).map(|s| strip(&s).to_string());
+        let nxt = sup.filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
         let nxt_truthy = nxt.as_deref().is_some_and(|s| !s.is_empty());
         if c == nid && (status == "superseded" || nxt_truthy) {
             if nxt.as_deref() == Some(oid) {
@@ -169,7 +169,7 @@ pub fn mark_superseded<S: AsRef<str>>(
 ) -> Result<i64, SmError> {
     let mut changed = 0;
     for old_id in old_ids {
-        let oid = strip(old_id.as_ref());
+        let oid = old_id.as_ref().trim();
         if oid.is_empty() {
             continue;
         }
@@ -318,8 +318,8 @@ pub fn put_item(
     let sup_list: Vec<String> = supersedes
         .unwrap_or(&item.supersedes)
         .iter()
-        .filter(|s| !strip(s).is_empty())
-        .map(|s| strip(s).to_string())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
         .collect();
     transaction(conn, None, |conn| {
         if let Some(existing_id) =
@@ -390,7 +390,7 @@ pub fn resolve_tasklog_chains(
             }
             let has = wtags
                 .split(',')
-                .map(strip)
+                .map(str::trim)
                 .any(|t| !t.is_empty() && t == marker);
             if has {
                 let src = if wsource.is_empty() {
@@ -452,7 +452,7 @@ pub fn resolve_tasklog_chains(
             )
             .optional()?;
         Ok(match row.flatten() {
-            Some(s) if !s.is_empty() => Some(strip(&s).to_string()).filter(|s| !s.is_empty()),
+            Some(s) if !s.is_empty() => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
             _ => None,
         })
     };
@@ -543,7 +543,7 @@ fn same_as_of(stored: &str, file: &str) -> bool {
 pub fn file_row_holds(row: &FileRow, item: &Item) -> bool {
     let tokens = |t: &str| -> HashSet<String> {
         t.split(',')
-            .map(strip)
+            .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(String::from)
             .collect()
@@ -756,7 +756,7 @@ fn batch_row(
     }
     if apply_supersedes {
         for old_id in &item.supersedes {
-            let oid = strip(old_id);
+            let oid = old_id.trim();
             if oid.is_empty() || oid == target_id {
                 continue;
             }
@@ -1066,9 +1066,13 @@ pub fn retire_item(conn: &Connection, item_id: &str) -> Result<i64, SmError> {
 /// then each comma becomes `;` (the reason is stored in the comma-separated tags); empty becomes
 /// `"manual"`.
 pub(crate) fn normalize_retire_reason(reason: &str) -> String {
-    let collapsed = split(reason).join(" ");
+    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let redacted = redact_text(&collapsed, None, None);
-    let clean = split(&redacted).join(" ").replace(',', ";");
+    let clean = redacted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(',', ";");
     if clean.is_empty() {
         "manual".to_string()
     } else {
@@ -1083,7 +1087,7 @@ pub fn retire_item_with_reason(
     item_id: &str,
     reason: &str,
 ) -> Result<(String, String), SmError> {
-    let id = strip(item_id);
+    let id = item_id.trim();
     bind_text(id)?;
     let clean_reason = normalize_retire_reason(reason);
     bind_text(&clean_reason)?;
@@ -1100,7 +1104,7 @@ pub fn retire_item_with_reason(
         };
         let sup = superseded_by
             .as_deref()
-            .map(strip)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         if status != "active" {
             return Err(match sup {
@@ -1165,11 +1169,11 @@ impl AmendPatch<'_> {
 }
 
 fn default_title(body: &str) -> String {
-    let first = splitlines(strip(body), false)
+    let first = splitlines(body.trim(), false)
         .first()
         .copied()
         .unwrap_or("");
-    slice(first, None, Some(120)).to_string()
+    char_slice(first, None, Some(120)).to_string()
 }
 
 /// `amend_item(conn, old_id, patch)`: insert a revised active copy of `old_id`, superseding the
@@ -1182,7 +1186,7 @@ pub fn amend_item(
     if patch.is_empty() {
         return Err(SmError::value("amend needs at least one field to change"));
     }
-    let old_id = strip(old_id);
+    let old_id = old_id.trim();
     bind_text(old_id)?;
     transaction(conn, None, |conn| {
         let Some(old) = get_item(conn, old_id)? else {
@@ -1198,7 +1202,7 @@ pub fn amend_item(
         }
         let new_repo = match patch.repo {
             Some(r) => {
-                let clean = strip(r);
+                let clean = r.trim();
                 if clean.is_empty() {
                     return Err(SmError::value("Repo cannot be empty"));
                 }
@@ -1212,7 +1216,7 @@ pub fn amend_item(
             .unwrap_or_else(|| old.kind.clone());
         let new_body = match patch.body {
             Some(b) => {
-                let clean = strip(b);
+                let clean = b.trim();
                 if clean.is_empty() {
                     return Err(SmError::value("Item body cannot be empty"));
                 }
@@ -1225,7 +1229,7 @@ pub fn amend_item(
             patch.title.is_none() && patch.body.is_some() && old.title == default_title(&old.body);
         let new_title = match patch.title {
             Some(t) => {
-                let clean = strip(t);
+                let clean = t.trim();
                 if clean.is_empty() {
                     return Err(SmError::value("Item title cannot be empty"));
                 }
@@ -1242,7 +1246,7 @@ pub fn amend_item(
         };
         let new_evidence = match patch.evidence {
             Some(e) => {
-                let clean = strip(e);
+                let clean = e.trim();
                 bind_text(clean)?;
                 redact_text(clean, None, None)
             }
@@ -1324,7 +1328,7 @@ pub fn amend_item(
         let old_tag_tokens: Vec<&str> = old
             .tags
             .split(',')
-            .map(strip)
+            .map(str::trim)
             .filter(|t| !t.is_empty())
             .collect();
         let had_stale_retired = old_tag_tokens
@@ -1334,7 +1338,7 @@ pub fn amend_item(
         if let Some(rep) = patch.replace_tags {
             for t in rep
                 .split(',')
-                .map(strip)
+                .map(str::trim)
                 .filter(|t| !t.is_empty() && !t.starts_with(RETIRED_TAG_PREFIX))
             {
                 if !merged_tags.contains(&t) {
@@ -1346,14 +1350,14 @@ pub fn amend_item(
                 .add_tags
                 .unwrap_or("")
                 .split(',')
-                .map(strip)
+                .map(str::trim)
                 .filter(|t| !t.is_empty() && !t.starts_with(RETIRED_TAG_PREFIX))
                 .collect();
             let remove_tag_folded: HashSet<String> = patch
                 .remove_tags
                 .unwrap_or("")
                 .split(',')
-                .map(strip)
+                .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(|t| fold(Some(t)))
                 .collect();
@@ -1474,7 +1478,7 @@ pub fn fill_refs(conn: &Connection, dry_run: bool) -> Result<IndexMap<&'static s
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let empty_before = rows.iter().filter(|r| strip(&r.1).is_empty()).count() as i64;
+        let empty_before = rows.iter().filter(|r| r.1.trim().is_empty()).count() as i64;
         let mut changes: Vec<(String, String)> = Vec::new();
         for (id, refs, title, body, evidence, source) in &rows {
             let ev = if source.is_empty() || source.starts_with(AMENDED_PREFIX) {
@@ -1495,7 +1499,7 @@ pub fn fill_refs(conn: &Connection, dry_run: bool) -> Result<IndexMap<&'static s
         let changed_ids: HashSet<&String> = changes.iter().map(|c| &c.1).collect();
         let empty_after = rows
             .iter()
-            .filter(|r| strip(&r.1).is_empty() && !changed_ids.contains(&r.0))
+            .filter(|r| r.1.trim().is_empty() && !changed_ids.contains(&r.0))
             .count() as i64;
         Ok(IndexMap::from([
             ("refs_empty_before", empty_before),

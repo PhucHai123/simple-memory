@@ -68,18 +68,17 @@ pub struct Filters {
 
 /// Inclusive lower bound and exclusive upper bound for a case-sensitive prefix match on an indexed
 /// SQLite TEXT column (`source >= low AND source < high`). Skips UTF-16 surrogates
-/// (`0xD800..=0xDFFF`) and `py::str` surrogateescape stand-ins (`0x10FD80..=0x10FDFF`).
+/// (`0xD800..=0xDFFF`) and plane-16 byte stand-ins (`0x10FD80..=0x10FDFF`).
 pub fn source_prefix_bounds(prefix: &str) -> (String, Option<String>) {
+    use crate::core::text::STAND_IN_BASE;
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(c) = chars.pop() {
         let mut next = c as u32 + 1;
         if (0xD800..=0xDFFF).contains(&next) {
             next = 0xE000;
         }
-        if (crate::py::str::STAND_IN_BASE + 0x80..=crate::py::str::STAND_IN_BASE + 0xFF)
-            .contains(&next)
-        {
-            next = crate::py::str::STAND_IN_BASE + 0x100;
+        if (STAND_IN_BASE + 0x80..=STAND_IN_BASE + 0xFF).contains(&next) {
+            next = STAND_IN_BASE + 0x100;
         }
         if let Some(nc) = char::from_u32(next) {
             chars.push(nc);
@@ -93,13 +92,12 @@ fn non_empty(v: &Option<Vec<String>>) -> Option<&[String]> {
     v.as_deref().filter(|v| !v.is_empty())
 }
 
-/// sqlite3 encodes each str parameter in order before it runs a statement, so a stand-in (a
-/// surrogateescape byte, a lone surrogate to Python) raises UnicodeEncodeError naming its
-/// position in that parameter.
+/// sqlite3 encodes each str parameter in order before it runs a statement, so a stand-in
+/// raises UnicodeEncodeError naming its position in that parameter.
 fn check_params(params: &[Sql]) -> Result<(), SmError> {
     for p in params {
         if let Sql::Text(s) = p {
-            crate::py::path::encode_text(s)?;
+            crate::core::text::check_utf8(s)?;
         }
     }
     Ok(())
@@ -393,9 +391,9 @@ pub fn search_candidates(
         .collect())
 }
 
-/// Python's f-string of a float weight, as it lands in the bm25 SQL (`10.0`).
+/// Float weight formatted for the bm25 SQL (`10.0`).
 fn py_float(x: f64) -> String {
-    crate::py::float::repr(x)
+    crate::core::text::format_float(x)
 }
 
 /// The query options every ranked search takes past the scope.
@@ -420,7 +418,7 @@ fn gather(
     // and the accent and phrase tiers need the stored (NFC) form
     let query: String = query.nfc().collect();
     let positive_query = strip_bool_words(&query);
-    let q_clean = crate::py::str::strip(&positive_query);
+    let q_clean = positive_query.trim();
     if q_clean.is_empty() {
         return Ok((Vec::new(), Vec::new(), None, positive_query));
     }
@@ -1199,7 +1197,7 @@ mod tests {
             source_prefix_bounds("\u{D7FF}"),
             ("\u{D7FF}".into(), Some("\u{E000}".into()))
         );
-        // py::str stand-in surrogate range 0x10FD80..=0x10FDFF skipped to 0x10FE00.
+        // stand-in surrogate range 0x10FD80..=0x10FDFF skipped to 0x10FE00.
         assert_eq!(
             source_prefix_bounds("\u{10FD7F}"),
             ("\u{10FD7F}".into(), Some("\u{10FE00}".into()))

@@ -1,9 +1,10 @@
 //! Native `std::path::PathBuf` helpers for path normalization and tilde expansion.
 
-use std::ffi::{CStr, CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::core::text::STAND_IN_BASE;
 use crate::error::SmError;
 
 /// Collapse redundant `/` and `.` segments while preserving leading `/` (or `//`) and `..`.
@@ -89,6 +90,33 @@ pub fn expand_tilde(raw: &str) -> Result<PathBuf, SmError> {
 /// Last component name of a path as `&str`, or `""` for root / empty.
 pub fn file_name_str(path: &Path) -> &str {
     path.file_name().and_then(OsStr::to_str).unwrap_or("")
+}
+
+/// Convert a path string (possibly holding plane-16 byte stand-ins) into an OS `PathBuf`.
+pub fn fs_path(s: &str) -> PathBuf {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for c in s.chars() {
+        let cp = c as u32;
+        if (STAND_IN_BASE + 0x80..=STAND_IN_BASE + 0xFF).contains(&cp) {
+            bytes.push((cp - STAND_IN_BASE) as u8);
+        } else {
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+/// Recursively create directory `path`, returning an OS error naming the failing path if `path`
+/// or an ancestor is a regular file.
+pub fn ensure_dir(path: &Path) -> Result<(), SmError> {
+    if path.as_os_str().is_empty() || path == Path::new(".") || path.is_dir() {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::create_dir_all(path) {
+        return Err(SmError::from_io(&e, Some(path)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

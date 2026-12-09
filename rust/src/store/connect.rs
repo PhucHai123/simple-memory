@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::core::path::{ensure_dir, expand_tilde, fs_path};
+use crate::core::text::{format_g, round_ndigits, splitlines};
 use crate::error::SmError;
-use crate::py::path::PyPath;
 
 /// A writer waits this long in all for another writer's lock, then fails.
 pub const WRITE_LOCK_WAIT_S: f64 = 15.0;
@@ -55,19 +56,19 @@ fn complete_statement(sql: &str) -> bool {
 pub fn split_sql_statements(sql_text: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut buf = String::new();
-    for line in crate::py::str::splitlines(sql_text, true) {
-        let stripped = crate::py::str::strip(line);
+    for line in splitlines(sql_text, true) {
+        let stripped = line.trim();
         if buf.is_empty() && (stripped.is_empty() || stripped.starts_with("--")) {
             continue;
         }
         buf.push_str(line);
         if complete_statement(&buf) {
-            statements.push(crate::py::str::strip(&buf).to_string());
+            statements.push(buf.trim().to_string());
             buf.clear();
         }
     }
-    if !crate::py::str::strip(&buf).is_empty() {
-        statements.push(crate::py::str::strip(&buf).to_string());
+    if !buf.trim().is_empty() {
+        statements.push(buf.trim().to_string());
     }
     statements
 }
@@ -128,7 +129,7 @@ pub fn execute_waiting_for_lock(
             Err(_) if Instant::now() >= until => {
                 // Python: `deadline - start` in seconds, then round(x, 1) and :g.
                 let waited = until.saturating_duration_since(start).as_secs_f64();
-                let shown = crate::py::float::format_g(crate::py::float::round_ndigits(waited, 1)?);
+                let shown = format_g(round_ndigits(waited, 1));
                 return Err(SmError::new(
                     crate::error::Base::Sqlite,
                     "OperationalError",
@@ -297,13 +298,13 @@ pub fn connect(db_path: &str, deadline: Option<Instant>) -> Result<Connection, S
     // `str(db_path)`: a str goes to sqlite as given (no expanduser), only the parent folder is made.
     let target = db_path;
     if target != ":memory:" && !target.starts_with("file:") {
-        PyPath::new(target)
-            .expanduser()?
-            .parent()
-            .mkdir(true, true)?;
+        let expanded = expand_tilde(target)?;
+        if let Some(parent) = expanded.parent() {
+            ensure_dir(parent)?;
+        }
     }
     // sqlite3.connect: READWRITE | CREATE, no URI parsing (uri=False), timeout=5.0.
-    let os = crate::py::io::fs_path(target);
+    let os = fs_path(target);
     let opened = (|| {
         let conn = Connection::open_with_flags(
             &os,

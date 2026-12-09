@@ -7,15 +7,14 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::SmError;
-use crate::py::str::translate;
 use crate::store::connect::transaction;
 use crate::store::items::{bind_all, validate_and_supersede_one};
 
 /// handoff:<YYYYMMDD-HHMMSS>-<session uuid>[-anything].md, the handoff file name the importer reads.
 static HANDOFF_SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&translate(
+    Regex::new(
         r"^handoff:(\d{8}-\d{6})-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
-    ))
+    )
     .expect("handoff source pattern")
 });
 
