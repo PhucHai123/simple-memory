@@ -18,7 +18,6 @@ use crate::core::redact::redact_for_store;
 use crate::core::tags::has_retired_tag;
 use crate::core::text::char_slice;
 use crate::error::{Base, SmError};
-use crate::py::value::PyValue;
 use crate::service::backup::auto_backups;
 use crate::service::import_::{
     CopyKey, OnePerSource, automemory_without_file, cfg_get_val, cfg_on_val, cfg2_val, path_of_val,
@@ -112,11 +111,6 @@ pub fn repo_folder_roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> 
         }
     }
     Ok(lines)
-}
-
-/// Stream C boundary wrapper taking `&PyValue` (called by `cli/doctor.rs` and `cli/import.rs`).
-pub fn repo_folder_roots(cfg: &PyValue) -> Result<Vec<String>, SmError> {
-    repo_folder_roots_val(&crate::config::py_to_toml(cfg)?)
 }
 
 /// `tasklog_repo_dirs(roots, repo_aliases)`: repo key -> main checkout for each `docs/tasklog`
@@ -438,12 +432,11 @@ pub fn last_catchup_json(home: Option<&str>) -> Result<Option<Value>, SmError> {
 }
 
 /// The dict `run_doctor` returns, as the CLI reads it.
-/// `lag.2` carries `Option<PyValue>` for Stream C's `cli/doctor.rs`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DoctorResult {
     pub check: CheckResult,
     pub refs: IndexMap<&'static str, i64>,
-    pub lag: Option<(ImportLag, Option<AutomemoryLag>, Option<PyValue>)>,
+    pub lag: Option<(ImportLag, Option<AutomemoryLag>, Option<Value>)>,
     pub dry_run: bool,
 }
 
@@ -468,8 +461,7 @@ pub fn run_doctor(
     let lag = if imports {
         let il = import_lag(&conn, &cfg, home)?;
         let am = automemory_lag(&conn, &cfg)?;
-        // Stream C boundary: cli/doctor.rs reads last_catchup as Option<PyValue>.
-        let last = last_catchup_json(home)?.map(|v| crate::py::json::from_json(&v));
+        let last = last_catchup_json(home)?;
         Some((il, am, last))
     } else {
         None

@@ -5,11 +5,11 @@ use clap::ArgMatches;
 
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, opt_float_arg, opt_int_arg, opt_str_arg, str_arg};
-use crate::config::load_config;
+use crate::config::load_config_value;
 use crate::error::SmError;
-use crate::service::capture::capture_sessions;
+use crate::service::capture::capture_sessions_val;
 use crate::service::catchup::run_catchup;
-use crate::service::doctor::repo_folder_roots;
+use crate::service::doctor::repo_folder_roots_val;
 use crate::service::import_::{ImportResult, run_automemory_import, run_import};
 
 use super::upkeep::manual_run_lock;
@@ -81,9 +81,9 @@ fn sessions(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let Some(lock) = manual_run_lock(!dry_run, out)? else {
         return Ok(1);
     };
-    let res = capture_sessions(
+    let res = capture_sessions_val(
         None,
-        &load_config(None)?,
+        &load_config_value(None)?,
         dry_run,
         opt_float_arg(m, "since_days"),
         opt_int_arg(m, "limit").map(|i| i.value),
@@ -106,9 +106,9 @@ fn catch_up(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         for line in crate::config::unknown_keys(None).unwrap_or_default() {
             out.eprint(&line)?;
         }
-        let cfg = load_config(None).ok();
+        let cfg = load_config_value(None).ok();
         for line in cfg
-            .map(|c| repo_folder_roots(&c))
+            .map(|c| repo_folder_roots_val(&c))
             .and_then(Result::ok)
             .unwrap_or_default()
         {

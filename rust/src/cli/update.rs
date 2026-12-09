@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::cli::CliOut;
 use crate::cli::args::bool_arg;
 use crate::clock;
-use crate::config::get_home;
+use crate::config::home_dir_for;
 use crate::error::SmError;
 
 const DEFAULT_UPDATE_URL: &str = "https://registry.npmjs.org/simple-memory/latest";
@@ -194,9 +194,9 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
             return Ok(1);
         }
     };
-    let home = get_home(None)?;
+    let home = home_dir_for(None)?;
     if latest.pre.is_none() {
-        write_cache(&home.to_os(), &latest_str)?;
+        write_cache(&home, &latest_str)?;
     }
 
     let current = SemVer::parse(CURRENT_VERSION)

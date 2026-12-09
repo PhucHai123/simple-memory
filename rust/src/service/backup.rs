@@ -11,7 +11,6 @@ use crate::clock;
 use crate::config::{db_path_for, home_dir_for};
 use crate::core::path::{ensure_dir, file_name_str, path_mtime, sorted_pathbufs};
 use crate::error::{Base, SmError};
-use crate::py::int::Int;
 
 /// The reply of `run_backup`: `{"path", "quick_check", "items", "deleted"}` in that order.
 #[derive(Clone, Debug, PartialEq)]
@@ -157,21 +156,17 @@ pub fn run_backup_keep(keep: Option<usize>, home: Option<&str>) -> Result<Backup
     })
 }
 
-/// `run_backup(keep=..., home=...)`: Stream C boundary wrapper taking `py::int::Int`.
-pub fn run_backup(keep: &Int, home: Option<&str>) -> Result<BackupResult, SmError> {
-    let keep_usize = match keep {
-        Int::I64(k) if *k < 1 => {
-            return Err(SmError::value(format!(
-                "--keep must be at least 1, got {k}"
-            )));
-        }
-        Int::Big(t) if t.starts_with('-') => {
-            return Err(SmError::value(format!(
-                "--keep must be at least 1, got {t}"
-            )));
-        }
-        Int::I64(k) => Some(usize::try_from(*k).unwrap_or(usize::MAX)),
-        Int::Big(_) => None,
+/// `run_backup(keep=..., home=...)`: `keep` is the integer text of `--keep` or `[backup] keep`; a
+/// count past i64 keeps every copy.
+pub fn run_backup(keep: &str, home: Option<&str>) -> Result<BackupResult, SmError> {
+    let too_few = |k: &dyn std::fmt::Display| {
+        SmError::value(format!("--keep must be at least 1, got {k}"))
+    };
+    let keep_usize = match keep.parse::<i64>() {
+        Ok(k) if k < 1 => return Err(too_few(&k)),
+        Ok(k) => Some(usize::try_from(k).unwrap_or(usize::MAX)),
+        Err(_) if keep.starts_with('-') => return Err(too_few(&keep)),
+        Err(_) => None,
     };
     run_backup_keep(keep_usize, home)
 }
@@ -220,7 +215,7 @@ mod tests {
         for n in olds.iter().map(String::as_str).chain(others) {
             std::fs::write(format!("{bdir}/{n}"), b"").unwrap();
         }
-        let res = run_backup(&Int::I64(7), Some(&h)).unwrap();
+        let res = run_backup("7", Some(&h)).unwrap();
         assert_eq!((res.quick_check.as_str(), res.items), ("ok", 1));
         assert_eq!(
             res.deleted,
@@ -243,18 +238,18 @@ mod tests {
     #[test]
     fn refuses_keep_below_one_and_a_missing_store() {
         let (_t, h) = home();
-        let e = run_backup(&Int::I64(0), Some(&h)).unwrap_err();
+        let e = run_backup("0", Some(&h)).unwrap_err();
         assert_eq!(
             e.python_text(),
             "ValueError: --keep must be at least 1, got 0"
         );
-        let big = Int::Big(format!("-{}", "9".repeat(25)));
+        let big = format!("-{}", "9".repeat(25));
         let e = run_backup(&big, Some(&h)).unwrap_err();
         assert_eq!(
             e.msg,
             format!("--keep must be at least 1, got -{}", "9".repeat(25))
         );
-        let e = run_backup(&Int::I64(7), Some(&h)).unwrap_err();
+        let e = run_backup("7", Some(&h)).unwrap_err();
         assert_eq!(
             e.python_text(),
             format!("FileNotFoundError: memory.db not found: {h}/memory.db")
@@ -269,9 +264,9 @@ mod tests {
         store(&h, "CREATE TABLE items(title);");
         std::fs::create_dir(format!("{h}/backups")).unwrap();
         std::fs::write(format!("{h}/backups/memory-20200101-000000-auto.db"), b"").unwrap();
-        let first = run_backup(&Int::Big("9".repeat(25)), Some(&h)).unwrap();
+        let first = run_backup(&"9".repeat(25), Some(&h)).unwrap();
         assert_eq!((first.items, first.deleted.len()), (0, 0));
-        let res = run_backup(&Int::I64(1), Some(&h)).unwrap();
+        let res = run_backup("1", Some(&h)).unwrap();
         // The name stamps whole seconds: two calls in one second share it and the second
         // overwrites the first; across a second boundary the first is one more old copy.
         let mut old = vec![format!("{h}/backups/memory-20200101-000000-auto.db")];
@@ -315,7 +310,7 @@ mod tests {
     fn a_copy_that_fails_quick_check_is_a_runtime_error() {
         let (_t, h) = home();
         index_without_rows(&h);
-        let e = run_backup(&Int::I64(7), Some(&h)).unwrap_err();
+        let e = run_backup("7", Some(&h)).unwrap_err();
         assert_eq!(e.python_name(), "RuntimeError");
         let prefix = format!("the backup copy of {h}/memory.db does not pass quick_check: ");
         assert!(e.msg.starts_with(&prefix), "{}", e.msg);
@@ -343,7 +338,7 @@ mod tests {
         for n in &olds {
             std::fs::write(format!("{h}/backups/{n}"), b"older copy").unwrap();
         }
-        run_backup(&Int::I64(1), Some(&h)).unwrap_err();
+        run_backup("1", Some(&h)).unwrap_err();
         assert_eq!(names(&h), olds);
         for n in &olds {
             assert_eq!(

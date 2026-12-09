@@ -5,15 +5,14 @@ use clap::ArgMatches;
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, comma_arg, int_arg, opt_str_arg, str_arg};
 use crate::cli::query::{MAX_TOTAL_CHARS, brief_line, item_header, shlex_quote, text_caps};
+use crate::core::json::dumps_spaced;
 use crate::core::rank::match_snippet;
 use crate::error::SmError;
-use crate::py::value::PyValue;
 use crate::service::list::{
     DEFAULT_LIST_LIMIT, ListArgs, ListPage, list_json, list_next_cmds, run_list,
 };
 use crate::service::query::{StrList, item_text, split_list};
 use crate::service::usage::log_usage;
-use crate::sources::s;
 use crate::store::search::StatusFilter;
 
 fn list_filter_flags(m: &ArgMatches) -> Vec<String> {
@@ -218,19 +217,20 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         ))?;
     }
     let ids: Vec<String> = page.items.iter().map(|it| it.id.clone()).collect();
-    let flags = PyValue::Dict(vec![
-        (s("kind"), s(&kinds)),
-        (s("tag"), s(&tags)),
-        (s("source"), s(&sources)),
-        (s("since"), s(str_arg(m, "since"))),
-        (s("until"), s(str_arg(m, "until"))),
-        (s("status"), s(page.status.as_str())),
-        (s("format"), s(str_arg(m, "format"))),
-        (s("limit"), PyValue::Int(limit.text.clone())),
-        (s("offset"), PyValue::Int(offset.text.clone())),
-        (s("all"), PyValue::Bool(bool_arg(m, "all_repos"))),
-    ]);
-    log_usage("list", &ids, page.repo.as_deref(), Some(&flags), None)?;
+    let text = |v: &str| dumps_spaced(&v.into());
+    let flags = [
+        ("kind", text(&kinds)),
+        ("tag", text(&tags)),
+        ("source", text(&sources)),
+        ("since", text(str_arg(m, "since"))),
+        ("until", text(str_arg(m, "until"))),
+        ("status", text(page.status.as_str())),
+        ("format", text(str_arg(m, "format"))),
+        ("limit", limit.text.clone()),
+        ("offset", offset.text.clone()),
+        ("all", bool_arg(m, "all_repos").to_string()),
+    ];
+    log_usage("list", &ids, page.repo.as_deref(), &flags, None)?;
     Ok(0)
 }
 

@@ -12,7 +12,6 @@ use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient}
 use crate::core::path::read_text_replace;
 use crate::core::text::{format_float, round_ndigits, splitlines};
 use crate::error::SmError;
-use crate::py::value::PyValue;
 use crate::service::backup::{auto_backups, backup_age_hours};
 use crate::service::upkeep::{STALE_DAYS, STALE_TAGS, run_stale};
 use crate::service::usage::USAGE_LOG;
@@ -598,10 +597,6 @@ impl Stats {
         Value::Object(out)
     }
 
-    /// Stream C boundary wrapper for `cli/stats.rs`.
-    pub fn value(&self) -> PyValue {
-        crate::py::json::from_json(&self.json_value())
-    }
 }
 
 #[cfg(test)]

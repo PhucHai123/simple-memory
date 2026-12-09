@@ -18,7 +18,6 @@ use crate::core::json::dumps_spaced;
 use crate::core::path::{ensure_dir, file_name_str, glob_pattern, path_mtime, read_text_strict};
 use crate::core::text::{char_slice, check_utf8, splitlines};
 use crate::error::SmError;
-use crate::py::path::PyPath;
 use crate::service::backup::{backup_age_hours, run_backup_keep};
 use crate::service::capture::{Run, run_process};
 use crate::service::doctor::{
@@ -390,11 +389,6 @@ pub fn catchup_lock_path(home: &Path) -> Result<Option<std::fs::File>, SmError> 
         return Ok(None);
     }
     Err(SmError::from_io(&err, None))
-}
-
-/// Stream C boundary wrapper taking `&PyPath` (called by `cli/upkeep.rs`).
-pub fn catchup_lock(home: &PyPath) -> Result<Option<std::fs::File>, SmError> {
-    catchup_lock_path(&home.to_os())
 }
 
 /// One part's row in the F2 log row.

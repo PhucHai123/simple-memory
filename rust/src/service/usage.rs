@@ -10,11 +10,10 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use crate::config::home_dir_for;
-use crate::core::json::dumps_spaced;
+use crate::core::json::{dumps_spaced, encode_json_str};
 use crate::core::path::{file_name_str, read_text_replace};
 use crate::core::text::{check_utf8, splitlines};
 use crate::error::SmError;
-use crate::py::value::PyValue;
 
 pub const USAGE_LOG: &str = "usage.log";
 pub const LOG_MAX_BYTES: u64 = 5_000_000;
@@ -81,21 +80,28 @@ pub fn log_usage_json(
     append_usage_line(line, home)
 }
 
-/// Stream C boundary wrapper accepting `Option<&PyValue>` for `flags`.
+/// Append one row whose `flags` object holds each (key, JSON text) pair in order. The CLI passes
+/// an integer flag as its decimal text, so a `--limit` past u64 is logged as typed.
 pub fn log_usage(
     cmd: &str,
     ids: &[String],
     repo: Option<&str>,
-    flags: Option<&PyValue>,
+    flags: &[(&str, String)],
     home: Option<&str>,
 ) -> Result<(), SmError> {
     let ts = crate::clock::now_utc()
         .format("%Y-%m-%dT%H:%M:%S%:z")
         .to_string();
-    let flags_str = match flags {
-        None | Some(PyValue::None) => "{}".to_string(),
-        Some(f) => crate::py::json::dumps(f, &crate::py::json::Opts::unicode())?,
-    };
+    let mut flags_str = String::from("{");
+    for (i, (key, value)) in flags.iter().enumerate() {
+        if i > 0 {
+            flags_str.push_str(", ");
+        }
+        encode_json_str(key, false, &mut flags_str);
+        flags_str.push_str(": ");
+        flags_str.push_str(value);
+    }
+    flags_str.push('}');
     let head = dumps_spaced(&json!({
         "ts": ts,
         "cmd": cmd,

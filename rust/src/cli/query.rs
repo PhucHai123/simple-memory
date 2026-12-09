@@ -8,17 +8,16 @@ use clap::ArgMatches;
 use crate::cli::CliOut;
 use crate::cli::args::{CliInt, bool_arg, comma_arg, int_arg, str_arg, str_list_arg};
 use crate::core::item::Item;
+use crate::core::json::dumps_spaced;
 use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
 use crate::error::SmError;
-use crate::py::value::PyValue;
 use crate::service::query::{
     Lookup, QueryArgs, StrList, item_text, item_tokens, lookup_json, narrowing_flags, next_cmds,
     run_lookup, split_list,
 };
 use crate::service::recall::is_stopword;
 use crate::service::usage::log_usage;
-use crate::sources::s;
 use crate::store::search::repo_names;
 
 pub const MAX_TOTAL_CHARS: usize = 2400;
@@ -552,7 +551,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     };
     if !repo.is_empty() && !lookup.all_repos {
         let conn =
-            crate::store::connect::connect(crate::config::get_db_path(None)?.as_str(), None)?;
+            crate::store::connect::connect(&crate::config::db_path_for(None)?.to_string_lossy(), None)?;
         let mut names = repo_names(&conn)?;
         if !names.iter().any(|n| n == repo) {
             let typed = repo.to_lowercase();
@@ -572,21 +571,19 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     }
     print_query(&lookup, m, &owned, &limit_text, out)?;
     let ids: Vec<String> = lookup.hits.iter().map(|h| h.item.id.clone()).collect();
-    let flags = PyValue::Dict(vec![
-        (
-            s("bias"),
-            PyValue::List(lookup.bias.iter().map(|b| s(b)).collect()),
-        ),
-        (s("kind"), s(&owned.kinds)),
-        (s("tag"), s(&owned.tags)),
-        (s("source"), s(&owned.sources)),
-        (s("since"), s(str_arg(m, "since"))),
-        (s("until"), s(str_arg(m, "until"))),
-        (s("format"), s(str_arg(m, "format"))),
-        (s("limit"), PyValue::Int(limit_text.0.clone())),
-        (s("all"), PyValue::Bool(bool_arg(m, "all_repos"))),
-    ]);
-    log_usage("query", &ids, lookup.repo.as_deref(), Some(&flags), None)?;
+    let text = |v: &str| dumps_spaced(&v.into());
+    let flags = [
+        ("bias", dumps_spaced(&lookup.bias.iter().map(String::as_str).collect())),
+        ("kind", text(&owned.kinds)),
+        ("tag", text(&owned.tags)),
+        ("source", text(&owned.sources)),
+        ("since", text(str_arg(m, "since"))),
+        ("until", text(str_arg(m, "until"))),
+        ("format", text(str_arg(m, "format"))),
+        ("limit", limit_text.0.clone()),
+        ("all", bool_arg(m, "all_repos").to_string()),
+    ];
+    log_usage("query", &ids, lookup.repo.as_deref(), &flags, None)?;
     Ok(0)
 }
 

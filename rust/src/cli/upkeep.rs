@@ -5,9 +5,9 @@ use indexmap::IndexMap;
 
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, int_arg};
-use crate::config::get_home;
+use crate::config::home_dir_for;
 use crate::error::SmError;
-use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock};
+use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock_path};
 use crate::service::upkeep::{Report, STALE_DAYS, run_report, run_upkeep};
 
 /// A manual run that writes takes the catch-up lock,
@@ -20,7 +20,7 @@ pub(crate) fn manual_run_lock(
     if !writes {
         return Ok(Some(None));
     }
-    match catchup_lock(&get_home(None)?)? {
+    match catchup_lock_path(&home_dir_for(None)?)? {
         Some(f) => Ok(Some(Some(f))),
         None => {
             out.eprint(LOCK_HELD_MESSAGE)?;
@@ -111,8 +111,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
 #[cfg(test)]
 mod tests {
     use crate::cli::CliOut;
-    use crate::py::path::PyPath;
-    use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock};
+    use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock_path};
 
     const CHILD: &str = "SM_I_LOCK_CHILD";
 
@@ -160,7 +159,7 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let h = d.path().join("sm");
-        let held = catchup_lock(&PyPath::new(h.to_str().unwrap())).unwrap();
+        let held = catchup_lock_path(&h).unwrap();
         assert!(held.is_some());
         let name = "cli::upkeep::tests::a_held_catchup_lock_stops_every_manual_run_that_writes";
         let st = std::process::Command::new(std::env::current_exe().unwrap())

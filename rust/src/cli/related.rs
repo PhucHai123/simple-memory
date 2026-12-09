@@ -79,7 +79,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     ))?;
     let mut ids = vec![target.id];
     ids.extend(related.iter().map(|r| r.item.id.clone()));
-    log_usage("related", &ids, None, None, None)?;
+    log_usage("related", &ids, None, &[], None)?;
     Ok(0)
 }
 

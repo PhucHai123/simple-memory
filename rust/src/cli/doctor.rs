@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::cli::CliOut;
 use crate::cli::args::bool_arg;
 use crate::error::SmError;
-use crate::service::doctor::{repo_folder_roots, run_doctor};
+use crate::service::doctor::{repo_folder_roots_val, run_doctor};
 
 fn json_truthy(v: &Value) -> bool {
     match v {
@@ -40,7 +40,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         out.eprint(&line)?;
     }
     if imports {
-        for line in repo_folder_roots(&crate::config::load_config(None)?)? {
+        for line in repo_folder_roots_val(&crate::config::load_config_value(None)?)? {
             out.eprint(&line)?;
         }
     }
@@ -106,10 +106,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
                 }
             }
         }
-        let row_json = match row.as_ref() {
-            Some(r) => Some(super::py_to_json(r)?).filter(json_truthy),
-            None => None,
-        };
+        let row_json = row.clone().filter(json_truthy);
         let shown = match &row_json {
             Some(r) => super::json_compact_spaced(r),
             None => "none".into(),

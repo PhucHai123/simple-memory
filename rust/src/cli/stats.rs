@@ -218,9 +218,7 @@ fn print_stats(st: &Stats, out: &mut CliOut) -> Result<(), SmError> {
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let st = run_stats(float_arg(m, "days"), None, None)?;
     if str_arg(m, "format") == "json" {
-        out.print(&super::json_compact_spaced(&super::py_to_json(
-            &st.value(),
-        )?))?;
+        out.print(&super::json_compact_spaced(&st.json_value()))?;
     } else {
         print_stats(&st, out)?;
     }

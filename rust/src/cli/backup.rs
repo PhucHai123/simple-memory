@@ -4,24 +4,20 @@ use clap::ArgMatches;
 
 use crate::cli::CliOut;
 use crate::cli::args::opt_int_arg;
-use crate::config::{get_db_path, load_config};
+use crate::config::{db_path_for, load_config_value};
 use crate::error::{Base, SmError};
-use crate::py::int::{self, Int};
 use crate::service::backup::run_backup;
-use crate::service::import_::cfg_get;
+use crate::service::import_::{cfg2_val, int_of_val};
 
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let keep = match opt_int_arg(m, "keep") {
-        None => int::from_value(cfg_get(cfg_get(&load_config(None)?, "backup")?, "keep")?)?,
-        Some(k) => match k.text.parse::<i64>() {
-            Ok(i) => Int::I64(i),
-            Err(_) => Int::Big(k.text.clone()),
-        },
+        None => int_of_val(cfg2_val(&load_config_value(None)?, "backup", "keep")?)?.to_string(),
+        Some(k) => k.text.clone(),
     };
     let res = match run_backup(&keep, None) {
         // run_backup's one RuntimeError: the copy failed quick_check, whose cell list is SQLite's.
         Err(e) if e.is(Base::Runtime) => {
-            let db = get_db_path(None)?;
+            let db = db_path_for(None)?.display().to_string();
             out.eprint(&format!(
                 "error: the backup copy of {db} does not pass quick_check, so it was not kept"
             ))?;

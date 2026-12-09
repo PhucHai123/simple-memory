@@ -10,7 +10,6 @@ use crate::config::{
 use crate::core::path::{ensure_dir, expand_tilde, fs_path};
 use crate::core::text::{check_utf8, quote_str, splitlines};
 use crate::error::SmError;
-use crate::py::value::PyValue;
 use crate::store::connect::connect;
 
 pub const CONFIG_HEADER: &str = "\
@@ -297,13 +296,6 @@ pub fn hook_snippet_json(harness: &str, binary: &str) -> Result<Value, SmError> 
         quote_str(harness),
         names.join(", ")
     )))
-}
-
-/// Stream C boundary wrapper returning `PyValue` for `cli/setup.rs`.
-pub fn hook_snippet(harness: &str, binary: &str) -> Result<PyValue, SmError> {
-    Ok(crate::py::json::from_json(&hook_snippet_json(
-        harness, binary,
-    )?))
 }
 
 #[cfg(test)]

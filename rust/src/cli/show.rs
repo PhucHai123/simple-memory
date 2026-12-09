@@ -64,6 +64,6 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         out.eprint(&format!("error: {}", SmError::not_found(id).msg))?;
     }
     let ids: Vec<String> = found.iter().map(|it| it.id.clone()).collect();
-    log_usage("show", &ids, None, None, None)?;
+    log_usage("show", &ids, None, &[], None)?;
     Ok(if missing.is_empty() { 0 } else { 1 })
 }

@@ -5,7 +5,6 @@ pub mod proposal;
 pub mod tasklog;
 pub mod transcript;
 
-use std::borrow::Cow;
 use std::io::BufRead;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,6 @@ use std::path::{Path, PathBuf};
 use crate::core::item::Item;
 use crate::error::{Base, SmError};
 use crate::py::path::PyPath;
-use crate::py::value::{PyValue, type_name};
 
 /// An error raised while reading, parsing or converting the source file `path`, for an import of
 /// a path the user named: one line that names the file, in a class the CLI prints as
@@ -184,81 +182,6 @@ impl TextLines {
     }
 }
 
-/// Python `bool(value)`.
-pub(crate) fn truthy(v: &PyValue) -> bool {
-    match v {
-        PyValue::None => false,
-        PyValue::Bool(b) => *b,
-        PyValue::Int(s) => s != "0",
-        PyValue::Float(x) => *x != 0.0,
-        PyValue::Str(s) => !s.is_empty(),
-        PyValue::Bytes(b) => !b.is_empty(),
-        PyValue::List(v) | PyValue::Tuple(v) | PyValue::Set(v) => !v.is_empty(),
-        PyValue::Dict(d) => !d.is_empty(),
-        PyValue::Date(_) | PyValue::DateTime(_) | PyValue::Time(_) | PyValue::Cycle(_) => true,
-    }
-}
-
-/// `for x in value`: the items Python's iteration gives, or its TypeError.
-/// Items are borrowed, never cloned: a deep clone of a list nested thousands deep would
-/// overflow the stack.
-pub(crate) fn iterate(v: &PyValue) -> Result<Vec<Cow<'_, PyValue>>, SmError> {
-    let not_iterable = |name: &str| Err(SmError::type_(format!("'{name}' object is not iterable")));
-    match v {
-        PyValue::List(v) | PyValue::Tuple(v) | PyValue::Set(v) => {
-            Ok(v.iter().map(Cow::Borrowed).collect())
-        }
-        PyValue::Dict(d) => Ok(d.iter().map(|(k, _)| Cow::Borrowed(k)).collect()),
-        PyValue::Str(s) => Ok(s
-            .chars()
-            .map(|c| Cow::Owned(PyValue::Str(c.to_string())))
-            .collect()),
-        PyValue::Bytes(b) => Ok(b
-            .iter()
-            .map(|&x| Cow::Owned(PyValue::int(i64::from(x))))
-            .collect()),
-        PyValue::None => not_iterable("NoneType"),
-        PyValue::Bool(_) => not_iterable("bool"),
-        PyValue::Int(_) => not_iterable("int"),
-        PyValue::Float(_) => not_iterable("float"),
-        PyValue::Date(_) => not_iterable("datetime.date"),
-        PyValue::DateTime(_) => not_iterable("datetime.datetime"),
-        PyValue::Time(_) => not_iterable("datetime.time"),
-        PyValue::Cycle(_) => not_iterable("list"),
-    }
-}
-
-/// `data.get(key)` on a str key.
-pub(crate) fn dict_get<'a>(data: &'a [(PyValue, PyValue)], key: &str) -> Option<&'a PyValue> {
-    data.iter()
-        .find(|(k, _)| matches!(k, PyValue::Str(s) if s == key))
-        .map(|(_, v)| v)
-}
-
-/// A Python str.
-pub(crate) fn s(v: &str) -> PyValue {
-    PyValue::Str(v.into())
-}
-
-/// `value.get(key)` where `value` must be a dict (`(row.get("message") or {}).get(...)`):
-/// any other type raises the AttributeError Python gives.
-pub(crate) fn get_attr<'a>(v: &'a PyValue, key: &str) -> Result<Option<&'a PyValue>, SmError> {
-    match v {
-        PyValue::Dict(d) => Ok(dict_get(d, key)),
-        other => {
-            let tp = match other {
-                PyValue::Date(_) => "datetime.date",
-                PyValue::DateTime(_) => "datetime.datetime",
-                _ => type_name(other),
-            };
-            Err(SmError::from_python(
-                "AttributeError",
-                format!("'{tp}' object has no attribute 'get'"),
-            ))
-        }
-    }
-}
-
 /// A temp root with no symlink in its path, so a test's resolved paths are its literal ones:
 /// on macOS `/tmp` links to `/private/tmp`; on Linux `/tmp` is a plain folder.
 #[cfg(test)]
@@ -281,35 +204,6 @@ mod tests {
         );
         let got: Vec<&str> = got.iter().map(PyPath::as_str).collect();
         assert_eq!(got, ["/a", "/b/a", "/b/a/x", "/b/a-b/x"]);
-    }
-
-    #[test]
-    fn get_on_a_non_dict_is_attribute_error() {
-        let e = get_attr(&PyValue::Str("x".into()), "content").unwrap_err();
-        assert_eq!(
-            e.python_text(),
-            "AttributeError: 'str' object has no attribute 'get'"
-        );
-        let d = PyValue::Dict(vec![(PyValue::Str("a".into()), PyValue::int(1))]);
-        assert_eq!(get_attr(&d, "a").unwrap(), Some(&PyValue::int(1)));
-        assert_eq!(get_attr(&d, "b").unwrap(), None);
-    }
-
-    #[test]
-    fn time_values_act_as_python_datetime_time() {
-        // Python 3.15.1: bool(time(1, 2)) is True, type name `time`, iter() raises
-        let t = PyValue::Time(crate::py::value::Time {
-            hour: 1,
-            minute: 2,
-            second: 0,
-            microsecond: 0,
-        });
-        assert!(truthy(&t));
-        assert_eq!(type_name(&t), "time");
-        assert_eq!(
-            iterate(&t).unwrap_err().python_text(),
-            "TypeError: 'datetime.time' object is not iterable"
-        );
     }
 
     #[test]

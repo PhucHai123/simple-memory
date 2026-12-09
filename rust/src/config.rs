@@ -14,9 +14,6 @@ use crate::core::path::{expand_tilde, file_name_str, normalize_path, resolve_pat
 use crate::core::refs::{RepoRoots, key_marker, key_segment, root_tail};
 use crate::core::text::{format_float, quote_str};
 use crate::error::{Base, SmError};
-// Edge types kept for Stream C callers (`cli/*`) until the delete step removes them.
-use crate::py::path::PyPath;
-use crate::py::value::PyValue;
 
 /// Native `home` directory: `home`, else `$SIMPLE_MEMORY_HOME` when non-empty, else `~/.simple-memory`.
 pub fn home_dir_for(home: Option<&str>) -> Result<PathBuf, SmError> {
@@ -32,16 +29,6 @@ pub fn home_dir_for(home: Option<&str>) -> Result<PathBuf, SmError> {
 /// Native `<home>/memory.db` path.
 pub fn db_path_for(home: Option<&str>) -> Result<PathBuf, SmError> {
     Ok(home_dir_for(home)?.join("memory.db"))
-}
-
-/// Edge wrapper for `cli/*`: `get_home(home)` returning `PyPath`.
-pub fn get_home(home: Option<&str>) -> Result<PyPath, SmError> {
-    Ok(PyPath::new(&home_dir_for(home)?.to_string_lossy()))
-}
-
-/// Edge wrapper for `cli/*`: `get_db_path(home)` returning `PyPath`.
-pub fn get_db_path(home: Option<&str>) -> Result<PyPath, SmError> {
-    Ok(PyPath::new(&db_path_for(home)?.to_string_lossy()))
 }
 
 fn tbl(pairs: Vec<(&str, toml::Value)>) -> toml::Value {
@@ -132,131 +119,6 @@ pub fn defaults_value() -> toml::Value {
             tbl(vec![("interval_hours", int(24)), ("keep", int(7))]),
         ),
     ])
-}
-
-/// Convert a `toml::Value` to `PyValue` at the Stream C edge.
-pub(crate) fn toml_to_py(v: &toml::Value) -> PyValue {
-    match v {
-        toml::Value::String(s) => PyValue::Str(s.clone()),
-        toml::Value::Integer(i) => PyValue::int(*i),
-        toml::Value::Float(f) => PyValue::Float(*f),
-        toml::Value::Boolean(b) => PyValue::Bool(*b),
-        toml::Value::Datetime(dt) => {
-            use crate::py::value::{Date, DateTime, Time};
-            let to_date = |d: toml::value::Date| Date {
-                year: i32::from(d.year),
-                month: u32::from(d.month),
-                day: u32::from(d.day),
-            };
-            match (dt.date, dt.time, dt.offset) {
-                (Some(d), Some(t), off) => {
-                    let tz = off.map(|o| match o {
-                        toml::value::Offset::Z => 0,
-                        toml::value::Offset::Custom { minutes } => i32::from(minutes) * 60,
-                    });
-                    PyValue::DateTime(DateTime {
-                        date: to_date(d),
-                        hour: u32::from(t.hour),
-                        minute: u32::from(t.minute),
-                        second: u32::from(t.second.unwrap_or(0)),
-                        microsecond: t.nanosecond.unwrap_or(0) / 1000,
-                        tz,
-                    })
-                }
-                (Some(d), None, _) => PyValue::Date(to_date(d)),
-                (None, Some(t), _) => PyValue::Time(Time {
-                    hour: u32::from(t.hour),
-                    minute: u32::from(t.minute),
-                    second: u32::from(t.second.unwrap_or(0)),
-                    microsecond: t.nanosecond.unwrap_or(0) / 1000,
-                }),
-                (None, None, _) => PyValue::Str(dt.to_string()),
-            }
-        }
-        toml::Value::Array(items) => PyValue::List(items.iter().map(toml_to_py).collect()),
-        toml::Value::Table(map) => PyValue::Dict(
-            map.iter()
-                .map(|(k, val)| (PyValue::Str(k.clone()), toml_to_py(val)))
-                .collect(),
-        ),
-    }
-}
-
-/// Convert a `PyValue` back to `toml::Value` at the Stream C edge.
-pub(crate) fn py_to_toml(v: &PyValue) -> Result<toml::Value, SmError> {
-    match v {
-        PyValue::Bool(b) => Ok(toml::Value::Boolean(*b)),
-        PyValue::Int(s) => s
-            .parse::<i64>()
-            .map(toml::Value::Integer)
-            .map_err(|_| SmError::value(format!("integer {s} out of TOML i64 range"))),
-        PyValue::Float(f) => Ok(toml::Value::Float(*f)),
-        PyValue::Str(s) => Ok(toml::Value::String(s.clone())),
-        PyValue::List(items) => Ok(toml::Value::Array(
-            items
-                .iter()
-                .map(py_to_toml)
-                .collect::<Result<Vec<_>, _>>()?,
-        )),
-        PyValue::Dict(pairs) => {
-            let mut m = toml::Table::new();
-            for (k, val) in pairs {
-                let PyValue::Str(ks) = k else {
-                    return Err(SmError::type_(format!(
-                        "expected string or bytes-like object, got '{}'",
-                        k.tp_name()
-                    )));
-                };
-                m.insert(ks.clone(), py_to_toml(val)?);
-            }
-            Ok(toml::Value::Table(m))
-        }
-        PyValue::Date(d) => Ok(toml::Value::Datetime(toml::value::Datetime {
-            date: Some(toml::value::Date {
-                year: d.year as u16,
-                month: d.month as u8,
-                day: d.day as u8,
-            }),
-            time: None,
-            offset: None,
-        })),
-        PyValue::Time(t) => Ok(toml::Value::Datetime(toml::value::Datetime {
-            date: None,
-            time: Some(toml::value::Time {
-                hour: t.hour as u8,
-                minute: t.minute as u8,
-                second: Some(t.second as u8),
-                nanosecond: Some(t.microsecond * 1000),
-            }),
-            offset: None,
-        })),
-        PyValue::DateTime(dt) => Ok(toml::Value::Datetime(toml::value::Datetime {
-            date: Some(toml::value::Date {
-                year: dt.date.year as u16,
-                month: dt.date.month as u8,
-                day: dt.date.day as u8,
-            }),
-            time: Some(toml::value::Time {
-                hour: dt.hour as u8,
-                minute: dt.minute as u8,
-                second: Some(dt.second as u8),
-                nanosecond: Some(dt.microsecond * 1000),
-            }),
-            offset: dt.tz.map(|s| {
-                if s == 0 {
-                    toml::value::Offset::Z
-                } else {
-                    toml::value::Offset::Custom {
-                        minutes: (s / 60) as i16,
-                    }
-                }
-            }),
-        })),
-        other => Err(SmError::type_(format!(
-            "config value {} has no TOML form here",
-            other.py_repr()
-        ))),
-    }
 }
 
 /// `NOTES`: the one-line note `config_toml(commented=True)` writes above a section or key.
@@ -436,11 +298,6 @@ pub fn load_config_value(home: Option<&str>) -> Result<toml::Value, SmError> {
         }
     }
     Ok(default)
-}
-
-/// Edge wrapper for `cli/*`: `load_config(home)` returning `PyValue`.
-pub fn load_config(home: Option<&str>) -> Result<PyValue, SmError> {
-    load_config_value(home).map(|v| toml_to_py(&v))
 }
 
 /// One warning line per section or key config.toml sets that DEFAULTS does not name, and per
@@ -632,18 +489,6 @@ pub fn config_toml_value(cfg: &toml::Value, commented: bool) -> Result<String, S
         }
     }
     Ok(lines.join("\n") + "\n")
-}
-
-/// Edge wrapper for `cli/setup.rs`: `config_toml(&PyValue, commented)`.
-pub fn config_toml(cfg: &PyValue, commented: bool) -> Result<String, SmError> {
-    if !matches!(cfg, PyValue::Dict(_)) {
-        return Err(SmError::new(
-            Base::Other,
-            "AttributeError",
-            format!("'{}' object has no attribute 'items'", cfg.tp_name()),
-        ));
-    }
-    config_toml_value(&py_to_toml(cfg)?, commented)
 }
 
 // ---------------------------------------------------------------- scopes
@@ -1158,8 +1003,8 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let home = h.path().to_str().unwrap();
         assert_eq!(
-            get_db_path(Some(home)).unwrap().as_str(),
-            format!("{home}/memory.db")
+            db_path_for(Some(home)).unwrap(),
+            std::path::PathBuf::from(format!("{home}/memory.db"))
         );
         let code = h.path().join("code");
         std::fs::create_dir_all(code.join("proj-wt")).unwrap();

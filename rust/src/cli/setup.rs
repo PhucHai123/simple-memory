@@ -4,9 +4,9 @@ use clap::ArgMatches;
 
 use crate::cli::CliOut;
 use crate::cli::args::str_arg;
-use crate::config::{config_toml, get_home, load_config, unknown_keys};
+use crate::config::{config_toml_value, home_dir_for, load_config_value, unknown_keys};
 use crate::error::SmError;
-use crate::service::setup::{HOOK_TARGETS, hook_binary, hook_snippet, run_init};
+use crate::service::setup::{HOOK_TARGETS, hook_binary, hook_snippet_json, run_init};
 
 pub fn run_init_cmd(out: &mut CliOut) -> Result<i32, SmError> {
     for line in run_init(None)? {
@@ -15,10 +15,10 @@ pub fn run_init_cmd(out: &mut CliOut) -> Result<i32, SmError> {
     out.print(
         "next: sm hooks print claude-code (or agy), then merge it into the hook file it names",
     )?;
-    match load_config(None) {
+    match load_config_value(None) {
         Ok(_) => out.print(&format!(
             "next: if you have task logs or handoffs, set [upkeep] tasklog_roots and handoff_dirs in {}, then run sm import catch-up",
-            get_home(None)?.join("config.toml")
+            home_dir_for(None)?.join("config.toml").display()
         ))?,
         Err(e) => out.eprint(&format!("warning: {}", super::one_line(&e.msg)))?,
     }
@@ -26,11 +26,11 @@ pub fn run_init_cmd(out: &mut CliOut) -> Result<i32, SmError> {
 }
 
 pub fn run_config_cmd(out: &mut CliOut) -> Result<i32, SmError> {
-    let cfg = load_config(None)?;
+    let cfg = load_config_value(None)?;
     for line in unknown_keys(None)? {
         out.eprint(&line)?;
     }
-    out.write(&config_toml(&cfg, false)?)?;
+    out.write(&config_toml_value(&cfg, false)?)?;
     Ok(0)
 }
 
@@ -40,7 +40,7 @@ pub fn run_hooks_print_cmd(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmEr
     if let Some(note) = note {
         out.eprint(&note)?;
     }
-    let snippet = super::py_to_json(&hook_snippet(harness, &binary)?)?;
+    let snippet = hook_snippet_json(harness, &binary)?;
     let rendered =
         serde_json::to_string_pretty(&snippet).map_err(|e| SmError::value(e.to_string()))?;
     out.print(&rendered)?;

@@ -29,7 +29,6 @@ use serde::Serialize;
 
 use crate::cli::args::Exit;
 use crate::error::{Base, SmError};
-use crate::py::value::PyValue;
 
 enum OutInner {
     Std(io::BufWriter<io::Stdout>),
@@ -180,47 +179,6 @@ pub(crate) fn json_compact_spaced(v: &serde_json::Value) -> String {
     v.serialize(&mut ser)
         .expect("serializing serde_json::Value into Vec cannot fail");
     String::from_utf8(buf).expect("serde_json always writes UTF-8")
-}
-
-/// Edge conversion from `PyValue` (Stream B boundary) to `serde_json::Value`.
-pub(crate) fn py_to_json(v: &PyValue) -> Result<serde_json::Value, SmError> {
-    use serde_json::{Map, Number, Value as J};
-    Ok(match v {
-        PyValue::None => J::Null,
-        PyValue::Bool(b) => J::Bool(*b),
-        PyValue::Int(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                J::Number(i.into())
-            } else if let Ok(u) = s.parse::<u64>() {
-                J::Number(u.into())
-            } else {
-                return Err(SmError::value(format!("integer out of JSON range: {s}")));
-            }
-        }
-        PyValue::Float(f) => Number::from_f64(*f)
-            .map(J::Number)
-            .ok_or_else(|| SmError::value(format!("non-finite float in JSON: {f}")))?,
-        PyValue::Str(s) => J::String(s.clone()),
-        PyValue::List(xs) | PyValue::Tuple(xs) => {
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs {
-                out.push(py_to_json(x)?);
-            }
-            J::Array(out)
-        }
-        PyValue::Dict(pairs) => {
-            let mut map = Map::with_capacity(pairs.len());
-            for (k, val) in pairs {
-                let key = match k {
-                    PyValue::Str(s) => s.clone(),
-                    other => other.py_str(),
-                };
-                map.insert(key, py_to_json(val)?);
-            }
-            J::Object(map)
-        }
-        other => J::String(other.py_str()),
-    })
 }
 
 

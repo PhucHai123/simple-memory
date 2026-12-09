@@ -22,7 +22,6 @@ use crate::core::path::{
 use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
 use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
 use crate::error::{Base, SmError};
-use crate::py::value::PyValue;
 use crate::service::import_::{
     cfg_get_val, float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name,
 };
@@ -1090,25 +1089,6 @@ pub fn capture_sessions_val(
         counts,
         by_repo: pairs.into_iter().collect(),
     })
-}
-
-/// Stream C boundary wrapper taking `&PyValue` (called by `cli/import.rs`).
-pub fn capture_sessions(
-    home: Option<&str>,
-    cfg: &PyValue,
-    dry_run: bool,
-    since_days: Option<f64>,
-    limit: Option<i64>,
-    now: Option<f64>,
-) -> Result<CaptureResult, SmError> {
-    capture_sessions_val(
-        home,
-        &crate::config::py_to_toml(cfg)?,
-        dry_run,
-        since_days,
-        limit,
-        now,
-    )
 }
 
 /// `run(home, cfg, dry_run=...)`: catch-up part (F1), at most `[capture] max_per_run` cards.

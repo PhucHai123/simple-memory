@@ -14,7 +14,7 @@ use crate::core::redact::redact_text;
 use crate::core::text::{char_slice, format_float, quote_str};
 use crate::error::SmError;
 use crate::py::path::PyPath;
-use crate::py::value::{PyValue, type_name};
+
 use crate::sources::PathScan;
 use crate::sources::automemory::{
     MemoryFile, SOURCE_PREFIX, discover, parse_memory_file, to_item, transcript_cwd,
@@ -26,17 +26,6 @@ use crate::store::connect::{connect, execute_waiting_for_lock};
 use crate::store::items::{put_items_batch, retire_item, sync_source_items};
 
 // ---------------------------------------------------------------- config values
-
-/// Stream C boundary helper: `cfg[key]` on a `PyValue` config (called by `cli/backup.rs`).
-pub(crate) fn cfg_get<'a>(v: &'a PyValue, key: &str) -> Result<&'a PyValue, SmError> {
-    match v {
-        PyValue::Dict(d) => crate::sources::dict_get(d, key).ok_or_else(|| SmError::key(key)),
-        other => Err(SmError::type_(format!(
-            "'{}' object is not subscriptable",
-            type_name(other)
-        ))),
-    }
-}
 
 pub(crate) fn toml_type_name(v: &toml::Value) -> &'static str {
     match v {
