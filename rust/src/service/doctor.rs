@@ -393,7 +393,7 @@ fn automemory_lag(conn: &Connection, cfg: &toml::Value) -> Result<Option<Automem
         .iter()
         .zip(current)
         .filter(|(_, current)| !current)
-        .map(|((mf, _), _)| mf.path.as_str().to_string())
+        .map(|((mf, _), _)| mf.path.to_string_lossy().into_owned())
         .collect();
     Ok(Some(AutomemoryLag {
         automemory_files: plan.sources.len() as i64,

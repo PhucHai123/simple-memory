@@ -13,7 +13,6 @@ use crate::core::path::{expand_tilde, file_name_str, normalize_path, path_mtime}
 use crate::core::redact::redact_text;
 use crate::core::text::{char_slice, format_float, quote_str};
 use crate::error::SmError;
-use crate::py::path::PyPath;
 
 use crate::sources::PathScan;
 use crate::sources::automemory::{
@@ -354,12 +353,7 @@ pub fn run_import(
         one_per_source(files)
     };
     let items = match kind.as_str() {
-        // Stream C boundary: sources::tasklog::load_tasklogs returns Scan (PyPath).
-        "tasklog" => {
-            let (files, refused) = load_tasklogs(path)?;
-            let files = files.into_iter().map(|(p, it)| (p.to_os(), it)).collect();
-            scanned((files, refused))
-        }
+        "tasklog" => scanned(load_tasklogs(path)?),
         "handoff" => scanned(load_handoffs(path, Some(&repo_roots_val(&cfg)?))?),
         "proposal" => {
             let (items, n) = load_proposals_with_rejects(path)?;
@@ -427,9 +421,7 @@ fn project_repo(
     repo_aliases: &Aliases,
     roots: &[String],
 ) -> Result<Option<String>, SmError> {
-    // Stream C boundary: sources::automemory::transcript_cwd takes &PyPath.
-    let proj_py = PyPath::new(&project.to_string_lossy());
-    if let Some(cwd) = transcript_cwd(&proj_py)?.filter(|c| !c.is_empty()) {
+    if let Some(cwd) = transcript_cwd(project)?.filter(|c| !c.is_empty()) {
         let repo = resolve_repo(Some(&cwd), repo_aliases, roots)?;
         if repo != "unassigned" && repo != "global" {
             return Ok(Some(repo));
@@ -454,23 +446,26 @@ pub fn plan_automemory(
         yaml_errors: 0,
     };
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
-    // Stream C boundary: sources::automemory::{discover, parse_memory_file} take PyPath.
-    let root_py = PyPath::new(&root.to_string_lossy());
-    for path in discover(&root_py)? {
-        let project = path.parent().parent();
-        plan.sources
-            .insert(format!("{SOURCE_PREFIX}{}/{}", project.name(), path.name()));
+    for path in discover(root)? {
+        // discover gives <root>/<project>/memory/<note>.md
+        let project = path.parent().and_then(Path::parent).unwrap_or(root);
+        plan.sources.insert(format!(
+            "{SOURCE_PREFIX}{}/{}",
+            file_name_str(project),
+            file_name_str(&path)
+        ));
         // reading, parsing or converting one note raises for that note alone
         let Ok(mf) = parse_memory_file(&path) else {
-            plan.unreadable.push(path.as_str().to_string());
+            plan.unreadable.push(path.to_string_lossy().into_owned());
             continue;
         };
-        if !repos.contains_key(project.as_str()) {
-            let r = project_repo(&project.to_os(), repo_aliases, roots)?;
-            repos.insert(project.as_str().to_string(), r);
+        let key = project.to_string_lossy().into_owned();
+        if !repos.contains_key(&key) {
+            let r = project_repo(project, repo_aliases, roots)?;
+            repos.insert(key.clone(), r);
         }
-        let Some(repo) = repos[project.as_str()].clone() else {
-            plan.unmapped.push(path.as_str().to_string());
+        let Some(repo) = repos[&key].clone() else {
+            plan.unmapped.push(path.to_string_lossy().into_owned());
             continue;
         };
         plan.yaml_errors += i64::from(mf.yaml_error);

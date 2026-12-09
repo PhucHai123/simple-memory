@@ -3,6 +3,7 @@
 //! `type`, `tag`, `evidence`, `as_of`, `modified`), then the body. The repo is resolved by the
 //! caller.
 
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -13,9 +14,9 @@ use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, v
 use crate::core::refs::item_refs;
 use crate::core::tags::VALID_TAGS;
 use crate::error::{Base, SmError};
-use crate::py::path::PyPath;
 use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str};
-use crate::sources::{TextLines, mtime, sorted_paths};
+use crate::core::path::{file_name_str, glob_pattern, path_mtime, path_stem, sorted_pathbufs};
+use crate::sources::TextLines;
 
 pub const SOURCE_PREFIX: &str = "automemory:";
 const FALLBACK_KEYS: [&str; 7] = [
@@ -36,7 +37,7 @@ const CWD_SCAN_LINES: usize = 200;
 /// The `MemoryFile` dataclass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryFile {
-    pub path: PyPath,
+    pub path: PathBuf,
     pub project_dir: String,
     pub name: String,
     pub title: String,
@@ -51,26 +52,25 @@ pub struct MemoryFile {
 impl MemoryFile {
     /// `MemoryFile.source`.
     pub fn source(&self) -> String {
-        format!("{SOURCE_PREFIX}{}/{}", self.project_dir, self.path.name())
+        format!("{SOURCE_PREFIX}{}/{}", self.project_dir, file_name_str(&self.path))
     }
 }
 
 /// `discover(root)`: every memory file except the MEMORY.md index; a missing root is an error,
 /// never zero files.
-pub fn discover(root: &PyPath) -> Result<Vec<PyPath>, SmError> {
+pub fn discover(root: &Path) -> Result<Vec<PathBuf>, SmError> {
     if !root.is_dir() {
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
-            format!("automemory root not found: {root}"),
+            format!("automemory root not found: {}", root.display()),
         ));
     }
-    let found = root
-        .glob("*/memory/*.md")?
+    let found = glob_pattern(root, "*/memory/*.md")?
         .into_iter()
-        .filter(|p| p.name() != "MEMORY.md" && p.is_file())
+        .filter(|p| file_name_str(p) != "MEMORY.md" && p.is_file())
         .collect();
-    Ok(sorted_paths(found))
+    Ok(sorted_pathbufs(found))
 }
 
 fn split_lines(text: &str, keepends: bool) -> Vec<&str> {
@@ -197,8 +197,8 @@ fn text_of(value: Option<&YamlOwned>) -> String {
 
 /// `parse_memory_file(path)`: raises on a file that is not UTF-8, a field that cannot convert, or
 /// a note with no name, description or body (its item would hold only the file name).
-pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
-    let text = read_utf8_strict(&path.to_os())?;
+pub fn parse_memory_file(path: &Path) -> Result<MemoryFile, SmError> {
+    let text = read_utf8_strict(path)?;
     let (front, body) = split_frontmatter(&text);
     let (fields, yaml_error) = match &front {
         Some(f) => fields(f),
@@ -216,7 +216,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         ));
     }
     let name = match name {
-        n if n.is_empty() => path.stem().to_string(),
+        n if n.is_empty() => path_stem(path).to_string(),
         n => n,
     };
     let title = match description {
@@ -228,7 +228,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         Some(v) => v,
         None => match as_of_of(get("as_of"))? {
             Some(v) => v,
-            None => epoch_to_as_of(mtime(path)?)?,
+            None => epoch_to_as_of(path_mtime(path)?)?,
         },
     };
     check_stored_as_of(&as_of)?;
@@ -237,8 +237,12 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         t => t,
     };
     Ok(MemoryFile {
-        path: path.clone(),
-        project_dir: path.parent().parent().name().to_string(),
+        path: path.to_path_buf(),
+        project_dir: path
+            .parent()
+            .and_then(Path::parent)
+            .map_or("", file_name_str)
+            .to_string(),
         name,
         body: match body.trim() {
             "" => title.clone(),
@@ -276,7 +280,7 @@ pub fn to_item(mf: &MemoryFile, repo: &str) -> Item {
         tags: tags.join(", "),
         source: mf.source(),
         evidence: if mf.evidence.is_empty() {
-            mf.path.to_string()
+            mf.path.to_string_lossy().into_owned()
         } else {
             mf.evidence.clone()
         },
@@ -288,16 +292,16 @@ pub fn to_item(mf: &MemoryFile, repo: &str) -> Item {
 
 /// `transcript_cwd(project)`: the `cwd` of the first transcript line that has one, newest
 /// transcript first.
-pub fn transcript_cwd(project: &PyPath) -> Result<Option<String>, SmError> {
+pub fn transcript_cwd(project: &Path) -> Result<Option<String>, SmError> {
     let mut transcripts = Vec::new();
-    for p in project.glob("*.jsonl")? {
-        let t = mtime(&p)?;
+    for p in glob_pattern(project, "*.jsonl")? {
+        let t = path_mtime(&p)?;
         transcripts.push((t, p));
     }
     // sorted(..., reverse=True) is stable: equal times keep the glob order.
     transcripts.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, t) in &transcripts {
-        let mut lines = TextLines::open(t)?;
+        let mut lines = TextLines::open_path(t)?;
         let mut n = 0;
         while let Some(line) = lines.next_line()? {
             if n >= CWD_SCAN_LINES {
@@ -322,15 +326,15 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn write(dir: &std::path::Path, rel: &str, text: &str) -> PyPath {
+    fn write(dir: &Path, rel: &str, text: &str) -> PathBuf {
         let p = dir.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, text).unwrap();
-        PyPath::new(p.to_str().unwrap())
+        p
     }
 
-    fn set_mtime(p: &PyPath, secs: u64) {
-        let f = fs::File::options().write(true).open(p.to_os()).unwrap();
+    fn set_mtime(p: &Path, secs: u64) {
+        let f = fs::File::options().write(true).open(p).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
             .unwrap();
     }
@@ -385,7 +389,7 @@ mod tests {
             assert_eq!(item.tag, tag, "{meta:?}");
             assert_eq!(
                 item.evidence,
-                f.as_str(),
+                f.to_str().unwrap(),
                 "no metadata.evidence: the file path is the evidence"
             );
             assert_eq!(item.kind, "fact");
@@ -476,7 +480,7 @@ mod tests {
     fn parse_non_utf8_raises() {
         let d = tmp();
         let f = write(d.path(), "p/memory/latin.md", "");
-        fs::write(f.to_os(), b"caf\xe9\n").unwrap();
+        fs::write(&f, b"caf\xe9\n").unwrap();
         assert_eq!(
             parse_memory_file(&f).unwrap_err().python_name(),
             "UnicodeDecodeError"
@@ -489,14 +493,14 @@ mod tests {
         write(d.path(), "p/memory/MEMORY.md", "- index\n");
         let a = write(d.path(), "p/memory/a.md", "A\n");
         write(d.path(), "p/other/b.md", "B\n");
-        let root = PyPath::new(d.path().to_str().unwrap());
-        assert_eq!(discover(&root).unwrap(), [a]);
+        let root = d.path();
+        assert_eq!(discover(root).unwrap(), [a]);
         let e = discover(&root.join("nope")).unwrap_err();
         assert_eq!(
             e.python_text(),
             format!(
                 "FileNotFoundError: automemory root not found: {}/nope",
-                root
+                root.display()
             )
         );
     }
@@ -512,7 +516,7 @@ mod tests {
         );
         set_mtime(&old, 1_000);
         set_mtime(&new, 2_000);
-        let root = PyPath::new(d.path().to_str().unwrap());
+        let root = d.path();
         assert_eq!(
             transcript_cwd(&root.join("p")).unwrap().as_deref(),
             Some("/a/new")
@@ -610,7 +614,7 @@ mod tests {
         set_mtime(&old, 1_000);
         set_mtime(&late, 2_000);
         assert_eq!(
-            transcript_cwd(&PyPath::new(d.path().join("p").to_str().unwrap()))
+            transcript_cwd(&d.path().join("p"))
                 .unwrap()
                 .as_deref(),
             Some("/a/old")
@@ -682,7 +686,7 @@ mod tests {
         let d = tmp();
         let p = d.path().join("p");
         fs::create_dir_all(p.join("dir.jsonl")).unwrap();
-        let root = PyPath::new(p.to_str().unwrap());
+        let root = p.clone();
         assert_eq!(
             transcript_cwd(&root).unwrap_err().python_name(),
             "IsADirectoryError"

@@ -6,12 +6,10 @@ pub mod tasklog;
 pub mod transcript;
 
 use std::io::BufRead;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::core::item::Item;
 use crate::error::{Base, SmError};
-use crate::py::path::PyPath;
 
 /// An error raised while reading, parsing or converting the source file `path`, for an import of
 /// a path the user named: one line that names the file, in a class the CLI prints as
@@ -34,7 +32,7 @@ pub(crate) fn file_error(path: &str, e: SmError) -> SmError {
 }
 
 /// The files of a folder scan with their items, and `<path>: <reason>` for each file the parser
-/// refused (native `PathBuf` form).
+/// refused.
 pub type PathScan = (Vec<(PathBuf, Item)>, Vec<String>);
 
 /// `parse` on each file of a folder: an error raised while reading, parsing or converting one
@@ -65,53 +63,6 @@ pub(crate) fn parse_each_paths(
     (parsed, skipped)
 }
 
-/// The files of a folder scan with their items, and `<path>: <reason>` for each file the parser
-/// refused.
-pub type Scan = (Vec<SourceFile>, Vec<String>);
-
-/// `parse` on each file of a folder: an error raised while reading, parsing or converting one
-/// file skips that file, never the rest of the folder.
-pub(crate) fn parse_each(
-    files: Vec<PyPath>,
-    parse: impl Fn(&PyPath) -> Result<Item, SmError>,
-) -> Scan {
-    let (mut parsed, mut skipped) = (Vec::new(), Vec::new());
-    for f in files {
-        match parse(&f) {
-            Ok(item) => parsed.push((f, item)),
-            Err(e) => {
-                let msg = file_error(f.as_str(), e)
-                    .msg
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                skipped.push(if msg.starts_with(f.as_str()) {
-                    msg
-                } else {
-                    format!("{f}: {msg}")
-                });
-            }
-        }
-    }
-    (parsed, skipped)
-}
-
-/// `path.stat().st_mtime` (follows links): CPython's `sec + nsec * 1e-9`.
-pub(crate) fn mtime(p: &PyPath) -> Result<f64, SmError> {
-    let os = p.to_os();
-    let md = std::fs::metadata(&os).map_err(|e| SmError::from_io(&e, Some(&os)))?;
-    Ok(md.mtime() as f64 + md.mtime_nsec() as f64 * 1e-9)
-}
-
-/// A task log or handoff file of a scan and the item it gives.
-pub type SourceFile = (PyPath, Item);
-
-/// `sorted(paths)`: Python orders paths by `str(path).split("/")`.
-pub(crate) fn sorted_paths(mut paths: Vec<PyPath>) -> Vec<PyPath> {
-    paths.sort_by(|a, b| a.as_str().split('/').cmp(b.as_str().split('/')));
-    paths
-}
-
 /// A file read line by line, streamed, never read whole (transcripts reach 580 MB).
 pub(crate) struct TextLines {
     reader: std::io::BufReader<std::fs::File>,
@@ -127,12 +78,6 @@ impl TextLines {
         Ok(TextLines {
             reader: std::io::BufReader::new(file),
         })
-    }
-
-    /// `open()`: an OSError names the path; a folder is IsADirectoryError, as Python checks at
-    /// open time.
-    pub(crate) fn open(p: &PyPath) -> Result<TextLines, SmError> {
-        Self::open_path(&p.to_os())
     }
 
     /// The next line of `open(path, encoding="utf-8", errors="replace")`, `\n` included when it
@@ -197,12 +142,12 @@ mod tests {
 
     #[test]
     fn paths_sort_by_parts() {
-        let got = sorted_paths(
+        let got = crate::core::path::sorted_pathbufs(
             ["/b/a-b/x", "/b/a/x", "/b/a", "/a"]
-                .map(PyPath::new)
+                .map(PathBuf::from)
                 .to_vec(),
         );
-        let got: Vec<&str> = got.iter().map(PyPath::as_str).collect();
+        let got: Vec<&str> = got.iter().map(|p| p.to_str().unwrap()).collect();
         assert_eq!(got, ["/a", "/b/a", "/b/a/x", "/b/a-b/x"]);
     }
 
@@ -211,7 +156,7 @@ mod tests {
         let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
         let p = d.path().join("t.txt");
         std::fs::write(&p, b"a\r\nb\rc\n\r\nd").unwrap();
-        let mut lines = TextLines::open(&PyPath::new(p.to_str().unwrap())).unwrap();
+        let mut lines = TextLines::open_path(&p).unwrap();
         let mut got = Vec::new();
         while let Some(l) = lines.next_line().unwrap() {
             got.push(l);
@@ -225,14 +170,14 @@ mod tests {
         let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
         let p = d.path().join("t.bin");
         std::fs::write(&p, b"a\r\nb\rc\n\n\xffd").unwrap();
-        let mut lines = TextLines::open(&PyPath::new(p.to_str().unwrap())).unwrap();
+        let mut lines = TextLines::open_path(&p).unwrap();
         let mut got: Vec<Vec<u8>> = Vec::new();
         while let Some(l) = lines.next_bytes().unwrap() {
             got.push(l);
         }
         // Python: list(open(p, "rb")) == [b'a\r\n', b'b\rc\n', b'\n', b'\xffd']
         assert_eq!(got, [&b"a\r\n"[..], b"b\rc\n", b"\n", b"\xffd"]);
-        let dir = TextLines::open(&PyPath::new(d.path().to_str().unwrap()));
+        let dir = TextLines::open_path(d.path());
         assert_eq!(dir.err().unwrap().class, "IsADirectoryError");
     }
 }

@@ -10,8 +10,8 @@ use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, v
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
 use crate::error::{Base, SmError};
-use crate::py::path::PyPath;
-use crate::sources::{Scan, file_error, parse_each, sorted_paths};
+use crate::core::path::sorted_pathbufs;
+use crate::sources::{PathScan, file_error, parse_each_paths};
 
 /// Read a file as strict UTF-8, preserving OS error classes and `UnicodeDecodeError`.
 pub(crate) fn read_utf8_strict(path: &Path) -> Result<String, SmError> {
@@ -516,22 +516,18 @@ fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), SmError>
 
 /// `load_tasklogs(path)`: each file with its item; a file the parser refuses stops the import of
 /// that one file, and in a folder only skips that file.
-pub fn load_tasklogs(path: &str) -> Result<Scan, SmError> {
+pub fn load_tasklogs(path: &str) -> Result<PathScan, SmError> {
     let p = resolve_path(path)?;
     let p_str = path_to_string(&p);
     if p.is_file() {
         let item = parse_tasklog_file(&p_str).map_err(|e| file_error(&p_str, e))?;
-        return Ok((vec![(PyPath::new(&p_str), item)], Vec::new()));
+        return Ok((vec![(p, item)], Vec::new()));
     }
     if p.is_dir() {
         let mut found = Vec::new();
         collect_yaml_files(&p, &mut found)?;
-        let py_paths: Vec<PyPath> = found
-            .into_iter()
-            .map(|f| PyPath::new(&path_to_string(&f)))
-            .collect();
-        return Ok(parse_each(sorted_paths(py_paths), |f| {
-            parse_tasklog_file(f.as_str())
+        return Ok(parse_each_paths(sorted_pathbufs(found), |f| {
+            parse_tasklog_file(&path_to_string(f))
         }));
     }
     Err(SmError::new(
