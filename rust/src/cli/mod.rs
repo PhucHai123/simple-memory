@@ -25,7 +25,6 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 
 use clap::ArgMatches;
-use serde::Serialize;
 
 use crate::cli::args::Exit;
 use crate::error::{Base, SmError};
@@ -209,49 +208,6 @@ pub(crate) fn take_chars(s: &str, n: usize) -> &str {
         Some((i, _)) => &s[..i],
         None => s,
     }
-}
-
-/// Single-line JSON formatter with Python's `", "` and `": "` separators, keeping Unicode unescaped.
-struct SpacedFormatter;
-
-impl serde_json::ser::Formatter for SpacedFormatter {
-    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        writer.write_all(b": ")
-    }
-}
-
-/// Serialize a `serde_json::Value` onto one line with `", "` / `": "` separators and UTF-8 text.
-pub(crate) fn json_compact_spaced(v: &serde_json::Value) -> String {
-    let mut buf = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, SpacedFormatter);
-    v.serialize(&mut ser)
-        .expect("serializing serde_json::Value into Vec cannot fail");
-    String::from_utf8(buf).expect("serde_json always writes UTF-8")
 }
 
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.

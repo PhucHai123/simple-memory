@@ -496,7 +496,7 @@ fn print_query(
 ) -> Result<(), SmError> {
     let format = str_arg(m, "format");
     if format == "json" {
-        return out.print(&super::json_compact_spaced(&lookup_json(lk)));
+        return out.print(&dumps_spaced(&lookup_json(lk)));
     }
     let footer = footer_lines(lk, m, owned, limit);
     if lk.hits.is_empty() && footer.is_empty() {
