@@ -16,7 +16,7 @@ use crate::core::refs::item_refs;
 use crate::core::tags::VALID_TAGS;
 use crate::error::{Base, SmError};
 use crate::sources::TextLines;
-use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str};
+use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str, yaml11_timestamp};
 
 pub const SOURCE_PREFIX: &str = "automemory:";
 const FALLBACK_KEYS: [&str; 7] = [
@@ -179,7 +179,8 @@ fn as_of_of(value: Option<&YamlOwned>) -> Result<Option<String>, SmError> {
         Some(YamlOwned::Value(ScalarOwned::String(s))) if !s.trim().is_empty() => s.as_str(),
         _ => return Ok(None),
     };
-    match validate_as_of(Some(text), false, false) {
+    let text = yaml11_timestamp(text).unwrap_or_else(|| text.to_string());
+    match validate_as_of(Some(&text), false, false) {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.is(Base::Value) => Ok(None),
         Err(e) => Err(e),
@@ -620,6 +621,30 @@ mod tests {
         assert_eq!(
             (mf.name.as_str(), mf.title.as_str(), mf.yaml_error),
             (digits.as_str(), "98765432109876543210", false)
+        );
+    }
+
+    #[test]
+    fn modified_and_as_of_read_yaml11_timestamps() {
+        let d = tmp();
+        let iso = |s: &str| crate::core::item::validate_as_of(Some(s), false, false).unwrap();
+        let mf = parse_memory_file(&write(
+            d.path(),
+            "p/memory/s.md",
+            "---\nname: s\nmodified: 2026-10-25 10:30:00 +07:00\n---\nS\n",
+        ))
+        .unwrap();
+        assert_eq!(mf.as_of, iso("2026-10-25T10:30:00+07:00"));
+        let mf = parse_memory_file(&write(
+            d.path(),
+            "p/memory/t.md",
+            "---\nname: t\nmetadata:\n  modified: nope\n  as_of: 2026-10-25t10:30:00.25\n---\nT\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            mf.as_of,
+            iso("2026-10-25T10:30:00.25"),
+            "modified is not a date, so as_of is read"
         );
     }
 

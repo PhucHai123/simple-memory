@@ -2,6 +2,9 @@ use std::borrow::Cow;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use saphyr::{MappingOwned, Scalar, ScalarOwned, ScalarStyle, Tag, YamlLoader, YamlOwned};
 use saphyr_parser::{BufferedInput, Parser};
@@ -12,6 +15,56 @@ use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
 use crate::error::{Base, SmError};
 use crate::sources::{PathScan, file_error, parse_each_paths};
+
+/// A YAML 1.1 timestamp (the PyYAML resolver and constructor patterns): a date, or a date and
+/// time with `T`, `t` or spaces between, optional fraction, and an optional `Z` or offset that
+/// may follow a space and may be one or two hour digits.
+static YAML11_TIMESTAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:([0-9]{4})-([0-9]{2})-([0-9]{2})|([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:[Tt]|[ \t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(?:[ \t]*(Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)$",
+    )
+    .expect("YAML 1.1 timestamp pattern compiles")
+});
+
+/// `as_of` and `modified` written as a YAML 1.1 timestamp, as the YAML 1.1 loader gave it to
+/// `validate_as_of` (Python `str` of its date or datetime). YAML 1.2 reads these as text, and
+/// forms such as `2026-10-25 10:30:00 +07:00` or a lowercase `t` are not ISO 8601, so the date
+/// was lost to the file's mtime. None for any other text.
+pub(crate) fn yaml11_timestamp(text: &str) -> Option<String> {
+    let c = YAML11_TIMESTAMP_RE.captures(text)?;
+    if c.get(1).is_some() {
+        return Some(text.to_string());
+    }
+    let num = |i: usize| {
+        c.get(i)
+            .map_or(0, |m| m.as_str().parse::<u32>().unwrap_or(0))
+    };
+    let mut out = format!(
+        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+        &c[4],
+        num(5),
+        num(6),
+        num(7),
+        num(8),
+        num(9)
+    );
+    let fraction = c.get(10).map_or("", |m| m.as_str());
+    if fraction.bytes().any(|b| b != b'0') {
+        let micro: String = fraction
+            .chars()
+            .chain(std::iter::repeat('0'))
+            .take(6)
+            .collect();
+        out.push('.');
+        out.push_str(&micro);
+    }
+    match c.get(12) {
+        Some(sign) => out.push_str(&format!("{}{:02}:{:02}", sign.as_str(), num(13), num(14))),
+        None if c.get(11).is_some() => out.push_str("+00:00"),
+        None => {}
+    }
+    Some(out)
+}
 
 /// Read a file as strict UTF-8, preserving OS error classes and `UnicodeDecodeError`.
 pub(crate) fn read_utf8_strict(path: &Path) -> Result<String, SmError> {
@@ -529,6 +582,7 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     };
     let mut tags_str = get_str_or(&data, "state", "").trim().to_string();
     let raw_as_of = get_str_or(&data, "as_of", "").trim().to_string();
+    let raw_as_of = yaml11_timestamp(&raw_as_of).unwrap_or(raw_as_of);
     let as_of = match validate_as_of(Some(&raw_as_of), false, false) {
         Ok(v) => v,
         Err(e) if e.is(Base::Value) => {
@@ -1041,6 +1095,61 @@ mod tests {
             YamlOwned::Value(ScalarOwned::FloatingPoint(12345678901234567890.5.into())),
             "a long number with a decimal point is still a float"
         );
+    }
+
+    #[test]
+    fn as_of_reads_every_yaml11_timestamp_form() {
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let iso = |s: &str| crate::core::item::validate_as_of(Some(s), false, false).unwrap();
+        for (i, (written, same_as)) in [
+            ("2026-10-25 10:30:00 +07:00", "2026-10-25T10:30:00+07:00"),
+            ("2026-10-25t10:30:00", "2026-10-25T10:30:00"),
+            ("2026-10-25T10:30:00Z", "2026-10-25T10:30:00+00:00"),
+            ("2026-10-25 10:30:00 Z", "2026-10-25T10:30:00+00:00"),
+            ("2026-10-25", "2026-10-25T00:00:00"),
+            (
+                "2026-10-25T10:30:00.5+07:00",
+                "2026-10-25T10:30:00.500000+07:00",
+            ),
+            ("2026-1-5 1:30:00 -5", "2026-01-05T01:30:00-05:00"),
+            (
+                "2026-10-25\t\t10:30:00.1234567-03:30",
+                "2026-10-25T10:30:00.123456-03:30",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let it = parse_tasklog_file(&write(
+                d.path(),
+                &format!("t{i}.yaml"),
+                format!("id: t\nas_of: {written}\n").as_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(
+                (it.as_of.as_str(), it.tags.as_str()),
+                (iso(same_as).as_str(), ""),
+                "{written}"
+            );
+        }
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "body.yaml",
+            b"id: t\nas_of: 2026-10-25T10:30:00Z\nresults:\n  - 2026-10-25 10:30:00 +07:00\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            it.body, "Results:\n- 2026-10-25 10:30:00 +07:00",
+            "a timestamp in the body stays as written"
+        );
+        for not_one in [
+            "2026-10-25 10:30",
+            "2026-10-25T10:30:00+7:5",
+            "26-10-25",
+            "2026-10-25x",
+        ] {
+            assert_eq!(yaml11_timestamp(not_one), None, "{not_one}");
+        }
     }
 
     #[test]
