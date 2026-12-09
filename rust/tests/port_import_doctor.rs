@@ -2503,13 +2503,51 @@ fn alias_bomb_depth_7_is_refused_and_the_next_file_imported() {
 }
 
 /// A `=` value key whose value leads back to its own mapping (PyYAML 6.0.3 recurses until
-/// RecursionError, which no caller catches) is a YAML error at that mapping.
+/// RecursionError, which no caller catches) is a YAML error at that alias: YAML 1.2 has no `=`
+/// key, and an alias inside the node of its own anchor would load as null.
 #[test]
 fn a_value_key_that_leads_back_to_its_mapping_is_refused_and_the_next_file_imported() {
     refused_yaml_and_the_next_file_imported(
         "v: !!str &a {=: *a}\nresults:\n  - x\n",
-        "found a value key that leads back to its own mapping at line 3, column 4: v: !!str &a {=: *a} ^",
+        "found an alias inside the node of its own anchor at byte 51 line 3 column 17",
     );
+}
+
+/// An alias to an anchor that the file never defines is refused at the alias, as PyYAML refused
+/// it.
+#[test]
+fn an_alias_to_an_undefined_anchor_is_refused_and_the_next_file_imported() {
+    refused_yaml_and_the_next_file_imported(
+        "v: *nowhere\nresults:\n  - x\n",
+        "while parsing node, found unknown anchor at byte 38 line 3 column 4",
+    );
+}
+
+/// Aliases fanned out through mapping keys: saphyr's own alias budget counts a key as one node,
+/// so 600 bytes of these expanded to gigabytes. The guard counts the keys.
+#[test]
+fn an_alias_bomb_through_mapping_keys_is_refused_and_the_next_file_imported() {
+    let mut t = "kb:\n- &k0 [lol, lol, lol, lol, lol, lol, lol, lol, lol, lol]\n".to_string();
+    for i in 1..9 {
+        t.push_str(&format!(
+            "- &k{i} {{? [{}] : 0}}\n",
+            vec![format!("*k{}", i - 1); 10].join(", ")
+        ));
+    }
+    t.push_str("results:\n  - x\n");
+    refused_yaml_and_the_next_file_imported(&t, TOO_MANY);
+}
+
+/// A chain of aliases, each one a mapping key of the next: each copy hashes the keys inside it
+/// again, so 900 lines cost seconds before the guard counted that work.
+#[test]
+fn an_alias_chain_through_mapping_keys_is_refused_and_the_next_file_imported() {
+    let mut t = "kc:\n- &c0 x\n".to_string();
+    for i in 1..900 {
+        t.push_str(&format!("- &c{i} {{? *c{} : 0}}\n", i - 1));
+    }
+    t.push_str("results:\n  - x\n");
+    refused_yaml_and_the_next_file_imported(&t, TOO_MANY);
 }
 
 /// A value nested past the loader's depth limits ends in RecursionError, which PyYAML raises
@@ -2521,7 +2559,14 @@ fn a_value_nested_too_deep_is_refused_and_the_next_file_imported() {
         "[".repeat(492),
         "]".repeat(492)
     );
-    refused_yaml_and_the_next_file_imported(&nest, "maximum recursion depth exceeded");
+    refused_yaml_and_the_next_file_imported(
+        &nest,
+        "recursion limit exceeded at byte 293 line 3 column 259",
+    );
+    // Block nesting has no parser limit; saphyr's Parser::load recursed a level each and
+    // overflowed the stack, which aborted every import after it.
+    let block = format!("v:\n{}x\nresults:\n  - x\n", "- ".repeat(200_000));
+    refused_yaml_and_the_next_file_imported(&block, "maximum recursion depth exceeded");
     let mut chain = "junk:\n- &a0 [x]\n".to_string();
     for i in 1..998 {
         chain.push_str(&format!("- &a{i} [*a{}]\n", i - 1));
@@ -2530,21 +2575,17 @@ fn a_value_nested_too_deep_is_refused_and_the_next_file_imported() {
     refused_yaml_and_the_next_file_imported(&chain, "maximum recursion depth exceeded");
 }
 
-/// An impossible date or time is a ValueError of the loader (PyYAML 6.0.3 gives the same text);
-/// for one file it is malformed YAML, not the end of every import.
+/// YAML 1.2 has no date type, so an impossible date or time is text and both files import.
 #[test]
-fn an_impossible_date_or_time_is_refused_and_the_next_file_imported() {
-    for (value, problem) in [
-        ("2026-13-01", "month must be in 1..12, not 13"),
-        (
-            "2026-02-30",
-            "day 30 must be in range 1..28 for month 2 in year 2026",
-        ),
-        ("2026-11-01T25:00:00", "hour must be in 0..23, not 25"),
-    ] {
-        refused_yaml_and_the_next_file_imported(
-            &format!("when: {value}\nresults:\n  - x\n"),
-            problem,
+fn an_impossible_date_or_time_is_text_and_both_files_imported() {
+    for value in ["2026-13-01", "2026-02-30", "2026-11-01T25:00:00"] {
+        let f = odd_files(&format!("when: {value}\n"), "");
+        let (code, out, err) = sm_east(&f, &["import", "tasklog", f.day.to_str().unwrap()]);
+        assert_eq!((code, err.as_str()), (0, ""), "{value}: {out}");
+        assert_eq!(
+            sources(&f),
+            ["task:20261101-090500-odd", "task:20261101-090600-good"],
+            "{value}"
         );
     }
 }
@@ -2775,9 +2816,24 @@ fn a_note_modified_in_year_one_local_time_is_unreadable() {
     note_with_a_field_that_cannot_convert_is_unreadable("modified: 0001-01-01\n");
 }
 
+/// YAML 1.2 reads a hex number past i64 as text, so a note named with 3,572 hex digits (an int
+/// past CPython's 4,300-digit str() limit under YAML 1.1) imports with that name.
 #[test]
-fn a_note_name_past_4300_digits_is_unreadable() {
-    note_with_a_field_that_cannot_convert_is_unreadable(&format!("name: 0x{}\n", "f".repeat(3572)));
+fn a_note_name_past_4300_digits_is_read_as_text() {
+    let name = format!("0x{}", "f".repeat(3572));
+    let f = odd_files("", &format!("name: {name}\n"));
+    let (code, out, err) = sm_east(&f, &["import", "automemory"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(
+        out.starts_with("import automemory (applied): files=2 added=2 "),
+        "{out}"
+    );
+    assert!(out.contains(" unreadable=0 "), "{out}");
+    let tags = common::column(
+        &f.home,
+        "SELECT tags FROM items WHERE source = 'automemory:p-alpha/odd-note.md'",
+    );
+    assert_eq!(tags, [format!("automemory, unknown, {name}")]);
 }
 
 /// `sm import tasklog <dir>` with two files the parser refuses: one `skipped:` line for each, the
@@ -2797,8 +2853,8 @@ fn a_named_import_of_a_folder_skips_each_bad_file_and_stores_the_rest() {
             "import tasklog (applied): total=1\nby_repo: r1=1\nby_tag: derived=1\n\
              total=1 inserted=1 deduped=0 superseded=0 rejected=0 supersede_missing=0 failed_rows=2\n",
             format!(
-                "skipped: {}: Malformed YAML: while scanning for the next token found character '\\t' \
-                 that cannot start any token at line 4, column 1: - tab ^\n\
+                "skipped: {}: Malformed YAML: tabs disallowed within this context (block indentation) \
+                 at byte 45 line 4 column 2\n\
                  skipped: {}: the file is not a YAML mapping of task log fields (id, title, results)\n\
                  2 files not imported; fix them and run the import again\n",
                 f.odd_task,

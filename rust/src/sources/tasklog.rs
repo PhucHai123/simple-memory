@@ -7,10 +7,10 @@ use saphyr::{MappingOwned, Scalar, ScalarOwned, ScalarStyle, Tag, YamlLoader, Ya
 use saphyr_parser::{BufferedInput, Parser};
 
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
+use crate::core::path::sorted_pathbufs;
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
 use crate::error::{Base, SmError};
-use crate::core::path::sorted_pathbufs;
 use crate::sources::{PathScan, file_error, parse_each_paths};
 
 /// Read a file as strict UTF-8, preserving OS error classes and `UnicodeDecodeError`.
@@ -88,15 +88,133 @@ fn resolve_yaml_node(node: YamlOwned) -> YamlOwned {
     }
 }
 
+/// The deepest nesting of sequences and mappings written in a file. The loader, `yaml_to_str`
+/// and drop recurse once a level, and saphyr's own `Parser::load` recurses too, so a file of
+/// `- - - ...` 200,000 levels deep overflowed the stack and aborted the whole import.
+const MAX_NEST_DEPTH: usize = 492;
+
+/// The deepest value a document may build. Only aliases nest a value deeper than
+/// `MAX_NEST_DEPTH`: `- &a1 {? *a0 : 0}` repeated adds a level a line for a few bytes.
+const MAX_VALUE_DEPTH: usize = 1000;
+
+/// How much one document's aliases may copy, in nodes plus scalar bytes. The loader copies an
+/// aliased value at each use. saphyr's own alias budget counts a mapping key as one node however
+/// large it is, so aliases fanned out through keys (`? [*a, *a, ...] : 0`) passed it and took
+/// gigabytes; this count walks keys too, so a few hundred bytes cannot expand without bound.
+/// Copying a mapping hashes each key again, and a key can hold a mapping with keys of its own,
+/// so each key adds its size once more to the copy cost (`- &c1 {? *c0 : 0}` repeated 900
+/// times cost seconds before this count).
+const MAX_ALIAS_COPIES: usize = 750_000;
+
+/// One open sequence or mapping while the guard walks the events.
+struct OpenNode {
+    anchor: usize,
+    /// Nodes plus scalar bytes.
+    size: usize,
+    /// What copying the node costs: its size plus, per mapping key inside it, the key's size.
+    cost: usize,
+    height: usize,
+    /// A mapping whose next child is a key.
+    key_next: Option<bool>,
+}
+
+/// Per-document limits, checked on each parser event before the loader sees it: nesting depth,
+/// value depth through aliases, total alias copies, and an alias inside the node of its own
+/// anchor, which saphyr would load as null.
+#[derive(Default)]
+struct YamlGuard {
+    open: Vec<OpenNode>,
+    anchors: std::collections::HashMap<usize, (usize, usize, usize)>,
+    copies: usize,
+}
+
+impl YamlGuard {
+    fn close(&mut self, anchor: usize, size: usize, cost: usize, height: usize) {
+        if anchor > 0 {
+            self.anchors.insert(anchor, (size, cost, height));
+        }
+        if let Some(parent) = self.open.last_mut() {
+            let rehash = match parent.key_next {
+                Some(true) => size,
+                _ => 0,
+            };
+            parent.key_next = parent.key_next.map(|k| !k);
+            parent.size = parent.size.saturating_add(size);
+            parent.cost = parent.cost.saturating_add(cost).saturating_add(rehash);
+            parent.height = parent.height.max(height + 1);
+        }
+    }
+
+    fn check(
+        &mut self,
+        ev: &saphyr_parser::Event<'_>,
+        span: saphyr_parser::Span,
+    ) -> Result<(), String> {
+        use saphyr_parser::Event;
+        let depth_error = || "maximum recursion depth exceeded".to_string();
+        match ev {
+            Event::Scalar(v, _, anchor, _) => self.close(*anchor, 1 + v.len(), 1 + v.len(), 0),
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                if self.open.len() == MAX_NEST_DEPTH {
+                    return Err(depth_error());
+                }
+                self.open.push(OpenNode {
+                    anchor: *anchor,
+                    size: 1,
+                    cost: 1,
+                    height: 0,
+                    key_next: matches!(ev, Event::MappingStart(..)).then_some(true),
+                });
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                if let Some(n) = self.open.pop() {
+                    self.close(n.anchor, n.size, n.cost, n.height);
+                }
+            }
+            Event::Alias(id) => {
+                // The parser refuses an anchor name it has not seen; one it has seen but not
+                // finished is an alias inside the node of its own anchor.
+                let Some(&(size, cost, height)) = self.anchors.get(id) else {
+                    return Err(saphyr_parser::ScanError::new_str(
+                        span.start,
+                        "found an alias inside the node of its own anchor",
+                    )
+                    .to_string());
+                };
+                self.copies = self.copies.saturating_add(cost);
+                if self.copies > MAX_ALIAS_COPIES {
+                    return Err(format!(
+                        "YAML document expands to too many nodes (its aliases copy more than {MAX_ALIAS_COPIES} nodes and scalar bytes)"
+                    ));
+                }
+                if self.open.len() + height >= MAX_VALUE_DEPTH {
+                    return Err(depth_error());
+                }
+                self.close(0, size, cost, height);
+            }
+            Event::DocumentStart(_) => *self = Self::default(),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Load a single YAML 1.2 document; an empty document returns `ScalarOwned::Null`.
 /// Keeps dotless-exponent and leading-zero non-octal plain scalars as strings so unquoted git SHAs
-/// stay byte-identical to YAML 1.1 imports.
+/// stay byte-identical to YAML 1.1 imports. Events go through `YamlGuard` one at a time (the
+/// parser's iterator is not recursive, `Parser::load` is).
 pub(crate) fn load_yaml_single(text: &str) -> Result<YamlOwned, String> {
-    let mut parser = Parser::new(BufferedInput::new(text.chars()));
+    let parser = Parser::new(BufferedInput::new(text.chars()));
     let mut loader: YamlLoader<'_, YamlOwned> = YamlLoader::default();
     loader.early_parse(false);
     loader.allow_duplicate_keys(true);
-    parser.load(&mut loader, true).map_err(|e| e.to_string())?;
+    loader.alias_limit(MAX_ALIAS_COPIES);
+    let mut guard = YamlGuard::default();
+    for next in parser {
+        let (ev, span) = next.map_err(|e| e.to_string())?;
+        guard.check(&ev, span)?;
+        saphyr_parser::SpannedEventReceiver::on_event(&mut loader, ev, span);
+    }
     if let Some(e) = loader.error() {
         return Err(e.to_string());
     }
