@@ -19,13 +19,11 @@ use std::process::{Command, Stdio};
 use common::{git, open, scratch, sm, write};
 use serde_json::{Value, json};
 use simple_memory::clock;
-use simple_memory::config::{config_toml, defaults, load_config_value};
+use simple_memory::config::{config_toml_value, defaults_value, load_config_value};
 use simple_memory::core::item::{Item, epoch_to_as_of};
-use simple_memory::py::path::PyPath;
-use simple_memory::py::value::PyValue;
 use simple_memory::service::capture::Completed;
 use simple_memory::service::query::local_min_idf_from_cfg;
-use simple_memory::service::recall::{Backoff, local_query, run_prompt_hook};
+use simple_memory::service::recall::{Backoff, local_query, run_prompt_hook_json};
 use simple_memory::store::items::put_item;
 
 const TS: &str = "2026-10-25T10:00:00+00:00";
@@ -123,10 +121,6 @@ fn hook_log_rows(home: &Path) -> Vec<Value> {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
-}
-
-fn s(v: &str) -> PyValue {
-    PyValue::Str(v.to_string())
 }
 
 // ---------------------------------------------------------------- 1. Leading dash & operators
@@ -607,7 +601,7 @@ fn relative_date_bounds_work_in_query_and_list_and_reject_invalid_forms() {
 
 #[test]
 fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
-    let commented = config_toml(&defaults(), true).unwrap();
+    let commented = config_toml_value(&defaults_value(), true).unwrap();
     assert!(
         commented.contains(
             "# Minimum matched-term IDF sum for local prompt-hook fallback recall (0.0 disables).\n# local_min_idf = 8.0\n"
@@ -941,10 +935,10 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
     };
 
     let make_payload = |prompt: &str| {
-        PyValue::Dict(vec![
-            (s("prompt"), s(prompt)),
-            (s("cwd"), s(repo.to_str().unwrap())),
-        ])
+        json!({
+            "prompt": prompt,
+            "cwd": repo.to_str().unwrap(),
+        })
     };
 
     let fail_runner = |_c: &[String], _i: &str, _t: f64, _e: &[(&str, &str)], _w: Option<&str>| {
@@ -966,21 +960,21 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
 
     // 2 failures open backoff recording cmd/model/timeout.
     set_hook_cfg("/bad/claude", "haiku", 8.0);
-    run_prompt_hook(
+    run_prompt_hook_json(
         &make_payload("why zebra failover broke"),
         false,
         home.to_str(),
         &fail_runner,
     )
     .unwrap();
-    run_prompt_hook(
+    run_prompt_hook_json(
         &make_payload("why zebra failover broke"),
         false,
         home.to_str(),
         &fail_runner,
     )
     .unwrap();
-    let bo = Backoff::read(&PyPath::new(bo_path.to_str().unwrap())).unwrap();
+    let bo = Backoff::read(&bo_path).unwrap();
     assert_eq!(bo.failures, 2);
     assert_eq!(bo.rewrite_cmd.as_deref(), Some("/bad/claude"));
     assert_eq!(bo.rewrite_model.as_deref(), Some("haiku"));
@@ -992,7 +986,7 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
         calls.set(calls.get() + 1);
         ok_runner(c, i, t, e, w)
     };
-    let same = run_prompt_hook(
+    let same = run_prompt_hook_json(
         &make_payload("why zebra failover broke"),
         false,
         home.to_str(),
@@ -1020,12 +1014,12 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
             rewrite_model: Some("haiku".into()),
             rewrite_timeout: Some(8.0),
         }
-        .write(&PyPath::new(bo_path.to_str().unwrap()))
+        .write(&bo_path)
         .unwrap();
 
         set_hook_cfg(new_cmd, new_model, new_timeout);
         calls.set(0);
-        let res = run_prompt_hook(
+        let res = run_prompt_hook_json(
             &make_payload("why zebra failover broke"),
             false,
             home.to_str(),
@@ -1040,7 +1034,7 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
 
     // Changing config after failure #1 resets failure streak back to 1 instead of opening backoff.
     set_hook_cfg("/bad/claude", "haiku", 8.0);
-    run_prompt_hook(
+    run_prompt_hook_json(
         &make_payload("why zebra failover broke"),
         false,
         home.to_str(),
@@ -1048,14 +1042,14 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
     )
     .unwrap();
     set_hook_cfg("/other/claude", "haiku", 8.0);
-    run_prompt_hook(
+    run_prompt_hook_json(
         &make_payload("why zebra failover broke"),
         false,
         home.to_str(),
         &fail_runner,
     )
     .unwrap();
-    let bo_reset = Backoff::read(&PyPath::new(bo_path.to_str().unwrap())).unwrap();
+    let bo_reset = Backoff::read(&bo_path).unwrap();
     assert_eq!(bo_reset.failures, 1);
     assert_eq!(bo_reset.until, 0.0);
     assert_eq!(bo_reset.rewrite_cmd.as_deref(), Some("/other/claude"));

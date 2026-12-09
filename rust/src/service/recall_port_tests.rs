@@ -117,8 +117,16 @@ pub(crate) fn py_home() -> PyHome {
     py_home_with(120)
 }
 
-pub(crate) fn pl(v: Json) -> PyValue {
-    loads(&v.to_string()).unwrap()
+pub(crate) fn pl(v: Json) -> Json {
+    v
+}
+
+fn toml_projects(pairs: &[(&str, &str)]) -> toml::Value {
+    let mut t = toml::map::Map::new();
+    for (k, v) in pairs {
+        t.insert((*k).into(), toml::Value::String((*v).into()));
+    }
+    toml::Value::Table(t)
 }
 
 /// One recorded runner call. `env` keeps the two names the hook sets.
@@ -208,12 +216,12 @@ impl PFake {
 pub(crate) fn run_hook(
     h: &PyHome,
     f: &PFake,
-    payload: &PyValue,
+    payload: &Json,
     agy: bool,
 ) -> Result<Option<Recall>, SmError> {
     let r =
         |c: &[String], i: &str, t: f64, e: &[(&str, &str)], w: Option<&str>| f.run(c, i, t, e, w);
-    run_prompt_hook(payload, agy, Some(&h.path), &r)
+    run_prompt_hook_json(payload, agy, Some(&h.path), &r)
 }
 
 pub(crate) fn hook_ok(h: &PyHome, f: &PFake, payload: Json) -> Option<Recall> {
@@ -256,11 +264,7 @@ fn backoff_file(h: &PyHome) -> String {
 }
 
 fn session_file(h: &PyHome, session: &str) -> String {
-    format!(
-        "{}/hook/claude-{}.json",
-        h.path,
-        &sha_hex(session).unwrap()[..16]
-    )
+    format!("{}/hook/claude-{}.json", h.path, &sha_hex(session)[..16])
 }
 
 fn write_state(path: &str, text: &str) {
@@ -270,7 +274,7 @@ fn write_state(path: &str, text: &str) {
 
 /// The clock stepping `secs` forward: the open window's `until` moves `secs` earlier.
 fn shift_window(h: &PyHome, secs: f64) {
-    let p = PyPath::new(&backoff_file(h));
+    let p = PathBuf::from(backoff_file(h));
     let mut b = Backoff::read(&p).unwrap();
     b.until -= secs;
     b.write(&p).unwrap();
@@ -386,8 +390,8 @@ fn model_input_keeps_head_and_tail_of_a_long_prompt() {
     // test_model_input_keeps_head_and_tail_of_a_long_prompt
     let prompt = format!("{}\n{QUESTION}", long_log());
     let sent = rewrite_input(&prompt);
-    assert!(len(&prompt) > 12000);
-    assert_eq!(len(&sent), 2000);
+    assert!(prompt.chars().count() > 12000);
+    assert_eq!(sent.chars().count(), 2000);
     assert!(sent.starts_with("2026-01-01 10:00:00 INFO step 0 rows=0 status=ok\n"));
     assert!(sent.contains("\n[...]\n"));
     assert!(sent.ends_with(&format!("status=ok\n{QUESTION}")));
@@ -404,7 +408,7 @@ fn model_input_puts_owner_words_before_the_pasted_block() {
         "\n\n<pasted_content id=\"p1\">\n{pasted}\n</pasted_content id=\"p1\">\n{QUESTION}"
     );
     let sent = rewrite_input(&prompt);
-    assert_eq!(len(&sent), 2000);
+    assert_eq!(sent.chars().count(), 2000);
     assert!(sent.starts_with(&format!(
         "{QUESTION}\n\n[pasted]\nline 0 of the pasted report\nline 1 of"
     )));
@@ -448,7 +452,7 @@ fn model_input_cuts_long_owner_words_and_drops_the_paste() {
     let sent = rewrite_input(&format!(
         "{owner}\n<pasted_content id=\"e\">pasted body</pasted_content id=\"e\">"
     ));
-    assert_eq!(len(&sent), 2000);
+    assert_eq!(sent.chars().count(), 2000);
     assert!(sent.starts_with(&format!("{}\n[...]\n", "a".repeat(996))));
     assert!(sent.ends_with(&"z".repeat(997)));
     assert!(!sent.contains("pasted body"));
@@ -472,12 +476,11 @@ fn rewrite_query_sends_the_question_after_a_long_paste() {
 fn build_rewrite_prompt_adds_projects_only_when_given() {
     // test_build_rewrite_prompt_adds_projects_only_when_given
     assert!(
-        !build_rewrite_prompt(&PyValue::Dict(vec![]))
+        !build_rewrite_prompt(&empty_toml_table())
             .unwrap()
             .contains("Project codes")
     );
-    let with =
-        build_rewrite_prompt(&PyValue::Dict(vec![(s("ZZ"), s("Zeta Zone project"))])).unwrap();
+    let with = build_rewrite_prompt(&toml_projects(&[("ZZ", "Zeta Zone project")])).unwrap();
     assert!(with.contains("- ZZ: Zeta Zone project"));
 }
 
@@ -823,10 +826,10 @@ fn agy_unwrap_edges_direct_payload_legacy_gate_and_omitted_transcript_preserve_s
         );
     }
     assert_eq!(fake.n(), 1);
-    let state_path = PyPath::new(&format!(
+    let state_path = PathBuf::from(format!(
         "{}/hook/agy-{}.json",
         h.path,
-        &sha_hex("c-omit").unwrap()[..16]
+        &sha_hex("c-omit")[..16]
     ));
     let (st, sha) = SessionState::read_with_prompt(&state_path)
         .unwrap()
@@ -835,7 +838,7 @@ fn agy_unwrap_edges_direct_payload_legacy_gate_and_omitted_transcript_preserve_s
     assert_eq!(st.injected.len(), 2);
     assert_eq!(
         sha.as_deref(),
-        Some(sha_hex("K9 deploy status check").unwrap().as_str())
+        Some(sha_hex("K9 deploy status check").as_str())
     );
 
     // A new prompt via lastUserInput with omitted transcriptPath preserves prior transcript_size
@@ -902,12 +905,8 @@ fn agy_unwrap_edges_direct_payload_legacy_gate_and_omitted_transcript_preserve_s
     );
 
     // Legacy plain-text hook/agy-<sha16> prompt digest gates same-prompt repeats before .json exists.
-    let legacy_file = format!(
-        "{}/hook/agy-{}",
-        h.path,
-        &sha_hex("c-legacy").unwrap()[..16]
-    );
-    write_state(&legacy_file, &sha_hex("K9 legacy prompt gate").unwrap());
+    let legacy_file = format!("{}/hook/agy-{}", h.path, &sha_hex("c-legacy")[..16]);
+    write_state(&legacy_file, &sha_hex("K9 legacy prompt gate"));
     assert_eq!(
         run_hook(
             &h,
@@ -1700,11 +1699,12 @@ fn floor_store(extra: usize, other: usize) -> PyHome {
 }
 
 fn local(prompt: &str, h: &PyHome, limit: i64) -> (String, Vec<String>) {
+    let empty = empty_toml_table();
     let (q, items, _) = local_query(
         prompt,
         limit,
         0,
-        Some(&PyValue::Dict(vec![])),
+        Some(&empty),
         "",
         Some(&h.path),
         Some(&h.path),
@@ -1830,7 +1830,7 @@ fn a_multi_word_project_code_is_one_floor_unit() {
         (0..20).map(|n| format!("forge build entry {n}")),
     );
     put(&h, "the Forge runbook", "decided", "fact", "global");
-    let projects = PyValue::Dict(vec![(s("the Forge"), s("Example Forge"))]);
+    let projects = toml_projects(&[("the Forge", "Example Forge")]);
     let (q, items, _) = local_query(
         "the Forge now please",
         4,
@@ -1852,11 +1852,7 @@ fn a_multi_word_project_code_is_one_floor_unit() {
 }
 
 fn terms_of(prompt: &str, projects: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
-    local_candidates(
-        prompt,
-        &PyValue::Dict(projects.iter().map(|(k, v)| (s(k), s(v))).collect()),
-    )
-    .unwrap()
+    local_candidates(prompt, &toml_projects(projects)).unwrap()
 }
 
 fn strs(v: &[&str]) -> Vec<String> {
@@ -2052,10 +2048,7 @@ fn a_word_of_a_kept_code_is_not_also_a_term() {
     // test_a_word_of_a_kept_code_is_not_also_a_term
     let h = py_home();
     put(&h, "the Forge deploy runbook", "decided", "fact", "global");
-    let projects = PyValue::Dict(vec![
-        (s("the Forge"), s("Example Forge")),
-        (s("CD"), s("Cobalt Dock")),
-    ]);
+    let projects = toml_projects(&[("the Forge", "Example Forge"), ("CD", "Cobalt Dock")]);
     let q = local_query(
         "the Forge deploy now please",
         4,
@@ -2227,7 +2220,7 @@ fn a_nan_timeout_in_the_config_reaches_the_runner_and_raises_with_no_log_row_or_
     let h = py_home();
     set_config(&h, "[prompt_hook]\ntimeout = nan\nclaude_bin = \"true\"\n");
     let payload = pl(json!({"prompt": "does R6 revert still", "cwd": "/nonexistent-sm-r2"}));
-    let err = run_prompt_hook(&payload, false, Some(&h.path), &subprocess_run).unwrap_err();
+    let err = run_prompt_hook_json(&payload, false, Some(&h.path), &subprocess_run).unwrap_err();
     assert_eq!(
         err.python_text(),
         "ValueError: cannot convert float NaN to integer"
@@ -2279,9 +2272,10 @@ fn a_store_error_that_is_no_lock_in_the_local_path_writes_local_error() {
         h.file("memory.db")
     );
     // hook.log keeps the first 200 chars of the error, as run_prompt_hook does
+    let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         local_row(&h)["local_error"],
-        slice(&split(&full).join(" "), None, Some(200))
+        char_slice(&collapsed, None, Some(200))
     );
 }
 
@@ -2582,7 +2576,11 @@ fn junk_backoff_values_read_as_defaults() {
     ] {
         let h = state_home();
         write_state(&backoff_file(&h), &junk);
-        assert_eq!(Backoff::read(&PyPath::new(&backoff_file(&h))).unwrap(), Backoff::default(), "{junk}");
+        assert_eq!(
+            Backoff::read(Path::new(&backoff_file(&h))).unwrap(),
+            Backoff::default(),
+            "{junk}"
+        );
         let runner = PFake::exit(1);
         assert_eq!(state_ask(&h, "s1", &runner), "");
         assert_eq!(runner.n(), 1);
@@ -2620,10 +2618,7 @@ fn junk_values_inside_a_window_never_print_none_or_a_type() {
         notified: vec!["s2".into()],
         ..Default::default()
     };
-    assert_eq!(
-        Backoff::read(&PyPath::new(&backoff_file(&h))).unwrap(),
-        want
-    );
+    assert_eq!(Backoff::read(Path::new(&backoff_file(&h))).unwrap(), want);
     assert_eq!(
         state_ask(&h, "s1", &PFake::out("R6 weakening")),
         error_notice("", &hm(until))
@@ -2638,7 +2633,7 @@ fn a_backoff_file_that_is_no_object_reads_as_no_state() {
         let h = state_home();
         write_state(&backoff_file(&h), raw);
         assert_eq!(
-            Backoff::read(&PyPath::new(&backoff_file(&h))).unwrap(),
+            Backoff::read(Path::new(&backoff_file(&h))).unwrap(),
             Backoff::default(),
             "{raw}"
         );
@@ -2669,7 +2664,7 @@ fn backoff_round_trip_keeps_the_030_keys() {
             "rewrite_timeout": 8.0,
         })
     );
-    let p = PyPath::new(&backoff_file(&h));
+    let p = PathBuf::from(backoff_file(&h));
     Backoff::read(&p).unwrap().write(&p).unwrap();
     assert_eq!(file_json(&backoff_file(&h)), written);
 
@@ -2703,7 +2698,7 @@ fn a_failed_replace_keeps_the_temp_file_and_names_both_paths() {
     let h = py_home();
     let dst = backoff_file(&h);
     std::fs::create_dir_all(&dst).unwrap();
-    let err = Backoff::default().write(&PyPath::new(&dst)).unwrap_err();
+    let err = Backoff::default().write(Path::new(&dst)).unwrap_err();
     let temps: Vec<String> = std::fs::read_dir(h.file("hook"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -2734,7 +2729,7 @@ fn junk_session_values_read_as_defaults() {
         let h = state_home();
         write_state(&session_file(&h, "s1"), junk);
         assert_eq!(
-            SessionState::read(&PyPath::new(&session_file(&h, "s1"))).unwrap(),
+            SessionState::read(Path::new(&session_file(&h, "s1"))).unwrap(),
             Some(SessionState::default()),
             "{junk}"
         );
@@ -2764,7 +2759,7 @@ fn session_round_trip_keeps_the_030_keys() {
         written,
         json!({"transcript_size": 0, "injected": [found.items[0].id]})
     );
-    let p = PyPath::new(&session_file(&h, "s1"));
+    let p = PathBuf::from(session_file(&h, "s1"));
     SessionState::read(&p).unwrap().unwrap().write(&p).unwrap();
     assert_eq!(file_json(&session_file(&h, "s1")), written);
     let again = hook_ok(

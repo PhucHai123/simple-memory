@@ -11,7 +11,7 @@ use crate::config::{
 use crate::core::item::Item;
 use crate::core::path::{expand_tilde, file_name_str, normalize_path, path_mtime};
 use crate::core::redact::redact_text;
-use crate::core::text::{char_slice, quote_str};
+use crate::core::text::{char_slice, format_float, quote_str};
 use crate::error::SmError;
 use crate::py::path::PyPath;
 use crate::py::value::{PyValue, type_name};
@@ -47,6 +47,18 @@ pub(crate) fn toml_type_name(v: &toml::Value) -> &'static str {
         toml::Value::Datetime(_) => "datetime",
         toml::Value::Array(_) => "list",
         toml::Value::Table(_) => "dict",
+    }
+}
+
+pub(crate) fn toml_py_str(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Boolean(true) => "True".into(),
+        toml::Value::Boolean(false) => "False".into(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(x) => format_float(*x),
+        toml::Value::Datetime(d) => d.to_string(),
+        other => other.to_string(),
     }
 }
 

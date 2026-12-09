@@ -15,10 +15,9 @@ use std::process::{Command, Stdio};
 use common::{git, open, put, scratch, sm, write};
 use rusqlite::types::Value as Sql;
 use serde_json::{Value, json};
-use simple_memory::config::{load_config, scope_matchers, scopes};
+use simple_memory::config::{load_config_value, scope_matchers, scopes_val};
 use simple_memory::core::item::Item;
 use simple_memory::core::rank::match_snippet;
-use simple_memory::py::value::PyValue;
 use simple_memory::service::query::{QueryArgs, StrList, run_query};
 use simple_memory::service::recall::matching_scope_paths;
 use simple_memory::store::items::put_item;
@@ -482,14 +481,20 @@ fn matching_scope_paths_skips_empty_keys_matches_leaf_case_insensitively_and_deg
          emptyscope = []\n\
          whitespace = [\"   \"]\n",
     );
-    let cfg = load_config(home.to_str()).unwrap();
-    let s = |v: &str| PyValue::Str(v.to_string());
-    let projects = PyValue::Dict(vec![
-        (s(""), s("empty key must be skipped")),
-        (s("   "), s("blank key must be skipped")),
-        (s("GLOBEX"), s("Globex ancestor segment")),
-        (s("INI"), s("Initech matcher")),
-        (s("emptyscope"), s("Empty matcher scope")),
+    let cfg = load_config_value(home.to_str()).unwrap();
+    let toml_projects = |pairs: &[(&str, &str)]| {
+        let mut t = toml::map::Map::new();
+        for (k, v) in pairs {
+            t.insert((*k).into(), toml::Value::String((*v).into()));
+        }
+        toml::Value::Table(t)
+    };
+    let projects = toml_projects(&[
+        ("", "empty key must be skipped"),
+        ("   ", "blank key must be skipped"),
+        ("GLOBEX", "Globex ancestor segment"),
+        ("INI", "Initech matcher"),
+        ("emptyscope", "Empty matcher scope"),
     ]);
     // Prompt with no project code matches nothing despite empty/blank keys in [prompt_hook.projects]
     // (five spaces contain a 3-space run flanked by non-word chars, so stands_as_word would match "   ").
@@ -517,8 +522,8 @@ fn matching_scope_paths_skips_empty_keys_matches_leaf_case_insensitively_and_deg
              \"acme/glo bex\" = [\"GLX\"]\n"
         ),
     );
-    let bad_cfg = load_config(home.to_str()).unwrap();
-    let glx_projects = PyValue::Dict(vec![(s(""), s("empty")), (s("GLX"), s("Globex"))]);
+    let bad_cfg = load_config_value(home.to_str()).unwrap();
+    let glx_projects = toml_projects(&[("", "empty"), ("GLX", "Globex")]);
     assert_eq!(
         matching_scope_paths(&bad_cfg, "check GLX kiwi", "GLX kiwi", &glx_projects),
         Vec::<String>::new()
@@ -585,8 +590,8 @@ fn scope_matchers_dedupes_sql_orders_repo_before_sm_word_and_unknown_extra_scope
          acme = [\"GLX\", \"repo:ops\"]\n\
          \"acme/globex\" = [\"GLX\", \"repo:web\", \"GLX\"]\n",
     );
-    let cfg = load_config(home.to_str()).unwrap();
-    let sc = scopes(&cfg).unwrap();
+    let cfg = load_config_value(home.to_str()).unwrap();
+    let sc = scopes_val(&cfg).unwrap();
     let matchers = scope_matchers(&sc, &["acme", "acme/globex"]).unwrap();
     assert_eq!(matchers, vec!["GLX", "repo:ops", "repo:web"]);
 

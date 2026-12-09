@@ -12,7 +12,6 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{
     Aliases, aliases_val, db_path_for, home_dir_for, project_dir_repo, resolve_repo, roots_val,
-    toml_value_str,
 };
 use crate::core::item::{Item, epoch_to_as_of, new_item_id, parse_as_of_epoch, validate_as_of};
 use crate::core::json::{dumps_sorted_ascii, json_truthy, json_type_name, loads_lenient};
@@ -24,7 +23,9 @@ use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
 use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
 use crate::error::{Base, SmError};
 use crate::py::value::PyValue;
-use crate::service::import_::{cfg_get_val, float_of_val, int_of_val, toml_truthy, toml_type_name};
+use crate::service::import_::{
+    cfg_get_val, float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name,
+};
 use crate::sources::agy::{self, conversation_id, dispatched_ids, scan_agy};
 use crate::sources::transcript::{SessionScan, lanes_put_until, scan_transcript};
 use crate::store::connect::connect;
@@ -905,7 +906,7 @@ pub fn capture_sessions_val(
     let home_path = home_dir_for(home)?;
     let home_str = home_path.to_string_lossy().into_owned();
     let cap_cfg = cfg_get_val(cfg, "capture")?;
-    let root = expand_tilde(&toml_value_str(cfg_get_val(cap_cfg, "root")?)?)?;
+    let root = expand_tilde(&toml_py_str(cfg_get_val(cap_cfg, "root")?))?;
     if !root.is_dir() {
         return Err(SmError::new(
             Base::Os,
@@ -937,7 +938,7 @@ pub fn capture_sessions_val(
         None => Vec::new(),
     };
     let hook_cfg = get_or_empty(cfg, "prompt_hook");
-    let agy_root = match toml_value_str(cfg_get_val(cap_cfg, "agy_root")?)? {
+    let agy_root = match toml_py_str(cfg_get_val(cap_cfg, "agy_root")?) {
         r if r.is_empty() => None,
         r => Some(expand_tilde(&r)?).filter(|p| p.is_dir()),
     };
@@ -1041,14 +1042,14 @@ pub fn capture_sessions_val(
             }
             let card = (|| {
                 let dialogue = scan.dialogue.join("\n\n");
-                let model = toml_value_str(cfg_get_val(cap_cfg, "model")?)?;
+                let model = toml_py_str(cfg_get_val(cap_cfg, "model")?);
                 let timeout = float_of_val(cfg_get_val(cap_cfg, "timeout")?)?;
                 let bin_v = hook_cfg
                     .map(|h| toml_get_attr(h, "claude_bin"))
                     .transpose()?
                     .flatten();
                 let bin = match bin_v.filter(|v| toml_truthy(v)) {
-                    Some(v) => toml_value_str(v)?,
+                    Some(v) => toml_py_str(v),
                     None => String::new(),
                 };
                 claude_card(&dialogue, &model, timeout, &bin, &home_path)

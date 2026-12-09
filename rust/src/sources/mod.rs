@@ -240,20 +240,6 @@ pub(crate) fn s(v: &str) -> PyValue {
     PyValue::Str(v.into())
 }
 
-/// A str-keyed dict.
-#[cfg(test)]
-pub(crate) fn dict(pairs: Vec<(&str, PyValue)>) -> PyValue {
-    PyValue::Dict(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-/// `value.get(key)` on a str key; None when `value` is not a dict.
-pub(crate) fn value_get<'a>(v: &'a PyValue, key: &str) -> Option<&'a PyValue> {
-    match v {
-        PyValue::Dict(d) => dict_get(d, key),
-        _ => None,
-    }
-}
-
 /// `value.get(key)` where `value` must be a dict (`(row.get("message") or {}).get(...)`):
 /// any other type raises the AttributeError Python gives.
 pub(crate) fn get_attr<'a>(v: &'a PyValue, key: &str) -> Result<Option<&'a PyValue>, SmError> {
