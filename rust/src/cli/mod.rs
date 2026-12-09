@@ -32,7 +32,7 @@ use crate::error::{Base, SmError};
 use crate::py::value::PyValue;
 
 enum OutInner {
-    Std,
+    Std(io::BufWriter<io::Stdout>),
     #[cfg(test)]
     Capture {
         stdout: Vec<u8>,
@@ -40,7 +40,7 @@ enum OutInner {
     },
 }
 
-/// Process stdout/stderr writer (or in-memory capture buffer in unit tests).
+/// Process stdout/stderr writer (buffered stdout, unbuffered stderr; in-memory capture in tests).
 pub struct CliOut {
     inner: OutInner,
 }
@@ -54,7 +54,7 @@ impl Default for CliOut {
 impl CliOut {
     pub fn new() -> CliOut {
         CliOut {
-            inner: OutInner::Std,
+            inner: OutInner::Std(io::BufWriter::with_capacity(64 * 1024, io::stdout())),
         }
     }
 
@@ -75,7 +75,7 @@ impl CliOut {
                 String::from_utf8_lossy(stdout).into_owned(),
                 String::from_utf8_lossy(stderr).into_owned(),
             ),
-            OutInner::Std => (String::new(), String::new()),
+            OutInner::Std(_) => (String::new(), String::new()),
         }
     }
 
@@ -86,7 +86,7 @@ impl CliOut {
 
     pub fn write(&mut self, s: &str) -> Result<(), SmError> {
         match &mut self.inner {
-            OutInner::Std => io::stdout()
+            OutInner::Std(out) => out
                 .write_all(s.as_bytes())
                 .map_err(|e| SmError::from_io(&e, None)),
             #[cfg(test)]
@@ -104,7 +104,7 @@ impl CliOut {
 
     pub fn ewrite(&mut self, s: &str) -> Result<(), SmError> {
         match &mut self.inner {
-            OutInner::Std => {
+            OutInner::Std(_) => {
                 let mut err = io::stderr();
                 err.write_all(s.as_bytes())
                     .and_then(|()| err.flush())
@@ -119,9 +119,13 @@ impl CliOut {
     }
 
     pub fn finish(&mut self, code: i32) -> i32 {
-        if matches!(self.inner, OutInner::Std) {
-            let _ = io::stdout().flush();
-            let _ = io::stderr().flush();
+        match &mut self.inner {
+            OutInner::Std(out) => {
+                let _ = out.flush();
+                let _ = io::stderr().flush();
+            }
+            #[cfg(test)]
+            OutInner::Capture { .. } => {}
         }
         code
     }
