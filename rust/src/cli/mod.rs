@@ -84,15 +84,26 @@ impl CliOut {
     }
 
     pub fn write(&mut self, s: &str) -> Result<(), SmError> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    pub fn write_bytes(&mut self, b: &[u8]) -> Result<(), SmError> {
         match &mut self.inner {
-            OutInner::Std(out) => out
-                .write_all(s.as_bytes())
-                .map_err(|e| SmError::from_io(&e, None)),
+            OutInner::Std(out) => out.write_all(b).map_err(|e| SmError::from_io(&e, None)),
             #[cfg(test)]
             OutInner::Capture { stdout, .. } => {
-                stdout.extend_from_slice(s.as_bytes());
+                stdout.extend_from_slice(b);
                 Ok(())
             }
+        }
+    }
+
+    /// Hand the buffered stdout bytes to the OS now (`sm mcp` answers one line at a time).
+    pub fn flush(&mut self) -> Result<(), SmError> {
+        match &mut self.inner {
+            OutInner::Std(out) => out.flush().map_err(|e| SmError::from_io(&e, None)),
+            #[cfg(test)]
+            OutInner::Capture { .. } => Ok(()),
         }
     }
 

@@ -14,7 +14,7 @@ use crate::core::refs::RefsArg;
 use crate::core::tags::{ALL_TAGS, VALID_KINDS, VALID_TAGS};
 use crate::core::text::quote_str;
 use crate::error::{Base, SmError};
-use crate::py::io::Out;
+use crate::cli::CliOut;
 use crate::service::amend::run_amend;
 use crate::service::list::{DEFAULT_LIST_LIMIT, ListArgs, list_json, run_list};
 use crate::service::put::{PutArgs, run_put};
@@ -647,7 +647,7 @@ impl Server {
     }
 
     /// `call_tool(params)`: a tool failure goes back to the model as a result it can correct.
-    pub fn call_tool(&self, params: &Value, out: &mut Out) -> Result<Value, Fail> {
+    pub fn call_tool(&self, params: &Value, out: &mut CliOut) -> Result<Value, Fail> {
         let name = match params.get("name") {
             Some(Value::String(n)) if tool_schema(n).is_some() => n.clone(),
             other => {
@@ -708,7 +708,7 @@ impl Server {
     }
 
     /// `handle(msg)`: the response to one parsed message; None for a notification.
-    pub fn handle(&self, msg: &Value, out: &mut Out) -> Result<Option<Value>, SmError> {
+    pub fn handle(&self, msg: &Value, out: &mut CliOut) -> Result<Option<Value>, SmError> {
         let method = match (
             msg.as_object(),
             msg.get("jsonrpc").and_then(Value::as_str),
@@ -755,7 +755,7 @@ impl Server {
     }
 
     /// One revision 2026-07-28 request: check its `_meta`, answer with no connection state.
-    fn modern(&self, method: &str, params: &Value, out: &mut Out) -> Result<Value, Fail> {
+    fn modern(&self, method: &str, params: &Value, out: &mut CliOut) -> Result<Value, Fail> {
         let asked = match params.get("_meta").and_then(Value::as_object) {
             Some(m) => match (
                 m.get(META_VERSION).and_then(Value::as_str),
@@ -925,7 +925,7 @@ fn initialize(params: &Value) -> Result<Value, Fail> {
 }
 
 /// The answer to one input line, or None for a blank line or a notification.
-pub fn answer_line(server: &Server, raw: &[u8], out: &mut Out) -> Result<Option<Vec<u8>>, SmError> {
+pub fn answer_line(server: &Server, raw: &[u8], out: &mut CliOut) -> Result<Option<Vec<u8>>, SmError> {
     if raw.iter().all(|b| b.is_ascii_whitespace() || *b == 0x0b) {
         return Ok(None);
     }
@@ -951,7 +951,7 @@ pub fn answer_line(server: &Server, raw: &[u8], out: &mut Out) -> Result<Option<
 /// `serve(instream, outstream, home=...)`: answer each line until end of input; logs go to stderr.
 pub fn serve(
     instream: &mut dyn BufRead,
-    out: &mut Out,
+    out: &mut CliOut,
     home: Option<&str>,
 ) -> Result<i32, SmError> {
     let server = Server::new(home);
@@ -988,7 +988,7 @@ mod tests {
     fn serve_matches_python_on_the_error_golden() {
         let dir = tempfile::tempdir().unwrap();
         let mut input: &[u8] = include_bytes!("testdata/mcp_errors.in");
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let code = serve(&mut input, &mut out, Some(dir.path().to_str().unwrap())).unwrap();
         out.finish(code);
         let (stdout, stderr) = out.captured();
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn a_notification_gets_no_answer_and_a_blank_line_is_skipped() {
         let server = Server::new(Some("/nonexistent-sm-r"));
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         assert_eq!(
             server
                 .handle(&msg(r#"{"jsonrpc":"2.0","method":"ping"}"#), &mut out)
@@ -1067,7 +1067,7 @@ mod tests {
             &p(r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"x"}}"#)
         ));
         let server = Server::new(Some("/nonexistent-sm-r"));
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let ok = server
             .handle(&msg(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#), &mut out)
             .unwrap()

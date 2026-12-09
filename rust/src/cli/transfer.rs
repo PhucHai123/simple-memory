@@ -5,20 +5,18 @@ use clap::ArgMatches;
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, str_arg};
 use crate::error::SmError;
-use crate::py::io::Out;
 use crate::service::transfer::{run_export, run_import_jsonl};
 
-pub fn run_export_cmd(m: &ArgMatches, _out: &mut CliOut) -> Result<i32, SmError> {
-    let mut py_out = Out::new();
+pub fn run_export_cmd(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     run_export(
-        &mut py_out,
+        out,
         str_arg(m, "repo"),
         bool_arg(m, "all_repos"),
         bool_arg(m, "include_history"),
         None,
         None,
     )?;
-    Ok(py_out.finish(0))
+    Ok(0)
 }
 
 pub fn run_import(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {

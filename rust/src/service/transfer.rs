@@ -6,7 +6,7 @@ use crate::core::json::{dumps_spaced, loads_lenient};
 use crate::core::path::{expand_tilde, read_text_strict};
 use crate::core::text::quote_str;
 use crate::error::SmError;
-use crate::py::io::Out;
+use crate::cli::CliOut;
 use crate::store::connect::{connect, execute};
 use crate::store::items::{ITEM_COLUMNS, content_hash_checked};
 use crate::store::transfer::{ImportResult, export_items, import_items};
@@ -45,7 +45,7 @@ pub fn item_json(it: &Item) -> serde_json::Value {
 /// `out`, sorted by id; the item count. Scope: `repo`, else every repo with all_repos, else the
 /// cwd's repo.
 pub fn run_export(
-    out: &mut Out,
+    out: &mut CliOut,
     repo: &str,
     all_repos: bool,
     include_history: bool,
@@ -224,7 +224,7 @@ mod tests {
     }
 
     fn export(home: &str, repo: &str, all: bool, hist: bool, cwd: Option<&str>) -> (usize, String) {
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let n = run_export(&mut out, repo, all, hist, Some(home), cwd).unwrap();
         out.flush().unwrap();
         (n, out.captured().0)
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn export_refuses_repo_with_all() {
         let (_d, h) = tmp();
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let e = run_export(&mut out, "a", true, false, Some(&h), None).unwrap_err();
         assert_eq!(
             e.python_text(),
