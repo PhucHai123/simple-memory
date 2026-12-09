@@ -304,29 +304,46 @@ pub(crate) fn load_yaml_single(text: &str) -> Result<YamlOwned, String> {
     })
 }
 
-/// Python-compatible float formatting so YAML numeric scalars produce byte-identical bodies.
+/// A float as Python `repr` prints it, as the YAML 1.1 import printed it: the shortest digits
+/// that read back to the same float, in fixed notation when the decimal point falls 4 places
+/// before the first digit up to 16 places after it, else `d.ddde+XX` with at least two exponent
+/// digits (`1e-07`, `1e+20`, `1.2345678901234568e+16`, `0.5`, `1500.0`).
 fn format_yaml_float(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();
     }
-    if x == f64::INFINITY {
-        return "inf".into();
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }.into();
     }
-    if x == f64::NEG_INFINITY {
-        return "-inf".into();
-    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
     if x == 0.0 {
-        return if x.is_sign_negative() {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
+        return format!("{sign}0.0");
     }
-    let s = x.to_string();
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
+    // `{:e}` gives how many digits read back to the same float; when two strings of that length
+    // do, it can give the farther one (`1059438285926254.3`), so the digits are then rounded
+    // from the exact value, as Python picks the nearest
+    let shortest = format!("{:e}", x.abs());
+    let len = shortest
+        .split('e')
+        .next()
+        .map_or(1, |m| m.replace('.', "").len());
+    let sci = format!("{:.*e}", len - 1, x.abs());
+    let (mantissa, exp) = sci.split_once('e').expect("LowerExp writes an exponent");
+    let exp: i32 = exp.parse().expect("LowerExp exponent is an integer");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let point = exp + 1; // digits before the decimal point
+    if !(-3..=16).contains(&point) {
+        let e_sign = if exp < 0 { '-' } else { '+' };
+        return format!("{sign}{mantissa}e{e_sign}{:02}", exp.abs());
+    }
+    let n = digits.len() as i32;
+    if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else if point >= n {
+        format!("{sign}{digits}{}.0", "0".repeat((point - n) as usize))
     } else {
-        format!("{s}.0")
+        let (int, frac) = digits.split_at(point as usize);
+        format!("{sign}{int}.{frac}")
     }
 }
 
@@ -1150,6 +1167,42 @@ mod tests {
         ] {
             assert_eq!(yaml11_timestamp(not_one), None, "{not_one}");
         }
+    }
+
+    #[test]
+    fn floats_print_as_python_repr() {
+        // expected values: Python 3 repr() of each float
+        for (x, py) in [
+            (1.0e-7, "1e-07"),
+            (1.0e+20, "1e+20"),
+            (12345678901234567.0, "1.2345678901234568e+16"),
+            (1e16, "1e+16"),
+            (1e15, "1000000000000000.0"),
+            (0.5, "0.5"),
+            (1500.0, "1500.0"),
+            (3.14, "3.14"),
+            (-0.0001, "-0.0001"),
+            (0.00001, "1e-05"),
+            (1.5e-300, "1.5e-300"),
+            (-2.5e+123, "-2.5e+123"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (123456.789, "123456.789"),
+            (1059438285926254.2, "1059438285926254.2"),
+            (-0.0, "-0.0"),
+            (0.0, "0.0"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+        ] {
+            assert_eq!(format_yaml_float(x), py, "{x:?}");
+        }
+        assert_eq!(
+            format_section(
+                "H",
+                Some(&load_yaml_single("[1.0e-7, 1.0e+20, .5, 1.5e3]").unwrap())
+            ),
+            "H:\n- 1e-07\n- 1e+20\n- 0.5\n- 1500.0"
+        );
     }
 
     #[test]
