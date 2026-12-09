@@ -1,11 +1,13 @@
 //! The `related` command and its text output.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{int_arg, str_arg};
 use crate::cli::query::{HEADER_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs};
 use crate::core::item::Item;
 use crate::core::rank::clip;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::query::{item_text, item_tokens};
 use crate::service::related::{Related, related_json, run_related};
 use crate::service::usage::log_usage;
@@ -66,14 +68,14 @@ pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fm
     lines.join("\n")
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let id = ns.get_str("id");
-    let (target, related, skipped) = run_related(id, ns.get_int("limit"), None)?;
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let id = str_arg(m, "id");
+    let (target, related, skipped) = run_related(id, int_arg(m, "limit").value, None)?;
     out.print(&format_related(
         &target,
         &related,
         &skipped,
-        ns.get_str("format"),
+        str_arg(m, "format"),
     ))?;
     let mut ids = vec![target.id];
     ids.extend(related.iter().map(|r| r.item.id.clone()));

@@ -1,10 +1,12 @@
 //! The `import tasklog|handoff|proposal|automemory|sessions|catch-up` commands and their
 //! summary output.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{bool_arg, opt_float_arg, opt_int_arg, opt_str_arg, str_arg};
 use crate::config::load_config;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::capture::capture_sessions;
 use crate::service::catchup::run_catchup;
 use crate::service::doctor::repo_folder_roots;
@@ -12,7 +14,7 @@ use crate::service::import_::{ImportResult, run_automemory_import, run_import};
 
 use super::upkeep::manual_run_lock;
 
-fn print_import_summary(res: &ImportResult, out: &mut Out) -> Result<(), SmError> {
+fn print_import_summary(res: &ImportResult, out: &mut CliOut) -> Result<(), SmError> {
     let mode = if res.dry_run { "dry-run" } else { "applied" };
     out.print(&format!(
         "import {} ({mode}): total={}",
@@ -46,12 +48,12 @@ fn print_import_summary(res: &ImportResult, out: &mut Out) -> Result<(), SmError
     ))
 }
 
-fn automemory(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let dry_run = ns.get_bool("dry_run");
+fn automemory(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let dry_run = bool_arg(m, "dry_run");
     let Some(lock) = manual_run_lock(!dry_run, out)? else {
         return Ok(1);
     };
-    let am = run_automemory_import(ns.get_opt_str("root"), dry_run, None)?;
+    let am = run_automemory_import(opt_str_arg(m, "root"), dry_run, None)?;
     drop(lock);
     let mode = if am.dry_run { "dry-run" } else { "applied" };
     out.print(&format!(
@@ -74,8 +76,8 @@ fn automemory(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     Ok(0)
 }
 
-fn sessions(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let dry_run = ns.get_bool("dry_run");
+fn sessions(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let dry_run = bool_arg(m, "dry_run");
     let Some(lock) = manual_run_lock(!dry_run, out)? else {
         return Ok(1);
     };
@@ -83,8 +85,8 @@ fn sessions(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
         None,
         &load_config(None)?,
         dry_run,
-        ns.get_opt_float("since_days"),
-        ns.get_opt_int("limit"),
+        opt_float_arg(m, "since_days"),
+        opt_int_arg(m, "limit").map(|i| i.value),
         None,
     )?;
     drop(lock);
@@ -97,8 +99,8 @@ fn sessions(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     Ok(0)
 }
 
-fn catch_up(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let quiet = ns.get_bool("quiet");
+fn catch_up(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let quiet = bool_arg(m, "quiet");
     if !quiet {
         // a config that does not parse: run_catchup gives its own error (or the lock skip)
         for line in crate::config::unknown_keys(None).unwrap_or_default() {
@@ -151,18 +153,18 @@ fn catch_up(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     Ok(if row.ok { 0 } else { 1 })
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    match ns.get_str("source_kind") {
-        "automemory" => automemory(ns, out),
-        "sessions" => sessions(ns, out),
-        "catch-up" => catch_up(ns, out),
+pub fn run(kind: &str, m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    match kind {
+        "automemory" => automemory(m, out),
+        "sessions" => sessions(m, out),
+        "catch-up" => catch_up(m, out),
         kind => {
-            let path = ns.get_str("path").to_string();
+            let path = str_arg(m, "path");
             let res = run_import(
                 kind,
-                &path,
-                ns.get_bool("dry_run"),
-                ns.get_bool("apply"),
+                path,
+                bool_arg(m, "dry_run"),
+                bool_arg(m, "apply"),
                 None,
             )?;
             for s in &res.skipped {

@@ -1,10 +1,11 @@
 //! The `doctor` command.
 
+use clap::ArgMatches;
 use serde_json::Value;
 
+use crate::cli::CliOut;
+use crate::cli::args::bool_arg;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::doctor::{repo_folder_roots, run_doctor};
 
 fn json_truthy(v: &Value) -> bool {
@@ -28,13 +29,13 @@ fn json_text(v: &Value) -> String {
     }
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let (backfill, dry_run, imports) = (
-        ns.get_bool("backfill_refs"),
-        ns.get_bool("dry_run"),
-        ns.get_bool("imports"),
+        bool_arg(m, "backfill_refs"),
+        bool_arg(m, "dry_run"),
+        bool_arg(m, "imports"),
     );
-    let doc = run_doctor(ns.get_bool("rebuild_fts"), backfill, dry_run, imports, None)?;
+    let doc = run_doctor(bool_arg(m, "rebuild_fts"), backfill, dry_run, imports, None)?;
     for line in crate::config::unknown_keys(None)? {
         out.eprint(&line)?;
     }

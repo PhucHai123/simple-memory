@@ -1,12 +1,14 @@
 //! The `retire` command.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::str_arg;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::retire::run_retire;
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let (id, reason) = run_retire(ns.get_str("id"), ns.get_str("reason"), None)?;
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let (id, reason) = run_retire(str_arg(m, "id"), str_arg(m, "reason"), None)?;
     out.print(&format!("{id} (retired: {reason})"))?;
     Ok(0)
 }

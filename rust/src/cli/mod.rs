@@ -22,14 +22,110 @@ pub mod update;
 pub mod upkeep;
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 
+use clap::ArgMatches;
 use serde::Serialize;
 
+use crate::cli::args::Exit;
 use crate::error::{Base, SmError};
-use crate::py::argparse::{Exit, Namespace};
-use crate::py::io::{self as py_io, Out};
 use crate::py::value::PyValue;
+
+enum OutInner {
+    Std,
+    #[cfg(test)]
+    Capture {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+/// Process stdout/stderr writer (or in-memory capture buffer in unit tests).
+pub struct CliOut {
+    inner: OutInner,
+}
+
+impl Default for CliOut {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CliOut {
+    pub fn new() -> CliOut {
+        CliOut {
+            inner: OutInner::Std,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn capture() -> CliOut {
+        CliOut {
+            inner: OutInner::Capture {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub fn captured(&self) -> (String, String) {
+        match &self.inner {
+            OutInner::Capture { stdout, stderr } => (
+                String::from_utf8_lossy(stdout).into_owned(),
+                String::from_utf8_lossy(stderr).into_owned(),
+            ),
+            OutInner::Std => (String::new(), String::new()),
+        }
+    }
+
+    pub fn print(&mut self, s: &str) -> Result<(), SmError> {
+        self.write(s)?;
+        self.write("\n")
+    }
+
+    pub fn write(&mut self, s: &str) -> Result<(), SmError> {
+        match &mut self.inner {
+            OutInner::Std => io::stdout()
+                .write_all(s.as_bytes())
+                .map_err(|e| SmError::from_io(&e, None)),
+            #[cfg(test)]
+            OutInner::Capture { stdout, .. } => {
+                stdout.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn eprint(&mut self, s: &str) -> Result<(), SmError> {
+        self.ewrite(s)?;
+        self.ewrite("\n")
+    }
+
+    pub fn ewrite(&mut self, s: &str) -> Result<(), SmError> {
+        match &mut self.inner {
+            OutInner::Std => {
+                let mut err = io::stderr();
+                err.write_all(s.as_bytes())
+                    .and_then(|()| err.flush())
+                    .map_err(|e| SmError::from_io(&e, None))
+            }
+            #[cfg(test)]
+            OutInner::Capture { stderr, .. } => {
+                stderr.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn finish(&mut self, code: i32) -> i32 {
+        if matches!(self.inner, OutInner::Std) {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+        }
+        code
+    }
+}
 
 /// Leading `n` Unicode scalar values of `s`.
 pub(crate) fn take_chars(s: &str, n: usize) -> &str {
@@ -151,19 +247,23 @@ pub(crate) fn json_to_py(v: &serde_json::Value) -> PyValue {
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
 /// Returns the exit status, after the exit-time flush of stdout and stderr.
 pub fn main(argv: Vec<OsString>) -> i32 {
-    let args: Vec<String> = argv.iter().skip(1).map(|a| py_io::decode_argv(a)).collect();
-    let mut out = Out::new();
+    let args: Vec<String> = argv
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut out = CliOut::new();
     let code = run(&args, &mut out);
     out.finish(code)
 }
 
 /// `main(argv)` without the exit-time flush: parse, run the handler, map its error.
-pub fn run(args: &[String], out: &mut Out) -> i32 {
-    let ns = match args::parse_args(args, out) {
-        Ok(ns) => ns,
+pub fn run(args: &[String], out: &mut CliOut) -> i32 {
+    let matches = match args::parse_args(args, out) {
+        Ok(m) => m,
         Err(Exit(code)) => return code,
     };
-    match dispatch(&ns, out) {
+    match dispatch(&matches, out) {
         Ok(code) => code,
         Err(e) => report_error(&e, out),
     }
@@ -172,7 +272,7 @@ pub fn run(args: &[String], out: &mut Out) -> i32 {
 /// The caught bases print `error: <one line>`, and after a damaged store how to restore its
 /// newest backup; else the uncaught path: the traceback header, then `<Class>: <msg>` as the last
 /// stderr line. Both exit 1.
-fn report_error(e: &SmError, out: &mut Out) -> i32 {
+fn report_error(e: &SmError, out: &mut CliOut) -> i32 {
     if caught(e) {
         let _ = out.eprint(&format!("error: {}", one_line(&e.msg)));
         if crate::service::doctor::is_damaged(e) {
@@ -195,27 +295,38 @@ fn report_error(e: &SmError, out: &mut Out) -> i32 {
 }
 
 /// The handler for the parsed command.
-fn dispatch(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    match ns.get_str("command") {
-        "put" => put::run(ns, out),
-        "query" => query::run(ns, out),
-        "show" => show::run(ns, out),
-        "related" => related::run(ns, out),
-        "supersede" => supersede::run(ns, out),
-        "retire" => retire::run(ns, out),
-        "amend" => amend::run(ns, out),
-        "list" => list::run(ns, out),
-        "import" if ns.get_str("source_kind") == "jsonl" => transfer::run(ns, out),
-        "import" => import::run(ns, out),
-        "export" => transfer::run(ns, out),
-        "backup" => backup::run(ns, out),
-        "upkeep" => upkeep::run(ns, out),
-        "hook" => hook::run(ns, out),
-        "stats" => stats::run(ns, out),
-        "mcp" => mcp::run(ns, out),
-        "init" | "config" | "hooks" => setup::run(ns, out),
-        "doctor" => doctor::run(ns, out),
-        "update" => update::run(ns, out),
+fn dispatch(matches: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let Some((cmd, sub)) = matches.subcommand() else {
+        return Ok(0);
+    };
+    match cmd {
+        "put" => put::run(sub, out),
+        "query" => query::run(sub, out),
+        "show" => show::run(sub, out),
+        "related" => related::run(sub, out),
+        "supersede" => supersede::run(sub, out),
+        "retire" => retire::run(sub, out),
+        "amend" => amend::run(sub, out),
+        "list" => list::run(sub, out),
+        "import" => match sub.subcommand() {
+            Some(("jsonl", jl)) => transfer::run_import(jl, out),
+            Some((kind, m)) => import::run(kind, m, out),
+            None => Ok(0),
+        },
+        "export" => transfer::run_export_cmd(sub, out),
+        "backup" => backup::run(sub, out),
+        "upkeep" => upkeep::run(sub, out),
+        "hook" => hook::run(sub, out),
+        "stats" => stats::run(sub, out),
+        "mcp" => mcp::run(out),
+        "init" => setup::run_init_cmd(out),
+        "config" => setup::run_config_cmd(out),
+        "hooks" => match sub.subcommand() {
+            Some(("print", m)) => setup::run_hooks_print_cmd(m, out),
+            _ => Ok(0),
+        },
+        "doctor" => doctor::run(sub, out),
+        "update" => update::run(sub, out),
         _ => Ok(0),
     }
 }
@@ -256,7 +367,7 @@ mod tests {
     }
 
     fn stderr_of(e: &SmError) -> (i32, String) {
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let code = report_error(e, &mut out);
         out.finish(code);
         (code, out.captured().1)
@@ -293,7 +404,7 @@ mod tests {
     #[test]
     fn related_dispatches_and_fails_before_it_opens_a_home() {
         // `--limit 0` raises in run_related before connect, so no test reads ~/.simple-memory
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let code = run(
             &["related".into(), "--limit".into(), "0".into(), "a".into()],
             &mut out,
@@ -308,14 +419,17 @@ mod tests {
 
     #[test]
     fn import_jsonl_goes_to_transfer_and_other_imports_to_import() {
-        let last = |argv: &[&str]| {
-            let mut out = Out::capture();
+        let run_err = |argv: &[&str]| {
+            let mut out = CliOut::capture();
             let code = run(
                 &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 &mut out,
             );
             out.finish(code);
-            out.captured()
+            (code, out.captured().1)
+        };
+        let last = |argv: &[&str]| {
+            run_err(argv)
                 .1
                 .lines()
                 .last()
@@ -327,10 +441,9 @@ mod tests {
             last(&["import", "jsonl", "no-such-file.jsonl"]),
             "error: [Errno 2] No such file or directory: 'no-such-file.jsonl'"
         );
-        assert_eq!(
-            last(&["export", "--repo", "r", "--all"]),
-            "sm export: error: argument --all: not allowed with argument --repo"
-        );
+        let (code, err) = run_err(&["export", "--repo", "r", "--all"]);
+        assert_eq!(code, 2);
+        assert!(err.contains("--all") && err.contains("--repo"), "{err}");
         // `import tasklog` reads config.toml (never memory.db) before the path check.
         assert_eq!(
             last(&["import", "tasklog", "/nonexistent/p"]),
@@ -348,7 +461,7 @@ mod tests {
 
     #[test]
     fn parse_error_exits_2_before_any_handler() {
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let code = run(
             &[
                 "put".into(),
@@ -361,9 +474,7 @@ mod tests {
         );
         out.finish(code);
         assert_eq!(code, 2);
-        assert_eq!(
-            out.captured().1.lines().last(),
-            Some("sm put: error: unrecognized arguments: b; see sm put --help")
-        );
+        let stderr = out.captured().1;
+        assert!(stderr.contains("cannot be used multiple times"), "{stderr}");
     }
 }

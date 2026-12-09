@@ -1,11 +1,12 @@
 //! The `upkeep` command, its report and the lock a manual run takes.
 
+use clap::ArgMatches;
 use indexmap::IndexMap;
 
+use crate::cli::CliOut;
+use crate::cli::args::{bool_arg, int_arg};
 use crate::config::get_home;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock};
 use crate::service::upkeep::{Report, STALE_DAYS, run_report, run_upkeep};
 
@@ -14,7 +15,7 @@ use crate::service::upkeep::{Report, STALE_DAYS, run_report, run_upkeep};
 /// message is printed; `Ok(Some(guard))`: run while the guard lives.
 pub(crate) fn manual_run_lock(
     writes: bool,
-    out: &mut Out,
+    out: &mut CliOut,
 ) -> Result<Option<Option<std::fs::File>>, SmError> {
     if !writes {
         return Ok(Some(None));
@@ -28,7 +29,7 @@ pub(crate) fn manual_run_lock(
     }
 }
 
-pub fn print_upkeep_report(rep: &Report, limit: i64, out: &mut Out) -> Result<(), SmError> {
+pub fn print_upkeep_report(rep: &Report, limit: i64, out: &mut CliOut) -> Result<(), SmError> {
     let items: usize = rep.groups.iter().map(|g| g.ids.len()).sum();
     out.print(&format!(
         "title_groups={} items={items} near_duplicate_pairs={}",
@@ -85,13 +86,13 @@ pub fn print_upkeep_report(rep: &Report, limit: i64, out: &mut Out) -> Result<()
     Ok(())
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let dry_run = ns.get_bool("dry_run");
-    if ns.get_bool("report") {
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let dry_run = bool_arg(m, "dry_run");
+    if bool_arg(m, "report") {
         if dry_run {
             return Err(SmError::value("--report writes nothing; drop --dry-run"));
         }
-        print_upkeep_report(&run_report(None, None)?, ns.get_int("limit"), out)?;
+        print_upkeep_report(&run_report(None, None)?, int_arg(m, "limit").value, out)?;
         return Ok(0);
     }
     let Some(lock) = manual_run_lock(!dry_run, out)? else {
@@ -109,7 +110,7 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::py::io::Out;
+    use crate::cli::CliOut;
     use crate::py::path::PyPath;
     use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock};
 
@@ -117,7 +118,7 @@ mod tests {
 
     /// (exit code, last stderr line, stdout) of `sm <args>` in this process.
     fn sm(args: &[&str]) -> (i32, String, String) {
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let code = super::super::run(&args, &mut out);
         out.finish(code);

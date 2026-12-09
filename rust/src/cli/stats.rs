@@ -1,8 +1,10 @@
 //! The `stats` command and its text output.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{float_arg, str_arg};
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::stats::{Stats, run_stats};
 
 fn pct(part: i64, whole: i64) -> String {
@@ -72,7 +74,7 @@ fn kv<K: std::fmt::Display>(m: impl IntoIterator<Item = (K, i64)>) -> String {
         .join(" ")
 }
 
-fn print_stats(st: &Stats, out: &mut Out) -> Result<(), SmError> {
+fn print_stats(st: &Stats, out: &mut CliOut) -> Result<(), SmError> {
     let store = &st.store;
     let breakdown = store.status_breakdown();
     let status = kv(breakdown.iter().map(|(k, v)| (k, *v)));
@@ -213,9 +215,9 @@ fn print_stats(st: &Stats, out: &mut Out) -> Result<(), SmError> {
     out.print(&format!("backups: count={} newest_age={age}", st.backups.0))
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let st = run_stats(ns.get_float("days"), None, None)?;
-    if ns.get_str("format") == "json" {
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let st = run_stats(float_arg(m, "days"), None, None)?;
+    if str_arg(m, "format") == "json" {
         out.print(&super::json_compact_spaced(&super::py_to_json(
             &st.value(),
         )?))?;

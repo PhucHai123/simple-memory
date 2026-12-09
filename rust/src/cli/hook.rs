@@ -3,8 +3,11 @@
 use std::borrow::Cow;
 use std::io::Read;
 
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
+use crate::cli::CliOut;
+use crate::cli::args::bool_arg;
 use crate::cli::query::{
     HOOK_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs, refs_without_source, shlex_quote,
 };
@@ -12,8 +15,6 @@ use crate::config::load_config;
 use crate::core::item::Item;
 use crate::core::rank::clip;
 use crate::error::{Base, SmError};
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::recall::{Runner, run_prompt_hook, subprocess_run};
 
 /// Replace lone UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON strings with `\ufffd`
@@ -179,7 +180,7 @@ pub fn hook_context(
 }
 
 /// Always exit 0 with valid hook output.
-pub fn hook_prompt(agy: bool, out: &mut Out) -> Result<i32, SmError> {
+pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
     // the one read of the off switch, so nothing below depends on the caller's environment
     let off = std::env::var_os("SM_PROMPT_HOOK").is_some_and(|v| v == "0");
     let context =
@@ -215,8 +216,8 @@ pub fn hook_prompt(agy: bool, out: &mut Out) -> Result<i32, SmError> {
     Ok(0)
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    hook_prompt(ns.get_bool("agy"), out)
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    hook_prompt(bool_arg(m, "agy"), out)
 }
 
 #[cfg(test)]

@@ -1,19 +1,22 @@
 //! The `backup` command.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::opt_int_arg;
 use crate::config::{get_db_path, load_config};
 use crate::error::{Base, SmError};
-use crate::py::argparse::{Namespace, Value};
 use crate::py::int::{self, Int};
-use crate::py::io::Out;
 use crate::service::backup::run_backup;
 use crate::service::import_::cfg_get;
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let keep = match ns.get("keep") {
-        Value::None => int::from_value(cfg_get(cfg_get(&load_config(None)?, "backup")?, "keep")?)?,
-        Value::Int(i) => Int::I64(*i),
-        Value::BigInt(t) => Int::Big(t.clone()),
-        other => panic!("attribute \"keep\" is not an int: {other:?}"),
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let keep = match opt_int_arg(m, "keep") {
+        None => int::from_value(cfg_get(cfg_get(&load_config(None)?, "backup")?, "keep")?)?,
+        Some(k) => match k.text.parse::<i64>() {
+            Ok(i) => Int::I64(i),
+            Err(_) => Int::Big(k.text.clone()),
+        },
     };
     let res = match run_backup(&keep, None) {
         // run_backup's one RuntimeError: the copy failed quick_check, whose cell list is SQLite's.
