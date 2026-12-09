@@ -192,7 +192,6 @@ pub(crate) fn json_compact_spaced(v: &serde_json::Value) -> String {
     String::from_utf8(buf).expect("serde_json always writes UTF-8")
 }
 
-
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
 /// Returns the exit status, after the exit-time flush of stdout and stderr.
 pub fn main(argv: Vec<OsString>) -> i32 {

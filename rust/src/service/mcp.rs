@@ -8,13 +8,13 @@ use std::sync::LazyLock;
 
 use serde_json::{Map, Number, Value, json};
 
+use crate::cli::CliOut;
 use crate::core::json::{dumps_ascii, dumps_spaced, json_py_str, loads_strict};
 use crate::core::rank::DEFAULT_QUERY_LIMIT;
 use crate::core::refs::RefsArg;
 use crate::core::tags::{ALL_TAGS, VALID_KINDS, VALID_TAGS};
 use crate::core::text::quote_str;
 use crate::error::{Base, SmError};
-use crate::cli::CliOut;
 use crate::service::amend::run_amend;
 use crate::service::list::{DEFAULT_LIST_LIMIT, ListArgs, list_json, run_list};
 use crate::service::put::{PutArgs, run_put};
@@ -925,7 +925,11 @@ fn initialize(params: &Value) -> Result<Value, Fail> {
 }
 
 /// The answer to one input line, or None for a blank line or a notification.
-pub fn answer_line(server: &Server, raw: &[u8], out: &mut CliOut) -> Result<Option<Vec<u8>>, SmError> {
+pub fn answer_line(
+    server: &Server,
+    raw: &[u8],
+    out: &mut CliOut,
+) -> Result<Option<Vec<u8>>, SmError> {
     if raw.iter().all(|b| b.is_ascii_whitespace() || *b == 0x0b) {
         return Ok(None);
     }

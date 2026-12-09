@@ -11,12 +11,12 @@ use regex::Regex;
 use saphyr::{ScalarOwned, YamlOwned};
 
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
+use crate::core::path::{file_name_str, glob_pattern, path_mtime, path_stem, sorted_pathbufs};
 use crate::core::refs::item_refs;
 use crate::core::tags::VALID_TAGS;
 use crate::error::{Base, SmError};
-use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str};
-use crate::core::path::{file_name_str, glob_pattern, path_mtime, path_stem, sorted_pathbufs};
 use crate::sources::TextLines;
+use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str};
 
 pub const SOURCE_PREFIX: &str = "automemory:";
 const FALLBACK_KEYS: [&str; 7] = [
@@ -52,7 +52,11 @@ pub struct MemoryFile {
 impl MemoryFile {
     /// `MemoryFile.source`.
     pub fn source(&self) -> String {
-        format!("{SOURCE_PREFIX}{}/{}", self.project_dir, file_name_str(&self.path))
+        format!(
+            "{SOURCE_PREFIX}{}/{}",
+            self.project_dir,
+            file_name_str(&self.path)
+        )
     }
 }
 
@@ -614,9 +618,7 @@ mod tests {
         set_mtime(&old, 1_000);
         set_mtime(&late, 2_000);
         assert_eq!(
-            transcript_cwd(&d.path().join("p"))
-                .unwrap()
-                .as_deref(),
+            transcript_cwd(&d.path().join("p")).unwrap().as_deref(),
             Some("/a/old")
         );
     }

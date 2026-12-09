@@ -550,8 +550,10 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         r => r?,
     };
     if !repo.is_empty() && !lookup.all_repos {
-        let conn =
-            crate::store::connect::connect(&crate::config::db_path_for(None)?.to_string_lossy(), None)?;
+        let conn = crate::store::connect::connect(
+            &crate::config::db_path_for(None)?.to_string_lossy(),
+            None,
+        )?;
         let mut names = repo_names(&conn)?;
         if !names.iter().any(|n| n == repo) {
             let typed = repo.to_lowercase();
@@ -573,7 +575,10 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let ids: Vec<String> = lookup.hits.iter().map(|h| h.item.id.clone()).collect();
     let text = |v: &str| dumps_spaced(&v.into());
     let flags = [
-        ("bias", dumps_spaced(&lookup.bias.iter().map(String::as_str).collect())),
+        (
+            "bias",
+            dumps_spaced(&lookup.bias.iter().map(String::as_str).collect()),
+        ),
         ("kind", text(&owned.kinds)),
         ("tag", text(&owned.tags)),
         ("source", text(&owned.sources)),

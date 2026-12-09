@@ -11,8 +11,8 @@ use crate::cli::query::{
     HOOK_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs, refs_without_source, shlex_quote,
 };
 use crate::config::load_config_value;
-use crate::core::json::loads_lenient;
 use crate::core::item::Item;
+use crate::core::json::loads_lenient;
 use crate::core::rank::clip;
 use crate::error::SmError;
 use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};

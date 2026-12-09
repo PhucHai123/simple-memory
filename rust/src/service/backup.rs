@@ -159,9 +159,8 @@ pub fn run_backup_keep(keep: Option<usize>, home: Option<&str>) -> Result<Backup
 /// `run_backup(keep=..., home=...)`: `keep` is the integer text of `--keep` or `[backup] keep`; a
 /// count past i64 keeps every copy.
 pub fn run_backup(keep: &str, home: Option<&str>) -> Result<BackupResult, SmError> {
-    let too_few = |k: &dyn std::fmt::Display| {
-        SmError::value(format!("--keep must be at least 1, got {k}"))
-    };
+    let too_few =
+        |k: &dyn std::fmt::Display| SmError::value(format!("--keep must be at least 1, got {k}"));
     let keep_usize = match keep.parse::<i64>() {
         Ok(k) if k < 1 => return Err(too_few(&k)),
         Ok(k) => Some(usize::try_from(k).unwrap_or(usize::MAX)),

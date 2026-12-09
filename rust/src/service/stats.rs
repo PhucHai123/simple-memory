@@ -596,7 +596,6 @@ impl Stats {
         }
         Value::Object(out)
     }
-
 }
 
 #[cfg(test)]
