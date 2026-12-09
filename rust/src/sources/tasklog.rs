@@ -126,7 +126,18 @@ fn tag_name(tag: &Tag) -> String {
 fn tag_fits(tag: &Tag, kinds: &[&str]) -> bool {
     // saphyr gives the non-specific `!` as an empty handle and the suffix `!`
     (tag.handle.is_empty() && tag.suffix == "!")
-        || (tag.is_yaml_core_schema() && kinds.contains(&tag.suffix.as_str()))
+        || core_kind(tag).is_some_and(|kind| kinds.contains(&kind))
+}
+
+/// The kind a YAML core schema tag names (`int` for `!!int`), whether written short or verbatim
+/// (`!<tag:yaml.org,2002:int>`, which saphyr gives as an empty handle and the whole tag as the
+/// suffix). None for any other tag.
+fn core_kind(tag: &Tag) -> Option<&str> {
+    if tag.is_yaml_core_schema() {
+        return Some(tag.suffix.as_str());
+    }
+    // a shorthand suffix cannot hold the `,`, so only a verbatim tag reaches here
+    tag.suffix.strip_prefix("tag:yaml.org,2002:")
 }
 
 /// A plain `<<` mapping key: the YAML 1.1 merge key.
@@ -141,11 +152,11 @@ fn resolve_tagged_scalar(
     style: ScalarStyle,
     tag: &Tag,
 ) -> Result<ScalarOwned, String> {
-    if style != ScalarStyle::Plain || !tag.is_yaml_core_schema() {
+    let Some(kind) = core_kind(tag).filter(|_| style == ScalarStyle::Plain) else {
         return Ok(ScalarOwned::String(raw));
-    }
+    };
     let guess = || ScalarOwned::parse_from_cow(Cow::Borrowed(&raw));
-    let read = match tag.suffix.as_str() {
+    let read = match kind {
         "str" => Some(ScalarOwned::String(raw.clone())),
         "int" if is_int_past_i64(&raw) => Some(ScalarOwned::String(raw.clone())),
         "int" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Integer(_))),
@@ -155,7 +166,10 @@ fn resolve_tagged_scalar(
         _ => ScalarOwned::parse_from_cow_and_metadata(
             Cow::Borrowed(&raw),
             style,
-            Some(&Cow::Borrowed(tag)),
+            Some(&Cow::Owned(Tag {
+                handle: "tag:yaml.org,2002:".into(),
+                suffix: kind.into(),
+            })),
         ),
     };
     read.ok_or_else(|| format!("could not read {raw:?} as {}", tag_name(tag)))
@@ -1438,6 +1452,46 @@ mod tests {
             (
                 "!!float abc",
                 r#"could not read "abc" as tag:yaml.org,2002:float"#,
+            ),
+        ] {
+            assert_eq!(load_yaml_single(text).unwrap_err(), err, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_core_tag_written_verbatim_reads_as_the_core_tag() {
+        // expected values: the 0.7.0 import (YAML 1.1 loader) of the same list
+        let y = |text: &str| format_section("H", Some(&load_yaml_single(text).unwrap()));
+        assert_eq!(
+            y(
+                "- !<tag:yaml.org,2002:int> 12\n- !<tag:yaml.org,2002:str> 12\n\
+               - !<tag:yaml.org,2002:float> 1\n- !<tag:yaml.org,2002:bool> true\n\
+               - !<tag:yaml.org,2002:null> ~\n- !<tag:yaml.org,2002:seq> [1, b]\n\
+               - !<tag:yaml.org,2002:map> {a: 1, b: c}\n"
+            ),
+            "H:\n- 12\n- 12\n- 1.0\n- True\n- [1, 'b']\n- {'a': 1, 'b': 'c'}"
+        );
+        assert_eq!(
+            load_yaml_single("[!<tag:yaml.org,2002:int> 12, !<tag:yaml.org,2002:str> 12]").unwrap(),
+            load_yaml_single("[12, '12']").unwrap(),
+            "the int is a number and the str is text"
+        );
+        for (text, err) in [
+            (
+                "!<tag:yaml.org,2002:int> abc",
+                r#"could not read "abc" as tag:yaml.org,2002:int"#,
+            ),
+            (
+                "- !<tag:yaml.org,2002:binary> aGVsbG8=",
+                "could not determine a constructor for the tag 'tag:yaml.org,2002:binary' at line 1, column 3",
+            ),
+            (
+                "- !<tag:yaml.org,2002:seq> {a: 1}",
+                "could not determine a constructor for the tag 'tag:yaml.org,2002:seq' at line 1, column 3",
+            ),
+            (
+                "- !<tag:yaml.org,2002:str> [1]",
+                "could not determine a constructor for the tag 'tag:yaml.org,2002:str' at line 1, column 3",
             ),
         ] {
             assert_eq!(load_yaml_single(text).unwrap_err(), err, "{text}");
