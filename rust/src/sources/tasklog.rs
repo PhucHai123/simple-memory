@@ -300,7 +300,9 @@ struct OpenNode {
 #[derive(Default)]
 struct YamlGuard {
     open: Vec<OpenNode>,
-    anchors: std::collections::HashMap<usize, (usize, usize, usize)>,
+    /// Per anchor: size, copy cost, height, and whether it is a plain `<<` (its alias used as a
+    /// key is a merge key too).
+    anchors: std::collections::HashMap<usize, (usize, usize, usize, bool)>,
     copies: usize,
     /// A document has started. The loader builds each document in full, and the alias budget is
     /// per document, so a second document is refused at its start, before it is built.
@@ -323,7 +325,7 @@ impl YamlGuard {
         merge_key: bool,
     ) -> Result<(), String> {
         if anchor > 0 {
-            self.anchors.insert(anchor, (size, cost, height));
+            self.anchors.insert(anchor, (size, cost, height, merge_key));
         }
         let Some(parent) = self.open.last_mut() else {
             return Ok(());
@@ -424,7 +426,7 @@ impl YamlGuard {
             Event::Alias(id) => {
                 // The parser refuses an anchor name it has not seen; one it has seen but not
                 // finished is an alias inside the node of its own anchor.
-                let Some(&(size, cost, height)) = self.anchors.get(id) else {
+                let Some(&(size, cost, height, merge_key)) = self.anchors.get(id) else {
                     return Err(saphyr_parser::ScanError::new_str(
                         span.start,
                         "found an alias inside the node of its own anchor",
@@ -435,7 +437,7 @@ impl YamlGuard {
                 if self.open.len() + height >= MAX_VALUE_DEPTH {
                     return Err(depth_error());
                 }
-                self.close(0, size, cost, height, false)?;
+                self.close(0, size, cost, height, merge_key)?;
             }
             Event::DocumentStart(_) => {
                 if self.in_document {
@@ -1606,6 +1608,43 @@ mod tests {
             load_yaml_single("! [yes, 1.0e-7, 12, \"q\"]").unwrap(),
             load_yaml_single("[yes, 1.0e-7, 12, \"q\"]").unwrap(),
             "the scalars inside read as if the list had no tag"
+        );
+    }
+
+    #[test]
+    fn an_alias_of_a_merge_key_is_a_merge_key() {
+        assert_eq!(
+            load_yaml_single(
+                "a: &a {p: 1}\nid: t\nresults:\n  - &k <<\n  - {<<: {q: 2}, *k : *a}\n"
+            )
+            .unwrap_err(),
+            "a mapping holds more than one merge key `<<`; list the mappings in one: `<<: [*a, *b]`",
+        );
+        let y = |text: &str| format_section("H", Some(&load_yaml_single(text).unwrap()));
+        assert_eq!(
+            y("- &k <<\n- {*k : {q: 2}, z: 1}\n- &s '<<'\n- {<<: {q: 2}, *s : 1}\n"),
+            "H:\n- <<\n- {'q': 2, 'z': 1}\n- <<\n- {'q': 2, '<<': 1}",
+            "one merge key through an alias merges; an alias of a quoted `<<` is a plain key"
+        );
+        // as in a_merge_counts_its_copy_like_an_alias: the anchored mapping costs 12,001; each
+        // `{*k : *a}` costs 3 for `*k`, 12,001 for `*a` and 12,001 more for the merge
+        let anchor = format!(
+            "- &k <<\n- &a {{{}}}\n",
+            (0..1000)
+                .map(|i| format!("k{i:03}: 0"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let merged = |n: usize| format!("{anchor}{}", "- {*k : *a}\n".repeat(n));
+        assert!(
+            load_yaml_single(&merged(20)).is_ok(),
+            "20 merges cost 480,100"
+        );
+        assert_eq!(
+            load_yaml_single(&merged(40)).unwrap_err(),
+            "YAML document expands to too many nodes (its aliases copy more than 750000 nodes and \
+             scalar bytes)",
+            "40 merges cost 960,200, where the aliases alone cost 480,160"
         );
     }
 
