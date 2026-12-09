@@ -28,9 +28,8 @@ use crate::core::path::{
 use crate::core::rank::{is_hint_term, query_terms};
 use crate::core::redact::redact_text;
 use crate::core::terms::{quote_fts_term, stands_as_word, word_runs};
-use crate::core::text::{STAND_IN_BASE, char_slice, format_float, is_word, splitlines};
+use crate::core::text::{char_slice, format_float, is_word, splitlines};
 use crate::error::{Base, SmError};
-use crate::py::value::PyValue;
 #[cfg(test)]
 use crate::service::capture::timeout_expired;
 use crate::service::capture::{Completed, Run, run_process};
@@ -1472,62 +1471,6 @@ pub fn subprocess_run(
         text: true,
         check: false,
     })
-}
-
-fn sanitize_standins(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let cp = c as u32;
-            if (STAND_IN_BASE + 0x80..=STAND_IN_BASE + 0xFF).contains(&cp) {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// Convert a `PyValue` payload from Stream C (`cli/hook.rs`) to `serde_json::Value`,
-/// replacing lone-surrogate stand-in codepoints with U+FFFD so recall still runs.
-fn py_payload_to_json(v: &PyValue) -> Value {
-    match v {
-        PyValue::None => Value::Null,
-        PyValue::Bool(b) => Value::Bool(*b),
-        PyValue::Int(s) => s
-            .parse::<i64>()
-            .map(|i| json!(i))
-            .or_else(|_| s.parse::<u64>().map(|u| json!(u)))
-            .unwrap_or_else(|_| {
-                s.parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .map_or(Value::Null, Value::Number)
-            }),
-        PyValue::Float(x) => serde_json::Number::from_f64(*x).map_or(Value::Null, Value::Number),
-        PyValue::Str(s) => Value::String(sanitize_standins(s)),
-        PyValue::List(xs) | PyValue::Tuple(xs) | PyValue::Set(xs) => {
-            Value::Array(xs.iter().map(py_payload_to_json).collect())
-        }
-        PyValue::Dict(pairs) => {
-            let mut map = Map::new();
-            for (k, val) in pairs {
-                map.insert(sanitize_standins(&k.py_str()), py_payload_to_json(val));
-            }
-            Value::Object(map)
-        }
-        other => Value::String(sanitize_standins(&other.py_str())),
-    }
-}
-
-/// Stream C boundary wrapper: `cli/hook.rs` passes `&PyValue`; converts to `serde_json::Value`
-/// and delegates to `run_prompt_hook_json`.
-pub fn run_prompt_hook(
-    payload: &PyValue,
-    agy: bool,
-    home: Option<&str>,
-    runner: Runner,
-) -> Result<Option<Recall>, SmError> {
-    run_prompt_hook_json(&py_payload_to_json(payload), agy, home, runner)
 }
 
 /// `run_prompt_hook_json(payload, agy=..., home=..., runner=...)`: the query, items and notice to

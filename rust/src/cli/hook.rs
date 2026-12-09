@@ -1,97 +1,21 @@
 //! The `hook` command: the prompt hook's output and its recall lines.
 
-use std::borrow::Cow;
 use std::io::Read;
 
 use clap::ArgMatches;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::cli::CliOut;
 use crate::cli::args::bool_arg;
 use crate::cli::query::{
     HOOK_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs, refs_without_source, shlex_quote,
 };
-use crate::config::load_config;
+use crate::config::load_config_value;
+use crate::core::json::loads_lenient;
 use crate::core::item::Item;
 use crate::core::rank::clip;
-use crate::error::{Base, SmError};
-use crate::service::recall::{Runner, run_prompt_hook, subprocess_run};
-
-/// Replace lone UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON strings with `\ufffd`
-/// so `serde_json` accepts hook payloads containing lone surrogates while keeping valid pairs.
-fn sanitize_lone_surrogates(input: &str) -> Cow<'_, str> {
-    if !input.contains("\\u") && !input.contains("\\U") {
-        return Cow::Borrowed(input);
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut in_str = false;
-    let mut changed = false;
-
-    let parse_u4 = |pos: usize| -> Option<u16> {
-        let hex = bytes.get(pos..pos + 4)?;
-        let s = std::str::from_utf8(hex).ok()?;
-        u16::from_str_radix(s, 16).ok()
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !in_str {
-            if b == b'"' {
-                in_str = true;
-            }
-            let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' {
-            in_str = false;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            if bytes.get(i + 1) == Some(&b'u')
-                && let Some(u1) = parse_u4(i + 2)
-                && (0xD800..=0xDFFF).contains(&u1)
-            {
-                if (0xD800..=0xDBFF).contains(&u1)
-                    && bytes.get(i + 6) == Some(&b'\\')
-                    && bytes.get(i + 7) == Some(&b'u')
-                    && let Some(u2) = parse_u4(i + 8)
-                    && (0xDC00..=0xDFFF).contains(&u2)
-                {
-                    out.push_str(&input[i..i + 12]);
-                    i += 12;
-                    continue;
-                }
-                out.push_str("\\ufffd");
-                changed = true;
-                i += 6;
-                continue;
-            }
-            // Copy the backslash and the escaped byte/char verbatim so `\\u` is not misread.
-            out.push('\\');
-            i += 1;
-            if i < bytes.len() {
-                let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(input)
-    }
-}
+use crate::error::SmError;
+use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};
 
 /// One short line per item.
 pub fn format_recall_lines(items: &[Item]) -> String {
@@ -140,9 +64,7 @@ pub fn hook_context(
     off: bool,
 ) -> Result<String, SmError> {
     let raw = if stdin.is_empty() { "{}" } else { stdin };
-    let sanitized = sanitize_lone_surrogates(raw);
-    let payload: Value = serde_json::from_str(&sanitized)
-        .map_err(|e| SmError::new(Base::Value, "JSONDecodeError", e.to_string()))?;
+    let payload = loads_lenient(raw)?;
     let payload = if payload.is_object() {
         payload
     } else {
@@ -151,8 +73,7 @@ pub fn hook_context(
     if off {
         return Ok(String::new());
     }
-    let py_payload = super::json_to_py(&payload);
-    let Some(found) = run_prompt_hook(&py_payload, agy, home, runner)? else {
+    let Some(found) = run_prompt_hook_json(&payload, agy, home, runner)? else {
         return Ok(String::new());
     };
     let mut parts = Vec::new();
@@ -189,7 +110,7 @@ pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
             Err(e) => {
                 let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
                 // A config.toml that does not load turns recall off: say so where the agent reads.
-                if load_config(None).err().as_ref() == Some(&e) {
+                if load_config_value(None).err().as_ref() == Some(&e) {
                     out.eprint(&format!("sm hook: {msg}"))?;
                     format!("sm recall is off: {msg}")
                 } else {
@@ -223,6 +144,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::json::sanitize_json_surrogates;
 
     fn item(id: &str, title: &str, refs: &str, source: &str) -> Item {
         Item {
@@ -293,23 +215,23 @@ mod tests {
     #[test]
     fn lone_surrogate_payloads_are_sanitized_and_valid_pairs_stay_intact() {
         assert_eq!(
-            sanitize_lone_surrogates(r#"{"prompt":"a\ud83dz"}"#),
+            sanitize_json_surrogates(r#"{"prompt":"a\ud83dz"}"#),
             r#"{"prompt":"a\ufffdz"}"#
         );
         assert_eq!(
-            sanitize_lone_surrogates(r#"{"prompt":"a\udc80z"}"#),
+            sanitize_json_surrogates(r#"{"prompt":"a\udc80z"}"#),
             r#"{"prompt":"a\ufffdz"}"#
         );
         assert_eq!(
-            sanitize_lone_surrogates(r#"{"prompt":"\ud83d\ude80"}"#),
+            sanitize_json_surrogates(r#"{"prompt":"\ud83d\ude80"}"#),
             r#"{"prompt":"\ud83d\ude80"}"#
         );
         assert_eq!(
-            sanitize_lone_surrogates(r#"{"prompt":"a\\ud83dz"}"#),
+            sanitize_json_surrogates(r#"{"prompt":"a\\ud83dz"}"#),
             r#"{"prompt":"a\\ud83dz"}"#
         );
         assert_eq!(
-            sanitize_lone_surrogates(r#"{"prompt":"\ud83d\ud83d\ude80"}"#),
+            sanitize_json_surrogates(r#"{"prompt":"\ud83d\ud83d\ude80"}"#),
             r#"{"prompt":"\ufffd\ud83d\ude80"}"#
         );
         let h = py_home();

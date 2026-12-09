@@ -223,30 +223,6 @@ pub(crate) fn py_to_json(v: &PyValue) -> Result<serde_json::Value, SmError> {
     })
 }
 
-/// Edge conversion from `serde_json::Value` to `PyValue` (Stream B boundary).
-pub(crate) fn json_to_py(v: &serde_json::Value) -> PyValue {
-    use serde_json::Value as J;
-    match v {
-        J::Null => PyValue::None,
-        J::Bool(b) => PyValue::Bool(*b),
-        J::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                PyValue::int(i)
-            } else if let Some(u) = n.as_u64() {
-                PyValue::Int(u.to_string())
-            } else {
-                PyValue::Float(n.as_f64().expect("serde_json number is i64, u64 or f64"))
-            }
-        }
-        J::String(s) => PyValue::Str(s.clone()),
-        J::Array(xs) => PyValue::List(xs.iter().map(json_to_py).collect()),
-        J::Object(m) => PyValue::Dict(
-            m.iter()
-                .map(|(k, val)| (PyValue::Str(k.clone()), json_to_py(val)))
-                .collect(),
-        ),
-    }
-}
 
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
 /// Returns the exit status, after the exit-time flush of stdout and stderr.
