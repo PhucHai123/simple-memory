@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use saphyr::{MappingOwned, Scalar, ScalarOwned, ScalarStyle, Tag, YamlLoader, YamlOwned};
+use saphyr::{MappingOwned, ScalarOwned, ScalarStyle, Tag, YamlLoader, YamlOwned};
 use saphyr_parser::{BufferedInput, Parser};
 
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
@@ -114,41 +114,133 @@ fn is_int_past_i64(s: &str) -> bool {
     !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_err()
 }
 
-fn resolve_yaml_node(node: YamlOwned) -> YamlOwned {
-    match node {
+/// The name of a tag as the YAML 1.1 loader printed it: `!foo`, `tag:yaml.org,2002:binary`.
+fn tag_name(tag: &Tag) -> String {
+    format!("{}{}", tag.handle, tag.suffix)
+}
+
+/// The tags a node of this kind may carry: the non-specific `!` and the YAML 1.2 core schema
+/// tags for the kind. Any other tag (`!foo`, `!!python/name:...`, `!!binary`, `!!set`,
+/// `!!omap`, `!!timestamp`) has no constructor here, and dropping or reshaping its value
+/// would import something other than what was written, so the file is refused.
+fn tag_fits(tag: &Tag, kinds: &[&str]) -> bool {
+    // saphyr gives the non-specific `!` as an empty handle and the suffix `!`
+    (tag.handle.is_empty() && tag.suffix == "!")
+        || (tag.is_yaml_core_schema() && kinds.contains(&tag.suffix.as_str()))
+}
+
+/// A plain `<<` mapping key: the YAML 1.1 merge key.
+fn is_merge_key(node: &YamlOwned) -> bool {
+    matches!(node, YamlOwned::Representation(raw, ScalarStyle::Plain, None) if raw == "<<")
+}
+
+/// A scalar with a core schema tag, read as its tag says; a value that does not fit the tag is
+/// an error, not a null.
+fn resolve_tagged_scalar(
+    raw: String,
+    style: ScalarStyle,
+    tag: &Tag,
+) -> Result<ScalarOwned, String> {
+    if style != ScalarStyle::Plain || !tag.is_yaml_core_schema() {
+        return Ok(ScalarOwned::String(raw));
+    }
+    let guess = || ScalarOwned::parse_from_cow(Cow::Borrowed(&raw));
+    let read = match tag.suffix.as_str() {
+        "str" => Some(ScalarOwned::String(raw.clone())),
+        "int" if is_int_past_i64(&raw) => Some(ScalarOwned::String(raw.clone())),
+        "int" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Integer(_))),
+        "bool" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Boolean(_))),
+        "null" if raw.is_empty() => Some(ScalarOwned::Null),
+        "null" => Some(guess()).filter(|v| matches!(v, ScalarOwned::Null)),
+        _ => ScalarOwned::parse_from_cow_and_metadata(
+            Cow::Borrowed(&raw),
+            style,
+            Some(&Cow::Borrowed(tag)),
+        ),
+    };
+    read.ok_or_else(|| format!("could not read {raw:?} as {}", tag_name(tag)))
+}
+
+/// Merge the `<<` values into a mapping as the YAML 1.1 loader did: a mapping, or a list of
+/// mappings where an earlier one wins; keys written in the mapping win over merged ones; a key
+/// keeps the place where it first appears.
+fn resolve_mapping(m: MappingOwned) -> Result<YamlOwned, String> {
+    if !m.keys().any(is_merge_key) {
+        let mut out = MappingOwned::new();
+        for (k, v) in m {
+            out.insert(resolve_yaml_node(k)?, resolve_yaml_node(v)?);
+        }
+        return Ok(YamlOwned::Mapping(out));
+    }
+    let not_mergeable = |found: &YamlOwned| {
+        let kind = match found {
+            YamlOwned::Sequence(_) => "a list",
+            _ => "a scalar",
+        };
+        format!("expected a mapping or list of mappings for merging, but found {kind}")
+    };
+    let mut merged: Vec<(YamlOwned, YamlOwned)> = Vec::new();
+    let mut own: Vec<(YamlOwned, YamlOwned)> = Vec::new();
+    for (k, v) in m {
+        if !is_merge_key(&k) {
+            own.push((resolve_yaml_node(k)?, resolve_yaml_node(v)?));
+            continue;
+        }
+        match resolve_yaml_node(v)? {
+            YamlOwned::Mapping(src) => merged.extend(src),
+            YamlOwned::Sequence(xs) => {
+                let mut subs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    match x {
+                        YamlOwned::Mapping(src) => subs.push(src),
+                        other => return Err(not_mergeable(&other)),
+                    }
+                }
+                for src in subs.into_iter().rev() {
+                    merged.extend(src);
+                }
+            }
+            other => return Err(not_mergeable(&other)),
+        }
+    }
+    let mut out = MappingOwned::new();
+    for (k, v) in merged.into_iter().chain(own) {
+        match out.get_mut(&k) {
+            Some(slot) => *slot = v,
+            None => {
+                out.insert(k, v);
+            }
+        }
+    }
+    Ok(YamlOwned::Mapping(out))
+}
+
+fn resolve_yaml_node(node: YamlOwned) -> Result<YamlOwned, String> {
+    Ok(match node {
         YamlOwned::Representation(raw, style, tag) => {
-            if tag.is_none()
-                && style == ScalarStyle::Plain
+            if let Some(tag) = tag {
+                return Ok(YamlOwned::Value(resolve_tagged_scalar(raw, style, &tag)?));
+            }
+            if style == ScalarStyle::Plain
                 && (is_dotless_exponent(&raw)
                     || is_leading_zero_non_octal(&raw)
                     || is_int_past_i64(&raw))
             {
-                return YamlOwned::Value(ScalarOwned::String(raw));
+                return Ok(YamlOwned::Value(ScalarOwned::String(raw)));
             }
-            let tag_cow: Option<Cow<'_, Tag>> = tag.as_ref().map(Cow::Borrowed);
-            match Scalar::parse_from_cow_and_metadata(Cow::Borrowed(&raw), style, tag_cow.as_ref())
-            {
-                Some(scalar) => {
-                    let val = YamlOwned::Value(scalar.into_owned());
-                    match tag {
-                        Some(t) if !t.is_yaml_core_schema() => YamlOwned::Tagged(t, Box::new(val)),
-                        _ => val,
-                    }
-                }
+            match ScalarOwned::parse_from_cow_and_metadata(Cow::Borrowed(&raw), style, None) {
+                Some(scalar) => YamlOwned::Value(scalar),
                 None => YamlOwned::BadValue,
             }
         }
-        YamlOwned::Sequence(xs) => {
-            YamlOwned::Sequence(xs.into_iter().map(resolve_yaml_node).collect())
-        }
-        YamlOwned::Mapping(m) => YamlOwned::Mapping(
-            m.into_iter()
-                .map(|(k, v)| (resolve_yaml_node(k), resolve_yaml_node(v)))
-                .collect(),
+        YamlOwned::Sequence(xs) => YamlOwned::Sequence(
+            xs.into_iter()
+                .map(resolve_yaml_node)
+                .collect::<Result<_, _>>()?,
         ),
-        YamlOwned::Tagged(t, inner) => YamlOwned::Tagged(t, Box::new(resolve_yaml_node(*inner))),
+        YamlOwned::Mapping(m) => resolve_mapping(m)?,
         other => other,
-    }
+    })
 }
 
 /// The deepest nesting of sequences and mappings written in a file. The loader, `yaml_to_str`
@@ -179,6 +271,10 @@ struct OpenNode {
     height: usize,
     /// A mapping whose next child is a key.
     key_next: Option<bool>,
+    /// A mapping whose last key was the merge key `<<`, so its next child is merged.
+    merge_next: bool,
+    /// A mapping that holds a merge key.
+    has_merge: bool,
 }
 
 /// Limits checked on each parser event before the loader sees it: one document only, nesting
@@ -200,20 +296,63 @@ fn at(mark: saphyr_parser::Marker) -> String {
 }
 
 impl YamlGuard {
-    fn close(&mut self, anchor: usize, size: usize, cost: usize, height: usize) {
+    /// Count a finished node into its parent. `merge_key`: the node is a plain `<<` scalar.
+    fn close(
+        &mut self,
+        anchor: usize,
+        size: usize,
+        cost: usize,
+        height: usize,
+        merge_key: bool,
+    ) -> Result<(), String> {
         if anchor > 0 {
             self.anchors.insert(anchor, (size, cost, height));
         }
-        if let Some(parent) = self.open.last_mut() {
-            let rehash = match parent.key_next {
-                Some(true) => size,
-                _ => 0,
-            };
-            parent.key_next = parent.key_next.map(|k| !k);
-            parent.size = parent.size.saturating_add(size);
-            parent.cost = parent.cost.saturating_add(cost).saturating_add(rehash);
-            parent.height = parent.height.max(height + 1);
+        let Some(parent) = self.open.last_mut() else {
+            return Ok(());
+        };
+        let mut merged = 0;
+        match parent.key_next {
+            Some(true) if merge_key => {
+                if parent.has_merge {
+                    return Err(
+                        "a mapping holds more than one merge key `<<`; list the mappings in one: `<<: [*a, *b]`"
+                            .into(),
+                    );
+                }
+                parent.has_merge = true;
+                parent.merge_next = true;
+            }
+            Some(false) if parent.merge_next => {
+                // merging moves the value's pairs into the mapping and hashes each key again
+                parent.merge_next = false;
+                merged = cost;
+            }
+            _ => {}
         }
+        let rehash = match parent.key_next {
+            Some(true) => size,
+            _ => 0,
+        };
+        parent.key_next = parent.key_next.map(|k| !k);
+        parent.size = parent.size.saturating_add(size);
+        parent.cost = parent.cost.saturating_add(cost).saturating_add(rehash);
+        parent.height = parent.height.max(height + 1);
+        if merged > 0 {
+            self.charge(merged)?;
+        }
+        Ok(())
+    }
+
+    /// Add to the copies made from the document, refusing it past the budget.
+    fn charge(&mut self, cost: usize) -> Result<(), String> {
+        self.copies = self.copies.saturating_add(cost);
+        if self.copies > MAX_ALIAS_COPIES {
+            return Err(format!(
+                "YAML document expands to too many nodes (its aliases and merge keys copy more than {MAX_ALIAS_COPIES} nodes and scalar bytes)"
+            ));
+        }
+        Ok(())
     }
 
     fn check(
@@ -223,9 +362,30 @@ impl YamlGuard {
     ) -> Result<(), String> {
         use saphyr_parser::Event;
         let depth_error = || "maximum recursion depth exceeded".to_string();
+        let unknown_tag = |tag: &Tag| {
+            format!(
+                "could not determine a constructor for the tag '{}' {}",
+                tag_name(tag),
+                at(span.start)
+            )
+        };
         match ev {
-            Event::Scalar(v, _, anchor, _) => self.close(*anchor, 1 + v.len(), 1 + v.len(), 0),
-            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+            Event::Scalar(v, style, anchor, tag) => {
+                if let Some(tag) = tag
+                    && !tag_fits(tag, &["str", "int", "float", "bool", "null"])
+                {
+                    return Err(unknown_tag(tag));
+                }
+                let merge_key = v == "<<" && *style == ScalarStyle::Plain && tag.is_none();
+                self.close(*anchor, 1 + v.len(), 1 + v.len(), 0, merge_key)?;
+            }
+            Event::SequenceStart(anchor, tag) | Event::MappingStart(anchor, tag) => {
+                let mapping = matches!(ev, Event::MappingStart(..));
+                if let Some(tag) = tag
+                    && !tag_fits(tag, &[if mapping { "map" } else { "seq" }])
+                {
+                    return Err(unknown_tag(tag));
+                }
                 if self.open.len() == MAX_NEST_DEPTH {
                     return Err(depth_error());
                 }
@@ -234,12 +394,14 @@ impl YamlGuard {
                     size: 1,
                     cost: 1,
                     height: 0,
-                    key_next: matches!(ev, Event::MappingStart(..)).then_some(true),
+                    key_next: mapping.then_some(true),
+                    merge_next: false,
+                    has_merge: false,
                 });
             }
             Event::SequenceEnd | Event::MappingEnd => {
                 if let Some(n) = self.open.pop() {
-                    self.close(n.anchor, n.size, n.cost, n.height);
+                    self.close(n.anchor, n.size, n.cost, n.height, false)?;
                 }
             }
             Event::Alias(id) => {
@@ -252,16 +414,11 @@ impl YamlGuard {
                     )
                     .to_string());
                 };
-                self.copies = self.copies.saturating_add(cost);
-                if self.copies > MAX_ALIAS_COPIES {
-                    return Err(format!(
-                        "YAML document expands to too many nodes (its aliases copy more than {MAX_ALIAS_COPIES} nodes and scalar bytes)"
-                    ));
-                }
+                self.charge(cost)?;
                 if self.open.len() + height >= MAX_VALUE_DEPTH {
                     return Err(depth_error());
                 }
-                self.close(0, size, cost, height);
+                self.close(0, size, cost, height, false)?;
             }
             Event::DocumentStart(_) => {
                 if self.in_document {
@@ -300,7 +457,7 @@ pub(crate) fn load_yaml_single(text: &str) -> Result<YamlOwned, String> {
     // YamlGuard refuses a second document at its start, so there is at most one.
     Ok(match loader.into_documents().pop() {
         Some(YamlOwned::BadValue) | None => YamlOwned::Value(ScalarOwned::Null),
-        Some(doc) => resolve_yaml_node(doc),
+        Some(doc) => resolve_yaml_node(doc)?,
     })
 }
 
@@ -1202,6 +1359,161 @@ mod tests {
                 Some(&load_yaml_single("[1.0e-7, 1.0e+20, .5, 1.5e3]").unwrap())
             ),
             "H:\n- 1e-07\n- 1e+20\n- 0.5\n- 1500.0"
+        );
+    }
+
+    #[test]
+    fn a_tag_outside_the_core_schema_refuses_the_file() {
+        assert_eq!(
+            load_yaml_single("id: t\nresults:\n  - !foo bar\n").unwrap_err(),
+            "could not determine a constructor for the tag '!foo' at line 3, column 5"
+        );
+        for (text, name) in [
+            (
+                "- !!python/name:os.system x",
+                "tag:yaml.org,2002:python/name:os.system",
+            ),
+            ("- !!binary aGVsbG8=", "tag:yaml.org,2002:binary"),
+            ("- !!timestamp 2026-10-25", "tag:yaml.org,2002:timestamp"),
+            ("- !!set {a, b}", "tag:yaml.org,2002:set"),
+            ("- !!omap [a: 1]", "tag:yaml.org,2002:omap"),
+            ("- !foo [a]", "!foo"),
+            ("- !!seq {a: 1}", "tag:yaml.org,2002:seq"),
+            ("- !!map [a]", "tag:yaml.org,2002:map"),
+            ("- !!merge x", "tag:yaml.org,2002:merge"),
+        ] {
+            assert_eq!(
+                load_yaml_single(text).unwrap_err(),
+                format!(
+                    "could not determine a constructor for the tag '{name}' at line 1, column 3"
+                ),
+                "{text}"
+            );
+        }
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let p = write(
+            d.path(),
+            "py.yaml",
+            b"id: t\nresults:\n  - !!python/name:os.system x\n",
+        );
+        let e = parse_tasklog_file(&p).unwrap_err();
+        assert_eq!(
+            e.python_text(),
+            "ValueError: Malformed YAML: could not determine a constructor for the tag \
+             'tag:yaml.org,2002:python/name:os.system' at line 3, column 5"
+        );
+    }
+
+    #[test]
+    fn a_core_tag_reads_its_value_or_refuses_it() {
+        let y = |text: &str| format_section("H", Some(&load_yaml_single(text).unwrap()));
+        assert_eq!(
+            y(
+                "[!!str 5, !!int 7, !!float 1, !!bool true, !!bool False, !!null ~, !!null , \
+               !!map {a: 1}, !!seq [1], ! x, !!int 99999999999999999999, !!int 0x1f, !!str '']"
+            ),
+            "H:\n- 5\n- 7\n- 1.0\n- True\n- False\n- a: 1\n- [1]\n- x\n- 99999999999999999999\n- 31",
+            "the two nulls and the empty string leave no line"
+        );
+        for (text, err) in [
+            (
+                "!!int abc",
+                r#"could not read "abc" as tag:yaml.org,2002:int"#,
+            ),
+            (
+                "!!int 1.5",
+                r#"could not read "1.5" as tag:yaml.org,2002:int"#,
+            ),
+            (
+                "!!bool yes",
+                r#"could not read "yes" as tag:yaml.org,2002:bool"#,
+            ),
+            (
+                "!!null 0",
+                r#"could not read "0" as tag:yaml.org,2002:null"#,
+            ),
+            (
+                "!!float abc",
+                r#"could not read "abc" as tag:yaml.org,2002:float"#,
+            ),
+        ] {
+            assert_eq!(load_yaml_single(text).unwrap_err(), err, "{text}");
+        }
+    }
+
+    #[test]
+    fn merge_keys_merge_and_written_keys_win() {
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "m.yaml",
+            b"b: &b {state: done, title: merged}\nid: t\n<<: *b\ntitle: own\nresults: [ok]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            (it.tags.as_str(), it.title.as_str()),
+            ("done, as_of:mtime", "own")
+        );
+        let y = |text: &str| format_section("H", Some(&load_yaml_single(text).unwrap()));
+        // expected values: PyYAML 6 safe_load of the same text, printed with str()
+        assert_eq!(
+            y("- &a {p: 1, q: 1}\n- &b {q: 2, r: 2}\n- {<<: [*a, *b], r: 9}\n"),
+            "H:\n- {'p': 1, 'q': 1}\n- {'q': 2, 'r': 2}\n- {'q': 1, 'r': 9, 'p': 1}",
+            "an earlier mapping in the list wins; a written key wins over all"
+        );
+        assert_eq!(
+            y("- &a {p: 1}\n- {k: 0, <<: *a, p: 3}\n- {<<: {z: 1, <<: *a}}\n"),
+            "H:\n- p: 1\n- {'p': 3, 'k': 0}\n- {'p': 1, 'z': 1}",
+            "a one-key mapping reads as its line"
+        );
+        assert_eq!(
+            y("- {'<<': 1, x: <<}\n- [<<]\n"),
+            "H:\n- {'<<': 1, 'x': '<<'}\n- ['<<']",
+            "a quoted `<<` key and a `<<` value are text"
+        );
+        for (text, err) in [
+            (
+                "{<<: 5}",
+                "expected a mapping or list of mappings for merging, but found a scalar",
+            ),
+            (
+                "{<<: [{a: 1}, [b]]}",
+                "expected a mapping or list of mappings for merging, but found a list",
+            ),
+            (
+                "- &a {p: 1}\n- {<<: *a, <<: {q: 2}}\n",
+                "a mapping holds more than one merge key `<<`; list the mappings in one: `<<: [*a, *b]`",
+            ),
+        ] {
+            assert_eq!(load_yaml_single(text).unwrap_err(), err, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_merge_counts_its_copy_like_an_alias() {
+        // the anchored mapping costs 1 + 1000 * (key 5, its rehash 5, value 2) = 12,001; each
+        // `{<<: *a}` copies it once as an alias and once more as a merge
+        let anchor = format!(
+            "- &a {{{}}}\n",
+            (0..1000)
+                .map(|i| format!("k{i:03}: 0"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let merged = |n: usize| format!("{anchor}{}", "- {<<: *a}\n".repeat(n));
+        let YamlOwned::Sequence(xs) = load_yaml_single(&merged(20)).unwrap() else {
+            panic!("a list");
+        };
+        assert!(
+            xs.iter()
+                .all(|x| matches!(x, YamlOwned::Mapping(m) if m.len() == 1000)),
+            "20 merges cost 480,040"
+        );
+        assert_eq!(
+            load_yaml_single(&merged(40)).unwrap_err(),
+            "YAML document expands to too many nodes (its aliases and merge keys copy more than \
+             750000 nodes and scalar bytes)",
+            "40 merges cost 960,080, where the aliases alone cost 480,040"
         );
     }
 
