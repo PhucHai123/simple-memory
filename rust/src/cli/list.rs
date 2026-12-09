@@ -3,7 +3,6 @@
 use crate::cli::query::{MAX_TOTAL_CHARS, brief_line, item_header, shlex_quote, text_caps};
 use crate::core::rank::match_snippet;
 use crate::error::SmError;
-use crate::py;
 use crate::py::argparse::{Namespace, Value};
 use crate::py::io::Out;
 use crate::py::value::PyValue;
@@ -141,10 +140,7 @@ pub fn format_list_text(page: &ListPage, footer: &[String]) -> String {
 fn print_list(page: &ListPage, ns: &Namespace, out: &mut Out) -> Result<(), SmError> {
     let format = ns.get_str("format");
     if format == "json" {
-        return out.print(&py::json::dumps_value(
-            &list_json(page),
-            &py::json::Opts::unicode(),
-        ));
+        return out.print(&super::json_compact_spaced(&list_json(page)));
     }
     let footer = footer_lines(page, ns);
     if page.items.is_empty() && footer.is_empty() {

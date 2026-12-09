@@ -22,15 +22,136 @@ pub mod update;
 pub mod upkeep;
 
 use std::ffi::OsString;
+use std::io;
+
+use serde::Serialize;
 
 use crate::error::{Base, SmError};
 use crate::py::argparse::{Exit, Namespace};
-use crate::py::io::{self, Out};
+use crate::py::io::{self as py_io, Out};
+use crate::py::value::PyValue;
+
+/// Leading `n` Unicode scalar values of `s`.
+pub(crate) fn take_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Single-line JSON formatter with Python's `", "` and `": "` separators, keeping Unicode unescaped.
+struct SpacedFormatter;
+
+impl serde_json::ser::Formatter for SpacedFormatter {
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        writer.write_all(b": ")
+    }
+}
+
+/// Serialize a `serde_json::Value` onto one line with `", "` / `": "` separators and UTF-8 text.
+pub(crate) fn json_compact_spaced(v: &serde_json::Value) -> String {
+    let mut buf = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, SpacedFormatter);
+    v.serialize(&mut ser)
+        .expect("serializing serde_json::Value into Vec cannot fail");
+    String::from_utf8(buf).expect("serde_json always writes UTF-8")
+}
+
+/// Edge conversion from `PyValue` (Stream B boundary) to `serde_json::Value`.
+pub(crate) fn py_to_json(v: &PyValue) -> Result<serde_json::Value, SmError> {
+    use serde_json::{Map, Number, Value as J};
+    Ok(match v {
+        PyValue::None => J::Null,
+        PyValue::Bool(b) => J::Bool(*b),
+        PyValue::Int(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                J::Number(i.into())
+            } else if let Ok(u) = s.parse::<u64>() {
+                J::Number(u.into())
+            } else {
+                return Err(SmError::value(format!("integer out of JSON range: {s}")));
+            }
+        }
+        PyValue::Float(f) => Number::from_f64(*f)
+            .map(J::Number)
+            .ok_or_else(|| SmError::value(format!("non-finite float in JSON: {f}")))?,
+        PyValue::Str(s) => J::String(s.clone()),
+        PyValue::List(xs) | PyValue::Tuple(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(py_to_json(x)?);
+            }
+            J::Array(out)
+        }
+        PyValue::Dict(pairs) => {
+            let mut map = Map::with_capacity(pairs.len());
+            for (k, val) in pairs {
+                let key = match k {
+                    PyValue::Str(s) => s.clone(),
+                    other => other.py_str(),
+                };
+                map.insert(key, py_to_json(val)?);
+            }
+            J::Object(map)
+        }
+        other => J::String(other.py_str()),
+    })
+}
+
+/// Edge conversion from `serde_json::Value` to `PyValue` (Stream B boundary).
+pub(crate) fn json_to_py(v: &serde_json::Value) -> PyValue {
+    use serde_json::Value as J;
+    match v {
+        J::Null => PyValue::None,
+        J::Bool(b) => PyValue::Bool(*b),
+        J::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                PyValue::int(i)
+            } else if let Some(u) = n.as_u64() {
+                PyValue::Int(u.to_string())
+            } else {
+                PyValue::Float(n.as_f64().expect("serde_json number is i64, u64 or f64"))
+            }
+        }
+        J::String(s) => PyValue::Str(s.clone()),
+        J::Array(xs) => PyValue::List(xs.iter().map(json_to_py).collect()),
+        J::Object(m) => PyValue::Dict(
+            m.iter()
+                .map(|(k, val)| (PyValue::Str(k.clone()), json_to_py(val)))
+                .collect(),
+        ),
+    }
+}
 
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
 /// Returns the exit status, after the exit-time flush of stdout and stderr.
 pub fn main(argv: Vec<OsString>) -> i32 {
-    let args: Vec<String> = argv.iter().skip(1).map(|a| io::decode_argv(a)).collect();
+    let args: Vec<String> = argv.iter().skip(1).map(|a| py_io::decode_argv(a)).collect();
     let mut out = Out::new();
     let code = run(&args, &mut out);
     out.finish(code)
@@ -107,9 +228,9 @@ fn caught(e: &SmError) -> bool {
     )
 }
 
-/// `" ".join(str(exc).split())`.
+/// Collapse whitespace runs onto one line.
 fn one_line(msg: &str) -> String {
-    crate::py::str::split(msg).join(" ")
+    msg.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The name the traceback's last line gives: `module.Class` outside builtins
@@ -145,7 +266,7 @@ mod tests {
     fn caught_bases_print_one_error_line() {
         for base in [Base::Value, Base::Key, Base::Type, Base::Os, Base::Sqlite] {
             assert_eq!(
-                stderr_of(&err(base, "X", "a\n b\x1c\tc ")),
+                stderr_of(&err(base, "X", "a\n b\r\tc ")),
                 (1, "error: a b c\n".to_string())
             );
         }

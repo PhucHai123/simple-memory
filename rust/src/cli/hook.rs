@@ -1,6 +1,9 @@
 //! The `hook` command: the prompt hook's output and its recall lines.
 
+use std::borrow::Cow;
 use std::io::Read;
+
+use serde_json::{Value, json};
 
 use crate::cli::query::{
     HOOK_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs, refs_without_source, shlex_quote,
@@ -8,19 +11,95 @@ use crate::cli::query::{
 use crate::config::load_config;
 use crate::core::item::Item;
 use crate::core::rank::clip;
-use crate::error::SmError;
-use crate::py;
+use crate::error::{Base, SmError};
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
-use crate::py::json::{Opts, dumps, loads};
-use crate::py::value::PyValue;
 use crate::service::recall::{Runner, run_prompt_hook, subprocess_run};
+
+/// Replace lone UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON strings with `\ufffd`
+/// so `serde_json` accepts hook payloads containing lone surrogates while keeping valid pairs.
+fn sanitize_lone_surrogates(input: &str) -> Cow<'_, str> {
+    if !input.contains("\\u") && !input.contains("\\U") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut changed = false;
+
+    let parse_u4 = |pos: usize| -> Option<u16> {
+        let hex = bytes.get(pos..pos + 4)?;
+        let s = std::str::from_utf8(hex).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str {
+            if b == b'"' {
+                in_str = true;
+            }
+            let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = false;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'u')
+                && let Some(u1) = parse_u4(i + 2)
+                && (0xD800..=0xDFFF).contains(&u1)
+            {
+                if (0xD800..=0xDBFF).contains(&u1)
+                    && bytes.get(i + 6) == Some(&b'\\')
+                    && bytes.get(i + 7) == Some(&b'u')
+                    && let Some(u2) = parse_u4(i + 8)
+                    && (0xDC00..=0xDFFF).contains(&u2)
+                {
+                    out.push_str(&input[i..i + 12]);
+                    i += 12;
+                    continue;
+                }
+                out.push_str("\\ufffd");
+                changed = true;
+                i += 6;
+                continue;
+            }
+            // Copy the backslash and the escaped byte/char verbatim so `\\u` is not misread.
+            out.push('\\');
+            i += 1;
+            if i < bytes.len() {
+                let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
 
 /// One short line per item.
 pub fn format_recall_lines(items: &[Item]) -> String {
     let mut lines = Vec::new();
     for it in items {
-        let title = clip(&py::str::split(&it.title).join(" "), HOOK_TITLE_CHARS);
+        let title = clip(
+            &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
+            HOOK_TITLE_CHARS,
+        );
         let refs = refs_without_source(it);
         let refs_part = if refs.is_empty() {
             String::new()
@@ -33,19 +112,19 @@ pub fn format_recall_lines(items: &[Item]) -> String {
             it.repo,
             it.kind,
             it.tag,
-            py::str::slice(&it.as_of, None, Some(10))
+            super::take_chars(&it.as_of, 10)
         ));
     }
     lines.join("\n")
 }
 
-/// `sys.stdin.read()`: UTF-8 with surrogateescape and universal newlines.
+/// Read stdin as UTF-8 (replacing invalid bytes with U+FFFD) with universal newlines.
 fn read_stdin() -> Result<String, SmError> {
     let mut buf = Vec::new();
     std::io::stdin()
         .read_to_end(&mut buf)
         .map_err(|e| SmError::from_io(&e, None))?;
-    Ok(py::str::decode_surrogateescape(&buf)
+    Ok(String::from_utf8_lossy(&buf)
         .replace("\r\n", "\n")
         .replace('\r', "\n"))
 }
@@ -59,16 +138,20 @@ pub fn hook_context(
     runner: Runner,
     off: bool,
 ) -> Result<String, SmError> {
-    let payload = loads(if stdin.is_empty() { "{}" } else { stdin })?;
-    let payload = if matches!(payload, PyValue::Dict(_)) {
+    let raw = if stdin.is_empty() { "{}" } else { stdin };
+    let sanitized = sanitize_lone_surrogates(raw);
+    let payload: Value = serde_json::from_str(&sanitized)
+        .map_err(|e| SmError::new(Base::Value, "JSONDecodeError", e.to_string()))?;
+    let payload = if payload.is_object() {
         payload
     } else {
-        PyValue::Dict(Vec::new())
+        json!({})
     };
     if off {
         return Ok(String::new());
     }
-    let Some(found) = run_prompt_hook(&payload, agy, home, runner)? else {
+    let py_payload = super::json_to_py(&payload);
+    let Some(found) = run_prompt_hook(&py_payload, agy, home, runner)? else {
         return Ok(String::new());
     };
     let mut parts = Vec::new();
@@ -103,40 +186,31 @@ pub fn hook_prompt(agy: bool, out: &mut Out) -> Result<i32, SmError> {
         match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
             Ok(c) => c,
             Err(e) => {
-                let msg = py::str::split(&e.msg).join(" ");
+                let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
                 // A config.toml that does not load turns recall off: say so where the agent reads.
                 if load_config(None).err().as_ref() == Some(&e) {
                     out.eprint(&format!("sm hook: {msg}"))?;
                     format!("sm recall is off: {msg}")
                 } else {
-                    out.eprint(&format!(
-                        "sm hook: {}",
-                        py::str::slice(&msg, None, Some(200))
-                    ))?;
+                    out.eprint(&format!("sm hook: {}", super::take_chars(&msg, 200)))?;
                     String::new()
                 }
             }
         };
-    let s = |v: &str| PyValue::Str(v.to_string());
     if agy {
         let steps = if context.is_empty() {
             vec![]
         } else {
-            vec![PyValue::Dict(vec![(s("ephemeralMessage"), s(&context))])]
+            vec![json!({"ephemeralMessage": context})]
         };
-        out.print(&dumps(
-            &PyValue::Dict(vec![(s("injectSteps"), PyValue::List(steps))]),
-            &Opts::unicode(),
-        )?)?;
+        out.print(&super::json_compact_spaced(&json!({"injectSteps": steps})))?;
     } else if !context.is_empty() {
-        let inner = PyValue::Dict(vec![
-            (s("hookEventName"), s("UserPromptSubmit")),
-            (s("additionalContext"), s(&context)),
-        ]);
-        out.print(&dumps(
-            &PyValue::Dict(vec![(s("hookSpecificOutput"), inner)]),
-            &Opts::unicode(),
-        )?)?;
+        out.print(&super::json_compact_spaced(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }
+        })))?;
     }
     Ok(0)
 }
@@ -213,6 +287,53 @@ mod tests {
     #[test]
     fn no_items_gives_no_lines() {
         assert_eq!(format_recall_lines(&[]), "");
+    }
+
+    #[test]
+    fn lone_surrogate_payloads_are_sanitized_and_valid_pairs_stay_intact() {
+        assert_eq!(
+            sanitize_lone_surrogates(r#"{"prompt":"a\ud83dz"}"#),
+            r#"{"prompt":"a\ufffdz"}"#
+        );
+        assert_eq!(
+            sanitize_lone_surrogates(r#"{"prompt":"a\udc80z"}"#),
+            r#"{"prompt":"a\ufffdz"}"#
+        );
+        assert_eq!(
+            sanitize_lone_surrogates(r#"{"prompt":"\ud83d\ude80"}"#),
+            r#"{"prompt":"\ud83d\ude80"}"#
+        );
+        assert_eq!(
+            sanitize_lone_surrogates(r#"{"prompt":"a\\ud83dz"}"#),
+            r#"{"prompt":"a\\ud83dz"}"#
+        );
+        assert_eq!(
+            sanitize_lone_surrogates(r#"{"prompt":"\ud83d\ud83d\ude80"}"#),
+            r#"{"prompt":"\ufffd\ud83d\ude80"}"#
+        );
+        let h = py_home();
+        let fake = PFake::out("R6 pruning");
+        let r = |c: &[String], i: &str, t: f64, e: &[(&str, &str)], w: Option<&str>| {
+            fake.run(c, i, t, e, w)
+        };
+        let high = hook_context(
+            r#"{"prompt":"a\ud83dz does R6 revert still","cwd":"/nonexistent-sm-r2"}"#,
+            false,
+            Some(&h.path),
+            &r,
+            false,
+        )
+        .unwrap();
+        assert!(high.contains("R6 stays reverted"), "{high}");
+        let low = hook_context(
+            r#"{"prompt":"a\udc80z does R6 revert still","cwd":"/nonexistent-sm-r2"}"#,
+            false,
+            Some(&h.path),
+            &r,
+            false,
+        )
+        .unwrap();
+        assert!(low.contains("R6 stays reverted"), "{low}");
     }
 
     // ------------------------------------------------------------ ports of the Python recall tests (CLI hook)

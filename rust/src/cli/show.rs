@@ -3,7 +3,6 @@
 use crate::core::item::Item;
 use crate::core::tags::retired_label;
 use crate::error::SmError;
-use crate::py;
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
 use crate::service::mcp::item_json;
@@ -50,7 +49,7 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     let (found, missing) = run_show_many(&ns.get_str_list("ids"), None)?;
     if ns.get_str("format") == "json" {
         let arr = serde_json::Value::Array(found.iter().map(item_json).collect());
-        out.print(&py::json::dumps_value(&arr, &py::json::Opts::unicode()))?;
+        out.print(&super::json_compact_spaced(&arr))?;
     } else {
         for (n, it) in found.iter().enumerate() {
             if n > 0 {

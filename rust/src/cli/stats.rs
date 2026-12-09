@@ -2,7 +2,6 @@
 
 use crate::error::SmError;
 use crate::py::argparse::Namespace;
-use crate::py::float::{format_fixed, format_g, repr};
 use crate::py::io::Out;
 use crate::service::stats::{Stats, run_stats};
 
@@ -10,7 +9,59 @@ fn pct(part: i64, whole: i64) -> String {
     if whole == 0 {
         "n/a".into()
     } else {
-        format!("{}%", format_fixed(100.0 * part as f64 / whole as f64, 1))
+        format!("{:.1}%", 100.0 * part as f64 / whole as f64)
+    }
+}
+
+/// 6-significant-digit general format matching Python's `format(x, "g")`.
+fn format_g(x: f64) -> String {
+    const P: i32 = 6;
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x == f64::INFINITY {
+        return "inf".into();
+    }
+    if x == f64::NEG_INFINITY {
+        return "-inf".into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x == 0.0 {
+        return format!("{sign}0");
+    }
+    let spec = format!("{:.*e}", (P - 1) as usize, x.abs());
+    let (mant, exp) = spec.split_once('e').expect("scientific format has e");
+    let mut d: String = mant.chars().filter(|c| *c != '.').collect();
+    while d.len() > 1 && d.ends_with('0') {
+        d.pop();
+    }
+    let decpt: i32 = exp.parse::<i32>().expect("exponent is int") + 1;
+    let body = if decpt <= -4 || decpt > P {
+        let e = decpt - 1;
+        let mut s = d[..1].to_string();
+        if d.len() > 1 {
+            s.push('.');
+            s.push_str(&d[1..]);
+        }
+        let esign = if e < 0 { '-' } else { '+' };
+        format!("{s}e{esign}{:02}", e.abs())
+    } else if decpt <= 0 {
+        format!("0.{}{d}", "0".repeat((-decpt) as usize))
+    } else if decpt as usize >= d.len() {
+        format!("{d}{}", "0".repeat(decpt as usize - d.len()))
+    } else {
+        format!("{}.{}", &d[..decpt as usize], &d[decpt as usize..])
+    };
+    format!("{sign}{body}")
+}
+
+/// Float display with at least one decimal place (e.g. `0.0`, `1.5`), matching Python `repr(f)`.
+fn format_age_hours(a: f64) -> String {
+    let s = a.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
     }
 }
 
@@ -27,7 +78,7 @@ fn print_stats(st: &Stats, out: &mut Out) -> Result<(), SmError> {
     let status = kv(breakdown.iter().map(|(k, v)| (k, *v)));
     let total: i64 = breakdown.values().sum();
     let line = format!("store: items={total} {status}");
-    out.print(line.trim_end_matches(crate::py::str::isspace))?;
+    out.print(line.trim_end_matches(char::is_whitespace))?;
     let active = store.active;
     out.print(&format!(
         "  repos (active, top {} of {}): {}",
@@ -157,7 +208,7 @@ fn print_stats(st: &Stats, out: &mut Out) -> Result<(), SmError> {
     }
     let age = match st.backups.1 {
         None => "none".into(),
-        Some(a) => format!("{}h", repr(a)),
+        Some(a) => format!("{}h", format_age_hours(a)),
     };
     out.print(&format!("backups: count={} newest_age={age}", st.backups.0))
 }
@@ -165,10 +216,9 @@ fn print_stats(st: &Stats, out: &mut Out) -> Result<(), SmError> {
 pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     let st = run_stats(ns.get_float("days"), None, None)?;
     if ns.get_str("format") == "json" {
-        out.print(&crate::py::json::dumps(
+        out.print(&super::json_compact_spaced(&super::py_to_json(
             &st.value(),
-            &crate::py::json::Opts::unicode(),
-        )?)?;
+        )?))?;
     } else {
         print_stats(&st, out)?;
     }

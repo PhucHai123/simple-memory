@@ -4,7 +4,6 @@ use crate::core::refs::RefsArg;
 use crate::error::SmError;
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
-use crate::py::str::strip;
 use crate::service::put::{PutArgs, run_put};
 
 const STDIN_HINT: &str =
@@ -13,7 +12,7 @@ const STDIN_HINT: &str =
 pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     let body_args = ns.get_str_list("body");
     let body_text = body_args.join(" ");
-    let body = strip(&body_text);
+    let body = body_text.trim();
     if body == "-" {
         return Err(SmError::value(format!(
             "the body is \"-\", but {STDIN_HINT}"

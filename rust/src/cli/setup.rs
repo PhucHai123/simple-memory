@@ -4,7 +4,6 @@ use crate::config::{config_toml, get_home, load_config, unknown_keys};
 use crate::error::SmError;
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
-use crate::py::json::{Opts, dumps};
 use crate::service::setup::{HOOK_TARGETS, hook_binary, hook_snippet, run_init};
 
 pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
@@ -35,10 +34,10 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
             if let Some(note) = note {
                 out.eprint(&note)?;
             }
-            out.print(&dumps(
-                &hook_snippet(harness, &binary)?,
-                &Opts::default().with_indent(2),
-            )?)?;
+            let snippet = super::py_to_json(&hook_snippet(harness, &binary)?)?;
+            let rendered = serde_json::to_string_pretty(&snippet)
+                .map_err(|e| SmError::value(e.to_string()))?;
+            out.print(&rendered)?;
             let target = HOOK_TARGETS
                 .iter()
                 .find(|(k, _)| *k == harness)

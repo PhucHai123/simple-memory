@@ -7,7 +7,6 @@ use crate::core::item::Item;
 use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
 use crate::error::SmError;
-use crate::py;
 use crate::py::argparse::{Namespace, Value};
 use crate::py::io::Out;
 use crate::py::value::PyValue;
@@ -31,18 +30,18 @@ pub const MAX_KNOWN_REPOS: usize = 5;
 /// Leading refs that fit in max_chars (a longer first ref is
 /// cut), then ` +N`.
 pub fn compact_refs(refs: &str, max_chars: usize) -> String {
-    let tokens = py::str::split(refs);
+    let tokens: Vec<&str> = refs.split_whitespace().collect();
     let mut shown: Vec<String> = Vec::new();
     let mut used = 0;
     for tok in &tokens {
-        let mut tok = tok.to_string();
-        if shown.is_empty() && py::str::len(&tok) > max_chars {
+        let mut tok = (*tok).to_string();
+        if shown.is_empty() && tok.chars().count() > max_chars {
             tok = format!(
                 "{}...",
-                py::str::slice(&tok, None, Some(max_chars as isize - 3))
+                super::take_chars(&tok, max_chars.saturating_sub(3))
             );
         }
-        let cost = py::str::len(&tok) + usize::from(!shown.is_empty());
+        let cost = tok.chars().count() + usize::from(!shown.is_empty());
         if !shown.is_empty() && used + cost > max_chars {
             break;
         }
@@ -72,8 +71,8 @@ pub(crate) fn status_marker(it: &crate::core::item::Item) -> Option<String> {
 /// Refs minus the one equal to the source after its `prefix:`.
 pub fn refs_without_source(it: &crate::core::item::Item) -> String {
     let source_value = it.source.split_once(':').map_or("", |(_, v)| v);
-    py::str::split(&it.refs)
-        .into_iter()
+    it.refs
+        .split_whitespace()
         .filter(|t| *t != source_value)
         .collect::<Vec<_>>()
         .join(" ")
@@ -238,8 +237,8 @@ fn footer_lines(lk: &Lookup, ns: &Namespace, limit: &LimitText) -> Vec<String> {
     let narrow = narrowing_flags(&query_args(ns, None));
     let other_flags = with(&["--all".to_string()], &filters);
     // a missing term that is the whole query would repeat the more: line's other repos command
-    let whole = (!lk.other_repos.is_empty())
-        .then(|| crate::core::fold::fold(Some(py::str::strip(&lk.query))));
+    let whole =
+        (!lk.other_repos.is_empty()).then(|| crate::core::fold::fold(Some(lk.query.trim())));
     let mut lines = Vec::new();
     if !lk.missing.is_empty() {
         let parts: Vec<String> = lk
@@ -359,7 +358,7 @@ pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
         format!("repo={}", it.repo),
         format!("kind={}", it.kind),
         format!("tag={}", it.tag),
-        format!("as_of={}", py::str::slice(&it.as_of, None, Some(10))),
+        format!("as_of={}", super::take_chars(&it.as_of, 10)),
         format!("~{} tok", item_tokens(it)),
     ];
     parts.extend(why);
@@ -382,11 +381,11 @@ pub fn text_caps(
     budget: usize,
 ) -> Vec<usize> {
     let budget = budget as i64;
-    let lens: Vec<i64> = texts.iter().map(|t| py::str::len(t) as i64).collect();
-    let footer_chars: i64 = footer.iter().map(|l| py::str::len(l) as i64 + 1).sum();
+    let lens: Vec<i64> = texts.iter().map(|t| t.chars().count() as i64).collect();
+    let footer_chars: i64 = footer.iter().map(|l| l.chars().count() as i64 + 1).sum();
     let total_overhead: i64 = headers
         .iter()
-        .map(|h| py::str::len(h) as i64 + 4)
+        .map(|h| h.chars().count() as i64 + 4)
         .sum::<i64>()
         + footer_chars;
     let floor: i64 = lens.iter().map(|&n| n.min(MIN_TEXT_CHARS as i64)).sum();
@@ -451,7 +450,10 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
 
 /// One brief line: id, rank, repo, kind, tag, date, tokens and status, then the clipped title.
 pub fn brief_line(it: &Item, rank: i128) -> String {
-    let title = clip(&py::str::split(&it.title).join(" "), HOOK_TITLE_CHARS);
+    let title = clip(
+        &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
+        HOOK_TITLE_CHARS,
+    );
     let marker = status_marker(it).map_or_else(String::new, |m| format!(" [{m}]"));
     format!(
         "[{}] #{rank} {} {} {} {} ~{} tok{marker}: {title}",
@@ -459,7 +461,7 @@ pub fn brief_line(it: &Item, rank: i128) -> String {
         it.repo,
         it.kind,
         it.tag,
-        py::str::slice(&it.as_of, None, Some(10)),
+        super::take_chars(&it.as_of, 10),
         item_tokens(it)
     )
 }
@@ -483,10 +485,7 @@ fn print_query(
 ) -> Result<(), SmError> {
     let format = ns.get_str("format");
     if format == "json" {
-        return out.print(&py::json::dumps_value(
-            &lookup_json(lk),
-            &py::json::Opts::unicode(),
-        ));
+        return out.print(&super::json_compact_spaced(&lookup_json(lk)));
     }
     let footer = footer_lines(lk, ns, limit);
     if lk.hits.is_empty() && footer.is_empty() {
@@ -525,7 +524,7 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     let bias = bias_of(ns);
     let a = query_args(ns, bias.as_deref());
     let query = join_query_tokens(&ns.get_str_list("query"));
-    let repo = py::str::strip(a.repo);
+    let repo = a.repo.trim();
     if a.all_repos && !repo.is_empty() {
         out.eprint(&format!(
             "--all searches every repo; --repo {repo} only gives that repo's items the current-repo boost"

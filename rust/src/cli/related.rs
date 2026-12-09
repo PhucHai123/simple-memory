@@ -4,10 +4,8 @@ use crate::cli::query::{HEADER_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs};
 use crate::core::item::Item;
 use crate::core::rank::clip;
 use crate::error::SmError;
-use crate::py;
 use crate::py::argparse::Namespace;
 use crate::py::io::Out;
-use crate::py::json::{Opts, dumps_value};
 use crate::service::query::{item_text, item_tokens};
 use crate::service::related::{Related, related_json, run_related};
 use crate::service::usage::log_usage;
@@ -17,20 +15,20 @@ pub const RELATED_SNIPPET_CHARS: usize = 200;
 /// `_print_related(target, related, skipped, fmt)` as one string, without the final newline.
 pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fmt: &str) -> String {
     if fmt == "json" {
-        return dumps_value(&related_json(target, related, skipped), &Opts::unicode());
+        return super::json_compact_spaced(&related_json(target, related, skipped));
     }
-    let title = py::str::slice(
-        &py::str::split(&target.title).join(" "),
-        None,
-        Some(HOOK_TITLE_CHARS as isize),
-    )
-    .to_string();
+    let joined_title = target
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = super::take_chars(&joined_title, HOOK_TITLE_CHARS).to_string();
     let mut lines = vec![format!(
         "related to [{}] {} {} {}: {title}",
         target.id,
         target.repo,
         target.kind,
-        py::str::slice(&target.as_of, None, Some(10))
+        super::take_chars(&target.as_of, 10)
     )];
     for (n, r) in related.iter().enumerate() {
         let it = &r.item;
@@ -40,7 +38,7 @@ pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fm
             format!("repo={}", it.repo),
             format!("kind={}", it.kind),
             format!("tag={}", it.tag),
-            format!("as_of={}", py::str::slice(&it.as_of, None, Some(10))),
+            format!("as_of={}", super::take_chars(&it.as_of, 10)),
             format!("~{} tok", item_tokens(it)),
             format!("rel={}", r.relation.join(",")),
         ];
