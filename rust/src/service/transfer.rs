@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::config::{aliases_val, db_path_for, load_config_value, resolve_repo, roots_val};
 use crate::core::item::Item;
-use crate::core::json::{dumps_spaced, loads_strict};
+use crate::core::json::{dumps_spaced, loads_lenient};
 use crate::core::path::{expand_tilde, read_text_strict};
 use crate::core::text::quote_str;
 use crate::error::SmError;
@@ -81,7 +81,7 @@ pub fn run_export(
 
 /// One export line back to an Item, with its checks.
 pub fn parse_line(line: &str, lineno: usize) -> Result<Item, SmError> {
-    let row = loads_strict(line).map_err(|e| {
+    let row = loads_lenient(line).map_err(|e| {
         if e.class == "JSONDecodeError" {
             SmError::value(format!("line {lineno}: not JSON: {}", e.msg))
         } else {

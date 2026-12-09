@@ -377,7 +377,8 @@ fn toml_decode_error(text: &str, err: &toml::de::Error, path: Option<&Path>) -> 
 }
 
 /// Parse TOML text as a `toml::Value::Table` using the `toml` crate.
-pub fn toml_loads_value(text: &str) -> Result<toml::Value, SmError> {
+#[cfg(test)]
+pub(crate) fn toml_loads_value(text: &str) -> Result<toml::Value, SmError> {
     toml::from_str::<toml::Table>(text)
         .map(toml::Value::Table)
         .map_err(|e| toml_decode_error(text, &e, None))

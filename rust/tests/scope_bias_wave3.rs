@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 use common::{git, open, scratch, sm, write};
 use serde_json::{Value, json};
-use simple_memory::config::{load_config_value, toml_loads_value};
+use simple_memory::config::load_config_value;
 use simple_memory::core::item::Item;
 use simple_memory::core::rank::{
     Candidate, ScoreOpts, is_pure_relevance, item_matches_scope_matchers, parse_bias,
@@ -1116,7 +1116,9 @@ fn default_bias_config_with_scope_and_resolve_scope_biases_rules() {
 
     // Direct resolve_scope_biases checks:
     // 1) Lazy skip: bad [scopes] is NOT parsed when neither bias_list nor extra_scope_paths activates a scope.
-    let bad_cfg = toml_loads_value("[scopes]\n\"acme/glo bex\" = [\"GLX\"]\n").unwrap();
+    let bad_cfg = toml::Value::Table(
+        toml::from_str::<toml::Table>("[scopes]\n\"acme/glo bex\" = [\"GLX\"]\n").unwrap(),
+    );
     assert_eq!(
         resolve_scope_biases(&bad_cfg, &["recency".to_string(), "fact".to_string()], &[]).unwrap(),
         vec![]
