@@ -135,10 +135,6 @@ impl SmError {
         Self::new(Base::Runtime, "RuntimeError", msg)
     }
 
-    pub fn index(msg: impl Into<String>) -> Self {
-        Self::new(Base::Index, "IndexError", msg)
-    }
-
     pub fn overflow(msg: impl Into<String>) -> Self {
         Self::new(Base::Other, "OverflowError", msg)
     }
