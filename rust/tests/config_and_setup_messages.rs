@@ -630,59 +630,6 @@ fn a_backup_whose_copy_fails_quick_check_prints_two_plain_lines() {
     assert_eq!(backup_names(&home), ["memory-20200101-000000-auto.db"]);
 }
 
-/// Two `sm backup --keep 1` runs on one store with the clock pinned to one second: each run
-/// copies to a file of its own, so both pass, and `backups/` holds only that second's copy. Both
-/// runs rotate out the same 200 older copies, so one finds some of them already gone.
-#[cfg(feature = "parity")]
-#[test]
-fn two_backups_in_one_second_both_pass_and_leave_one_copy() {
-    let (d, home, good) = store_with_a_good_backup();
-    let seed = d.path().join("seed.db");
-    std::fs::rename(&good, &seed).unwrap();
-    for now in 1_700_000_000..1_700_000_005_i64 {
-        for i in 0..200 {
-            let old = format!(
-                "memory-2019{:02}{:02}-000000-auto.db",
-                i / 28 + 1,
-                i % 28 + 1
-            );
-            std::fs::copy(&seed, home.join("backups").join(old)).unwrap();
-        }
-        let runs: Vec<_> = (0..2)
-            .map(|_| {
-                Command::new(env!("CARGO_BIN_EXE_sm"))
-                    .args(["backup", "--keep", "1"])
-                    .env("HOME", home.parent().unwrap())
-                    .env("SIMPLE_MEMORY_HOME", &home)
-                    .env("SM_NO_UPDATE_CHECK", "1")
-                    .env("SM_PARITY_NOW", now.to_string())
-                    .env("SM_UTC_OFFSET", "+00:00")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        let stamp = chrono::DateTime::from_timestamp(now, 0)
-            .unwrap()
-            .format("%Y%m%d-%H%M%S");
-        let name = format!("memory-{stamp}-auto.db");
-        for run in runs {
-            let out = run.wait_with_output().unwrap();
-            let err = String::from_utf8(out.stderr).unwrap();
-            assert_eq!((out.status.code(), err.as_str()), (Some(0), ""), "{now}");
-            let out = String::from_utf8(out.stdout).unwrap();
-            let first = out.lines().next().unwrap();
-            let want = format!(
-                "backup: {} quick_check=ok items=30",
-                home.join("backups").join(&name).display()
-            );
-            assert_eq!(first, want, "{now}");
-        }
-        assert_eq!(backup_names(&home), [name.as_str()], "{now}");
-    }
-}
-
 /// `<scratch>/<name>` with symlinks resolved, as the import resolves a config entry.
 fn real_dir(d: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
     let p = d.path().join(name);

@@ -75,10 +75,7 @@ fn sm_in_cwd(home: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
     cmd.args(args)
         .current_dir(cwd)
         .env("HOME", home.parent().unwrap_or(home))
-        .env("SIMPLE_MEMORY_HOME", home)
-        .env_remove("SM_PARITY_NOW")
-        .env_remove("SM_PARITY_SEED")
-        .env_remove("SM_PARITY_TRACE");
+        .env("SIMPLE_MEMORY_HOME", home);
     let out = cmd.output().expect("spawn sm");
     (
         out.status.code().unwrap_or(-1),
@@ -93,9 +90,6 @@ fn hook_prompt(home: &Path, stdin: &str) -> (i32, String, String) {
         .env("HOME", home.parent().unwrap_or(home))
         .env("SIMPLE_MEMORY_HOME", home)
         .env_remove("SM_PROMPT_HOOK")
-        .env_remove("SM_PARITY_NOW")
-        .env_remove("SM_PARITY_SEED")
-        .env_remove("SM_PARITY_TRACE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -260,9 +254,6 @@ fn parse_bias_handles_scope_case_validation_utf8_and_surrogate_boundaries() {
             ])
             .env("HOME", home.parent().unwrap())
             .env("SIMPLE_MEMORY_HOME", &home)
-            .env_remove("SM_PARITY_NOW")
-            .env_remove("SM_PARITY_SEED")
-            .env_remove("SM_PARITY_TRACE")
             .output()
             .expect("spawn sm with raw bytes");
         assert_eq!(out.status.code(), Some(2), "{raw_bias:?}");

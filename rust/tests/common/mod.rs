@@ -16,10 +16,7 @@ pub fn sm_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String,
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sm"));
     cmd.args(args)
         .env("HOME", home.parent().unwrap_or(home))
-        .env("SIMPLE_MEMORY_HOME", home)
-        .env_remove("SM_PARITY_NOW")
-        .env_remove("SM_PARITY_SEED")
-        .env_remove("SM_PARITY_TRACE");
+        .env("SIMPLE_MEMORY_HOME", home);
     for (k, v) in env {
         cmd.env(k, v);
     }

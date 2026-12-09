@@ -114,7 +114,7 @@ fn check_on_a_signal_killed_child_names_the_signal() {
 #[test]
 fn check_on_a_non_zero_exit_prints_the_list_without_quotes() {
     // CPython 3.15.1 subprocess.py:154: f"Command {self.cmd!r} returned non-zero exit status ...".
-    // The timeout only guards against a hang: 5 s once ran out in a full parity test run while
+    // The timeout only guards against a hang: 5 s once ran out in a full test run while
     // a review ran mutants and a 200,000-string probe in parallel (2026-11-06).
     let r = Run {
         argv: argv(&["sh", "-c", "exit 3"]),

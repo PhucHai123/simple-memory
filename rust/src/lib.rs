@@ -8,8 +8,6 @@ pub mod clock;
 pub mod config;
 pub mod core;
 pub mod error;
-#[cfg(any(test, feature = "parity"))]
-pub mod parity;
 pub mod py;
 pub mod service;
 pub mod sources;

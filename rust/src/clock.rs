@@ -2,9 +2,6 @@
 //!
 //! Local timestamps use `SM_UTC_OFFSET` when set (for example `+00:00` or `-05:00`), or the host
 //! timezone via `localtime_r`.
-//! Under the cargo feature `parity`, `SM_PARITY_NOW` (epoch seconds as a decimal) pins the clock,
-//! and `SM_PARITY_SEED` makes `urandom` return the stream `sha256(f"{seed}:{i}")` for i = 0, 1, 2,
-//! ..., consumed in order within the process. `Instant` deadlines stay on the real monotonic clock.
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
@@ -95,50 +92,6 @@ pub fn local_offset_at(epoch_secs: i64) -> FixedOffset {
     FixedOffset::east_opt(local_offset_seconds_at(epoch_secs)).unwrap_or_else(utc)
 }
 
-#[cfg(feature = "parity")]
-mod pin {
-    use std::sync::{LazyLock, Mutex};
-
-    pub static NOW: LazyLock<Option<f64>> =
-        LazyLock::new(|| super::parse_now(std::env::var("SM_PARITY_NOW").ok()));
-
-    pub struct Stream {
-        pub seed: String,
-        pub i: u64,
-        pub buf: Vec<u8>,
-    }
-
-    pub static SEED: LazyLock<Option<Mutex<Stream>>> = LazyLock::new(|| {
-        std::env::var("SM_PARITY_SEED").ok().map(|seed| {
-            Mutex::new(Stream {
-                seed,
-                i: 0,
-                buf: Vec::new(),
-            })
-        })
-    });
-}
-
-/// The pinned instant for an `SM_PARITY_NOW` value. Unset or empty leaves the clock real, as the
-/// shim's `if _NOW:` does.
-#[cfg(any(test, feature = "parity"))]
-fn parse_now(v: Option<String>) -> Option<f64> {
-    v.filter(|s| !s.is_empty())
-        .map(|s| s.trim().parse().expect("SM_PARITY_NOW is a decimal"))
-}
-
-/// The next `n` bytes of the stream `sha256(f"{seed}:{i}")`: `buf` holds the unread bytes and
-/// `i` the next block index.
-#[cfg(any(test, feature = "parity"))]
-pub fn seeded_bytes(seed: &str, i: &mut u64, buf: &mut Vec<u8>, n: usize) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    while buf.len() < n {
-        buf.extend_from_slice(&Sha256::digest(format!("{seed}:{i}").as_bytes()));
-        *i += 1;
-    }
-    buf.drain(..n).collect()
-}
-
 /// The real `time.time()`.
 fn real_epoch() -> f64 {
     let d = std::time::SystemTime::now()
@@ -150,10 +103,6 @@ fn real_epoch() -> f64 {
 
 /// `time.time()`.
 pub fn now_epoch() -> f64 {
-    #[cfg(feature = "parity")]
-    if let Some(t) = *pin::NOW {
-        return t;
-    }
     real_epoch()
 }
 
@@ -179,13 +128,9 @@ pub fn from_timestamp(ts: f64, tz: FixedOffset) -> Option<DateTime<FixedOffset>>
     tz.timestamp_opt(secs as i64, us as u32 * 1000).single()
 }
 
-/// `datetime.now(tz)` at the clock `now_epoch` reads. Unpinned it floors to the microsecond as
-/// CPython's `datetime.now` does; pinned it is `fromtimestamp(SM_PARITY_NOW, tz)` like the shim.
+/// `datetime.now(tz)` at the clock `now_epoch` reads, floored to the microsecond as CPython's
+/// `datetime.now` does.
 pub fn now_tz(tz: FixedOffset) -> DateTime<FixedOffset> {
-    #[cfg(feature = "parity")]
-    if let Some(t) = *pin::NOW {
-        return from_timestamp(t, tz).expect("SM_PARITY_NOW is a valid timestamp");
-    }
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the system clock is after 1970");
@@ -208,12 +153,6 @@ pub fn now_utc() -> DateTime<FixedOffset> {
 
 /// `os.urandom(n)`.
 pub fn urandom(n: usize) -> Vec<u8> {
-    #[cfg(feature = "parity")]
-    if let Some(m) = &*pin::SEED {
-        let mut s = m.lock().expect("the seed stream lock is not poisoned");
-        let pin::Stream { seed, i, buf } = &mut *s;
-        return seeded_bytes(seed, i, buf, n);
-    }
     let mut out = vec![0u8; n];
     getrandom::fill(&mut out).expect("the OS gives random bytes");
     out
@@ -318,47 +257,6 @@ pub fn strftime_hm(t: &StructTime) -> Result<String, SmError> {
     Ok(format!("{:02}:{:02}", t.tm_hour, t.tm_min))
 }
 
-/// Parity entries.
-#[cfg(any(test, feature = "parity"))]
-pub fn parity(f: &str, call: &crate::parity::Call) -> Option<crate::parity::Reply> {
-    use serde_json::{Value, json};
-    if f != "py.time.localtime" {
-        return None;
-    }
-    let t = match call.args.first() {
-        None | Some(Value::Null) => localtime(None),
-        Some(Value::Number(n)) if n.is_i64() => localtime_secs(n.as_i64().expect("an i64")),
-        Some(Value::Number(n)) => localtime(n.as_f64()),
-        Some(Value::Object(o)) => match o.get("__float").and_then(Value::as_str) {
-            Some("nan") => localtime(Some(f64::NAN)),
-            Some("inf") => localtime(Some(f64::INFINITY)),
-            _ => localtime(Some(f64::NEG_INFINITY)),
-        },
-        Some(other) => Err(SmError::new(
-            crate::error::Base::Type,
-            "TypeError",
-            format!("unsupported timestamp {other}"),
-        )),
-    };
-    Some(t.and_then(|t| {
-        let hm = strftime_hm(&t)?;
-        Ok(json!([
-            t.tm_year,
-            t.tm_mon,
-            t.tm_mday,
-            t.tm_hour,
-            t.tm_min,
-            t.tm_sec,
-            t.tm_wday,
-            t.tm_yday,
-            t.tm_isdst,
-            t.tm_zone,
-            t.tm_gmtoff,
-            hm
-        ]))
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,26 +271,6 @@ mod tests {
         );
         clear_errno();
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(0));
-    }
-
-    #[test]
-    fn seeded_stream_matches_python() {
-        // python3 -c "import hashlib; print((hashlib.sha256(b'7:0').digest()+hashlib.sha256(b'7:1').digest())[:40].hex())"
-        let want =
-            "f5ff61d7b533cd7371f120b74bb93602758cee22e3a30244fbe90fbe99ca4623d7a0cee7b61eb0e3";
-        let (mut i, mut buf) = (0, Vec::new());
-        let mut got = seeded_bytes("7", &mut i, &mut buf, 10);
-        got.extend(seeded_bytes("7", &mut i, &mut buf, 30));
-        let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, want);
-        assert_eq!(i, 2);
-    }
-
-    #[test]
-    fn an_empty_or_unset_now_leaves_the_clock_real() {
-        assert_eq!(parse_now(None), None);
-        assert_eq!(parse_now(Some(String::new())), None);
-        assert_eq!(parse_now(Some("1762243200.5".into())), Some(1762243200.5));
     }
 
     #[test]

@@ -26,7 +26,7 @@ ln -s "$bin" "$tmp/bin/simple-memory"
 export HOME="$tmp/home"
 export SIMPLE_MEMORY_HOME="$HOME/.simple-memory"
 export PATH="$tmp/bin:/usr/bin:/bin"
-unset SM_PROMPT_HOOK SM_PARITY_NOW SM_PARITY_SEED SM_PARITY_TRACE
+unset SM_PROMPT_HOOK
 cd "$HOME/work"
 command -v claude >/dev/null && fail "claude is on PATH"
 [[ -e $HOME/.claude ]] && fail "$HOME/.claude exists"

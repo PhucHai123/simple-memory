@@ -2,9 +2,8 @@
 # Fail when the default build of the crate compiles an item that the binary never reaches.
 # A `pub` item in a library never warns as dead code, so the scan checks a copy in which the
 # `pub mod` and `pub use` lines of src/lib.rs are `pub(crate)` and only `cli::main` (what
-# src/main.rs calls) stays public. Then rustc's dead_code lint lists every item only tests or
-# the `parity` feature use; such an item belongs under `#[cfg(test)]` or
-# `#[cfg(any(test, feature = "parity"))]`. The lint runs as `--force-warn dead_code` on the
+# src/main.rs calls) stays public. Then rustc's dead_code lint lists every item only tests
+# use; such an item belongs under `#[cfg(test)]`. The lint runs as `--force-warn dead_code` on the
 # crate only, so `#[allow(dead_code)]`, `#[expect(dead_code)]` and `#![allow(unused)]` in the
 # source cannot hide an item.
 #

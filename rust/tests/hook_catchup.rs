@@ -35,10 +35,6 @@ impl Env {
         format!("{}/home", self.dir.path().display())
     }
 
-    fn trace(&self) -> String {
-        format!("{}/trace.jsonl", self.dir.path().display())
-    }
-
     /// A claude stand-in that answers with `query` and records that it ran.
     fn fake_claude(&self, query: &str) -> String {
         let path = format!("{}/fake-claude.sh", self.dir.path().display());
@@ -60,10 +56,7 @@ impl Env {
         c.args(args)
             .env("HOME", self.dir.path())
             .env("SIMPLE_MEMORY_HOME", self.home())
-            .env("SM_PARITY_TRACE", self.trace())
             .env_remove("SM_PROMPT_HOOK")
-            .env_remove("SM_PARITY_NOW")
-            .env_remove("SM_PARITY_SEED")
             .current_dir(self.dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -95,19 +88,6 @@ impl Env {
             &[],
         );
         assert_eq!(code, 0, "{err}");
-    }
-
-    /// The `import catch-up` spawn rows of the trace file.
-    fn catch_up_spawns(&self) -> Vec<serde_json::Value> {
-        let text = std::fs::read_to_string(self.trace()).unwrap_or_default();
-        text.lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-            .filter(|r| {
-                r["spawn"]["argv"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|x| x == "catch-up"))
-            })
-            .collect()
     }
 
     /// Wait until every started catch-up wrote its catchup.log row.
@@ -217,28 +197,18 @@ fn run_prompt_hook_sm_prompt_hook_zero_calls_no_model() {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "parity"),
-    ignore = "counts spawns through SM_PARITY_TRACE, which only the parity build writes"
-)]
 fn catch_up_starts_detached_only_when_the_stamp_is_missing_or_old() {
     // test_catch_up_starts_detached_only_when_the_stamp_is_missing_or_old, with the
     // test_catch_up_child_runs_on_the_home_the_hook_was_given check: the child's catchup.log lands
     // in the hook's home.
     let env = Env::new("[prompt_hook]\n");
     env.run(&["hook", "prompt"], &payload("ok"), &[]);
-    let starts = env.catch_up_spawns();
-    assert_eq!(starts.len(), 1);
-    // argv[0] is `<sm>` where Python has sys.executable -m simple_memory (an accepted difference)
-    assert_eq!(
-        starts[0],
-        serde_json::json!({"spawn": {"argv": ["<sm>", "import", "catch-up", "--quiet"], "cwd": null, "start_new_session": true,
-            "stdin": "DEVNULL", "stdout": "DEVNULL", "stderr": "DEVNULL"}})
-    );
+    // The hook touches the stamp before every start, so a stamp that did not move shows no start.
     env.wait_for_children(1);
     assert!(Path::new(&format!("{}/hook/catchup.stamp", env.home())).is_file());
+    let first = env.stamp_mtime();
     env.run(&["hook", "prompt"], &payload("ok"), &[]);
-    assert_eq!(env.catch_up_spawns().len(), 1);
+    assert_eq!(env.stamp_mtime(), first);
     env.set_stamp_age(11);
     let old = SystemTime::now() - Duration::from_secs(11 * 60);
     env.run(
@@ -246,7 +216,6 @@ fn catch_up_starts_detached_only_when_the_stamp_is_missing_or_old() {
         "{\"lastUserInput\": \"ok\"}",
         &[],
     );
-    assert_eq!(env.catch_up_spawns().len(), 2);
     assert!(env.stamp_mtime() > old + Duration::from_secs(60));
     env.wait_for_children(2);
 }
@@ -254,7 +223,7 @@ fn catch_up_starts_detached_only_when_the_stamp_is_missing_or_old() {
 #[test]
 fn catch_up_interval_comes_from_config() {
     // test_catch_up_interval_comes_from_config. The hook touches the stamp before every start,
-    // so the stamp mtime shows a start in both builds; the spawn rows need the parity trace.
+    // so the stamp mtime shows a start.
     let env = Env::new("[catch_up]\ninterval_minutes = 30\n");
     std::fs::create_dir_all(env.home() + "/hook").unwrap();
     std::fs::write(env.home() + "/hook/catchup.stamp", "").unwrap();
@@ -262,15 +231,9 @@ fn catch_up_interval_comes_from_config() {
     let ten_ago = SystemTime::now() - Duration::from_secs(10 * 60);
     env.run(&["hook", "prompt"], &payload("ok"), &[]);
     assert!(env.stamp_mtime() < ten_ago);
-    if cfg!(feature = "parity") {
-        assert_eq!(env.catch_up_spawns().len(), 0);
-    }
     env.set_stamp_age(31);
     env.run(&["hook", "prompt"], &payload("ok"), &[]);
     assert!(env.stamp_mtime() > ten_ago);
-    if cfg!(feature = "parity") {
-        assert_eq!(env.catch_up_spawns().len(), 1);
-    }
     env.wait_for_children(1);
 }
 
@@ -285,10 +248,7 @@ fn catch_up_off_switches_start_nothing() {
         &payload("ok"),
         &[("SM_PROMPT_HOOK", "0")],
     );
-    // The stamp is touched before every start, so its absence shows no start in both builds.
-    if cfg!(feature = "parity") {
-        assert_eq!(env.catch_up_spawns().len(), 0);
-    }
+    // The stamp is touched before every start, so its absence shows no start.
     assert!(!Path::new(&format!("{}/hook/catchup.stamp", env.home())).exists());
 }
 

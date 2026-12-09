@@ -29,7 +29,7 @@ use crate::py::str::{PyRegex, is_word, len, slice, split, splitlines, strip, str
 use crate::py::value::PyValue;
 #[cfg(test)]
 use crate::service::capture::timeout_expired;
-use crate::service::capture::{Completed, Run, Stdio as TraceStdio, run_process, trace_spawn};
+use crate::service::capture::{Completed, Run, run_process};
 use crate::service::query::{
     LocalFound, QueryArgs, StrList, default_bias_from_cfg, prefix_overlaps, resolve_scope_biases,
     run_local_query, run_query, scope_df,
@@ -1261,9 +1261,6 @@ fn start_catch_up(home: &PyPath, cfg: &PyValue, harness: &str) -> Result<(), SmE
         stamp.parent().mkdir(true, true)?;
         touch(&stamp)?;
         let exe = std::env::current_exe().map_err(|e| SmError::from_io(&e, None))?;
-        let mut argv = vec!["<sm>".to_string()];
-        argv.extend(CATCH_UP_ARGS.iter().map(|a| a.to_string()));
-        trace_spawn(&argv, None, true, [TraceStdio::DevNull; 3]);
         let mut c = Command::new(exe);
         c.args(CATCH_UP_ARGS)
             .env("SIMPLE_MEMORY_HOME", fs_path(home.as_str()));

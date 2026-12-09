@@ -27,7 +27,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build --release --locked
       - run: target/release/sm --version
-      # fails when the default build compiles an item only tests or the parity feature reach;
+      # fails when the default build compiles an item only tests reach;
       # it checks in target/, so the script tests below reuse its dependencies
       - name: dead-code scan
         run: CARGO_TARGET_DIR="$PWD/target" TMPDIR="$RUNNER_TEMP" bash ../scripts/dead_code_scan.sh .
@@ -40,7 +40,6 @@ jobs:
         working-directory: .
         run: node --test npm/test/npm_wrapper.test.mjs
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo clippy --all-targets --locked --features parity -- -D warnings
       # the tests write under HOME and SIMPLE_MEMORY_HOME, so both point at a scratch folder;
       # RUSTUP_HOME and CARGO_HOME stay on the real ones
       - name: cargo test
@@ -49,11 +48,11 @@ jobs:
           mkdir -p "$scratch/.simple-memory"
           env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             HOME="$scratch" SIMPLE_MEMORY_HOME="$scratch/.simple-memory" \
-            cargo test --locked --features parity --no-fail-fast
+            cargo test --locked --no-fail-fast
       - name: cargo test (+05:30)
         run: |
           scratch="$RUNNER_TEMP/sm-home-tz"
           mkdir -p "$scratch/.simple-memory"
           env SM_UTC_OFFSET="+05:30" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             HOME="$scratch" SIMPLE_MEMORY_HOME="$scratch/.simple-memory" \
-            cargo test --locked --features parity --no-fail-fast
+            cargo test --locked --no-fail-fast

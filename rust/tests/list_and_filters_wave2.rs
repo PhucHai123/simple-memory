@@ -67,10 +67,7 @@ fn sm_in_cwd(home: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
     cmd.args(args)
         .current_dir(cwd)
         .env("HOME", home.parent().unwrap_or(home))
-        .env("SIMPLE_MEMORY_HOME", home)
-        .env_remove("SM_PARITY_NOW")
-        .env_remove("SM_PARITY_SEED")
-        .env_remove("SM_PARITY_TRACE");
+        .env("SIMPLE_MEMORY_HOME", home);
     let out = cmd.output().expect("spawn sm");
     (
         out.status.code().unwrap_or(-1),

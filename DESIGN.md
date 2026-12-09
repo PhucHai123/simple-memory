@@ -91,8 +91,7 @@ rust/
 │   ├── cli/                     parser (args.rs), formatting, process entrypoint
 │   ├── py/                      CPython-compatible text, TOML, YAML, JSON, table, path helpers
 │   ├── clock.rs                 SM_UTC_OFFSET and thread-safe OS localtime_r formatting
-│   ├── config.rs                defaults, TOML merge/comment serializer, [scopes], repo resolution
-│   └── parity.rs                `--features parity` test driver hook (excluded from release binary)
+│   └── config.rs                defaults, TOML merge/comment serializer, [scopes], repo resolution
 └── tests/                       unit + CLI integration tests + fixtures/
 npm/
 ├── simple-memory/               Node 18+ launcher (bin/sm.js), target resolver (lib/platform.js), update check (lib/update.js, scripts/check-update.js), postinstall fallback
@@ -100,7 +99,7 @@ npm/
 └── test/                        wrapper, update check, postinstall, and staging tests (npm_wrapper.test.mjs)
 ```
 
-Dependencies flow downward (`cli` -> `service` -> `store`/`sources`/`config` -> `core`; all layers may use `py`, `clock`, `error`) with three small helper exceptions (`rust/src/config.rs` -> `service::capture`, `rust/src/config.rs` -> `service::query::LOCAL_TAU`, `rust/src/config.rs` -> `sources::iterate`); `stands_as_word` lives in `rust/src/core/terms.rs` so `rust/src/store/connect.rs` (`sm_word`) and `rust/src/service/recall.rs` both call into `core`. Explicit `#[cfg(test)]` / `#[cfg(any(test, feature = "parity"))]` gates keep test helpers out of release binaries.
+Dependencies flow downward (`cli` -> `service` -> `store`/`sources`/`config` -> `core`; all layers may use `py`, `clock`, `error`) with three small helper exceptions (`rust/src/config.rs` -> `service::capture`, `rust/src/config.rs` -> `service::query::LOCAL_TAU`, `rust/src/config.rs` -> `sources::iterate`); `stands_as_word` lives in `rust/src/core/terms.rs` so `rust/src/store/connect.rs` (`sm_word`) and `rust/src/service/recall.rs` both call into `core`. Explicit `#[cfg(test)]` gates keep test helpers out of release binaries.
 
 The npm wrapper (`npm/simple-memory/bin/sm.js`) sets `SM_INSTALL_METHOD=npm` in the child environment so `sm update` detects npm installs, forwards stdout directly (`stdio: "inherit"`), and after a normal child exit (`!signal`) calls `npm/simple-memory/lib/update.js` (`maybeNotifyAndRefresh`). On interactive TTY stderr (skipping non-TTY streams, `CI`, `SM_NO_UPDATE_CHECK=1`, `mcp`, `hook`, `hooks`, `update`, `--format json`, `--version`/`-v`, and `--help`/`-h`), it reads `$SIMPLE_MEMORY_HOME/update-check.json` (fallback `~/.simple-memory/update-check.json`), writes a one-line notice to stderr when a newer `major.minor.patch` version is cached, and spawns detached `unref()`'d `npm/simple-memory/scripts/check-update.js` whenever the cache is missing or at least 24 hours old (3-second timeout, atomic temp-file rename write, silent exit 0 on any network or filesystem error).
 

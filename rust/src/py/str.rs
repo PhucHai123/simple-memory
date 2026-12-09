@@ -4,8 +4,6 @@
 use std::sync::LazyLock;
 
 use crate::error::SmError;
-#[cfg(any(test, feature = "parity"))]
-use crate::parity::{Call, Reply};
 use crate::py::tables;
 
 fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
@@ -1040,28 +1038,6 @@ impl PyRegex {
     pub fn sub(&self, text: &str, repl: &str, count: usize) -> String {
         self.sub_with(text, count, |_| repl.to_string())
     }
-}
-
-// ---------------------------------------------------------------- parity
-
-#[cfg(any(test, feature = "parity"))]
-fn arg_str(call: &Call, i: usize) -> Result<&str, SmError> {
-    call.args
-        .get(i)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| SmError::type_(format!("parity: argument {i} must be a str")))
-}
-
-/// Parity names `py.str.<method>`: the receiver is args[0], as in `str.<method>(s, ...)`.
-#[cfg(any(test, feature = "parity"))]
-pub fn parity(f: &str, call: &Call) -> Option<Reply> {
-    use serde_json::Value;
-    Some(match f {
-        "py.str.lower" => arg_str(call, 0).map(|s| Value::from(lower(s))),
-        "py.str.repr" => arg_str(call, 0).map(|s| Value::from(repr(s))),
-        "py.str.len" => arg_str(call, 0).map(|s| Value::from(len(s))),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

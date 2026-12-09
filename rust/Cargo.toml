@@ -16,10 +16,6 @@ path = "src/lib.rs"
 name = "sm"
 path = "src/main.rs"
 
-[features]
-default = []
-parity = []
-
 [dependencies]
 chrono = "0.4.45"
 getrandom = "0.4.3"

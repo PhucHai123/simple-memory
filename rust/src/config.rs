@@ -11,8 +11,6 @@ use indexmap::IndexMap;
 
 use crate::core::refs::{RepoRoots, key_marker, key_segment, root_tail};
 use crate::error::{Base, SmError};
-#[cfg(test)]
-use crate::parity::Call;
 use crate::py::path::{Errors, PyPath};
 use crate::py::value::PyValue;
 use crate::sources::{dict, s, value_get as get};
@@ -707,74 +705,6 @@ pub fn resolve_repo_until<S: AsRef<str>>(
     Ok(repo_aliases.get(&repo_name).cloned().unwrap_or(repo_name))
 }
 
-/// The bridge's `encode` of a loaded config: a `datetime.time` has no protocol form, so it raises
-/// the bridge's TypeError, as the Python parity reference reports it.
-#[cfg(test)]
-fn to_wire(v: &PyValue) -> Result<serde_json::Value, SmError> {
-    use serde_json::{Value, json};
-    Ok(match v {
-        PyValue::None => Value::Null,
-        PyValue::Bool(b) => json!(b),
-        PyValue::Int(t) => t
-            .parse::<i64>()
-            .map_or_else(|_| json!({"__int": t}), |i| json!(i)),
-        PyValue::Float(x) if x.is_nan() => json!({"__float": "nan"}),
-        PyValue::Float(x) if x.is_infinite() => {
-            json!({"__float": if *x > 0.0 { "inf" } else { "-inf" }})
-        }
-        PyValue::Float(x) => json!(x),
-        PyValue::Str(st) => json!(st),
-        PyValue::Date(d) => json!({"__date": d.isoformat()}),
-        PyValue::DateTime(d) => json!({"__datetime": d.isoformat('T')}),
-        PyValue::Time(_) => return Err(SmError::type_("no protocol form for time")),
-        PyValue::List(x) | PyValue::Tuple(x) => {
-            Value::Array(x.iter().map(to_wire).collect::<Result<_, _>>()?)
-        }
-        PyValue::Dict(p) => Value::Object(
-            p.iter()
-                .map(|(k, v)| Ok((k.py_str(), to_wire(v)?)))
-                .collect::<Result<_, SmError>>()?,
-        ),
-        other => json!(other.py_repr()),
-    })
-}
-
-/// `py.config.load(name, content, commented)`: a fresh scratch folder of this call's own, holding
-/// `name` (a path under it) as the home with `content` as config.toml (bytes; None: no file), then
-/// load_config and config_toml of it. The folder goes when the call ends, so no two runs share one.
-#[cfg(test)]
-fn load_case(call: &Call) -> Result<serde_json::Value, SmError> {
-    let name = call.str(0, "home")?;
-    let scratch = tempfile::tempdir().map_err(|e| SmError::from_io(&e, None))?;
-    let dir = scratch.path().join(crate::py::io::fs_path(name));
-    std::fs::create_dir_all(&dir).map_err(|e| SmError::from_io(&e, Some(&dir)))?;
-    let home = dir
-        .to_str()
-        .ok_or_else(|| SmError::value("parity: home is not UTF-8"))?;
-    if let Some(c) = call.arg(1, "content").filter(|c| !c.is_null()) {
-        let PyValue::Bytes(b) = crate::py::json::protocol_value(c)? else {
-            return Err(SmError::type_("parity: content must be bytes"));
-        };
-        let f = dir.join("config.toml");
-        std::fs::write(&f, b).map_err(|e| SmError::from_io(&e, Some(&f)))?;
-    }
-    let commented = call.opt_bool(2, "commented")?.unwrap_or(false);
-    let text = |r: Result<serde_json::Value, SmError>| {
-        r.unwrap_or_else(|e| serde_json::json!({"err": e.python_text()}))
-    };
-    let cfg = load_config(Some(home));
-    // The reference's `_big` takes `str()` of each int, which raises past 4,300 digits.
-    if let Ok(c) = &cfg {
-        c.str_digits_ok()?;
-    }
-    let toml = cfg
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|c| config_toml(c, commented))
-        .map(serde_json::Value::from);
-    Ok(serde_json::json!({"load": text(cfg.and_then(|c| to_wire(&c))), "toml": text(toml)}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,27 +1173,6 @@ mod tests {
         // a string for a list key is read as a one-item list
         assert_eq!(got("\"ab\""), Ok(vec!["ab".to_string()]));
         assert_eq!(got("{ \"/r\" = 1 }"), not_a_list("[]"));
-    }
-
-    #[test]
-    fn load_case_leaves_the_path_its_home_names_alone() {
-        // The bridge runs many py.config.load cases, and two runs at once must not share a folder:
-        // the home each case names is a name under a scratch folder of its own, never a cwd path.
-        let kept = std::path::Path::new("target/f4-load-case-sentinel");
-        std::fs::create_dir_all(kept).unwrap();
-        std::fs::write(kept.join("keep.txt"), "x").unwrap();
-        let call = Call {
-            args: vec![serde_json::json!("target/f4-load-case-sentinel")],
-            kwargs: serde_json::Map::new(),
-        };
-        let got = load_case(&call);
-        let survived = kept.join("keep.txt").exists();
-        std::fs::remove_dir_all("target/f4-load-case-sentinel").unwrap();
-        assert!(got.is_ok());
-        assert!(
-            survived,
-            "load_case removed the folder its home argument names"
-        );
     }
 
     #[test]

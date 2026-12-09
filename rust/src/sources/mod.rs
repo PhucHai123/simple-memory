@@ -9,9 +9,6 @@ use std::borrow::Cow;
 use std::io::BufRead;
 use std::os::unix::fs::MetadataExt;
 
-#[cfg(test)]
-use serde_json::Value;
-
 use crate::core::item::Item;
 use crate::error::{Base, SmError};
 use crate::py::path::PyPath;
@@ -234,43 +231,6 @@ pub(crate) fn get_attr<'a>(v: &'a PyValue, key: &str) -> Result<Option<&'a PyVal
     }
 }
 
-/// A Python value in structured parity encoding; a dict key that is not a str has no form.
-#[cfg(test)]
-pub(crate) fn protocol(v: &PyValue) -> Result<Value, SmError> {
-    use crate::parity::{bytes_value, date_value, datetime_value, float_value};
-    Ok(match v {
-        PyValue::None => Value::Null,
-        PyValue::Bool(b) => Value::Bool(*b),
-        PyValue::Int(s) => serde_json::from_str(s)
-            .map_err(|_| SmError::type_("parity: an int beyond the protocol"))?,
-        PyValue::Float(x) => float_value(*x),
-        PyValue::Str(s) => Value::from(s.clone()),
-        PyValue::Bytes(b) => bytes_value(b),
-        PyValue::Date(d) => date_value(d.isoformat()),
-        PyValue::DateTime(dt) => datetime_value(dt.isoformat('T')),
-        PyValue::Time(_) => return Err(SmError::type_("no protocol form for time")),
-        PyValue::List(x) | PyValue::Tuple(x) => {
-            Value::Array(x.iter().map(protocol).collect::<Result<_, _>>()?)
-        }
-        PyValue::Dict(d) => {
-            let mut m = serde_json::Map::new();
-            for (k, x) in d {
-                let PyValue::Str(k) = k else {
-                    return Err(SmError::type_(format!(
-                        "dict key {} is not a str; the protocol has no form for it",
-                        k.py_repr()
-                    )));
-                };
-                m.insert(k.clone(), protocol(x)?);
-            }
-            Value::Object(m)
-        }
-        PyValue::Set(_) | PyValue::Cycle(_) => {
-            return Err(SmError::type_("parity: no protocol form for this value"));
-        }
-    })
-}
-
 /// A temp root with no symlink in its path, so a test's resolved paths are its literal ones:
 /// on macOS `/tmp` links to `/private/tmp`; on Linux `/tmp` is a plain folder.
 #[cfg(test)]
@@ -321,10 +281,6 @@ mod tests {
         assert_eq!(
             iterate(&t).unwrap_err().python_text(),
             "TypeError: 'datetime.time' object is not iterable"
-        );
-        assert_eq!(
-            protocol(&t).unwrap_err().python_text(),
-            "TypeError: no protocol form for time"
         );
     }
 

@@ -30,10 +30,6 @@ use crate::py::io::{self, Out};
 /// The process entry: `argv` holds the program name first, as `std::env::args_os()` gives it.
 /// Returns the exit status, after the exit-time flush of stdout and stderr.
 pub fn main(argv: Vec<OsString>) -> i32 {
-    #[cfg(feature = "parity")]
-    if argv.get(1).is_some_and(|a| a == "__parity") {
-        return crate::parity::serve();
-    }
     let args: Vec<String> = argv.iter().skip(1).map(|a| io::decode_argv(a)).collect();
     let mut out = Out::new();
     let code = run(&args, &mut out);

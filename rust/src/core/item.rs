@@ -5,14 +5,10 @@ use chrono::{
     Timelike,
 };
 use regex::Regex;
-#[cfg(any(test, feature = "parity"))]
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::error::SmError;
-#[cfg(any(test, feature = "parity"))]
-use crate::parity::Call;
 use crate::py::str::{ci_literal, repr, strip, translate};
 use crate::py::tables;
 use crate::py::value::days_in_month;
@@ -499,27 +495,6 @@ pub struct Item {
     pub supersedes: Vec<String>,
 }
 
-#[cfg(test)]
-const FIELDS: [&str; 15] = [
-    "id",
-    "repo",
-    "kind",
-    "title",
-    "body",
-    "tag",
-    "refs",
-    "tags",
-    "source",
-    "evidence",
-    "as_of",
-    "status",
-    "superseded_by",
-    "content_hash",
-    "supersedes",
-];
-#[cfg(test)]
-const REQUIRED: usize = 6;
-
 impl Item {
     /// The fields as `Item(id, repo, kind, title, body, tag)` sets them before `__post_init__`;
     /// set other fields with struct update syntax, then call `post_init`.
@@ -558,117 +533,6 @@ impl Item {
     #[cfg(test)]
     pub fn new(id: &str, repo: &str, kind: &str, title: &str, body: &str, tag: &str) -> Item {
         Item::bare(id, repo, kind, title, body, tag).post_init()
-    }
-
-    /// `Item(*args, **kwargs)` from a parity call, with the TypeErrors Python's `__init__` raises.
-    #[cfg(test)]
-    pub fn from_call(call: &Call) -> Result<Item, SmError> {
-        let name = "Item.__init__()";
-        if call.args.len() > FIELDS.len() {
-            return Err(SmError::type_(format!(
-                "{name} takes from {} to {} positional arguments but {} were given",
-                REQUIRED + 1,
-                FIELDS.len() + 1,
-                call.args.len() + 1
-            )));
-        }
-        let mut vals: Vec<Option<&Value>> = vec![None; FIELDS.len()];
-        for (i, v) in call.args.iter().enumerate() {
-            vals[i] = Some(v);
-        }
-        for (k, v) in &call.kwargs {
-            let Some(i) = FIELDS.iter().position(|f| f == k) else {
-                return Err(SmError::type_(format!(
-                    "{name} got an unexpected keyword argument {}",
-                    repr(k)
-                )));
-            };
-            if vals[i].is_some() {
-                return Err(SmError::type_(format!(
-                    "{name} got multiple values for argument {}",
-                    repr(k)
-                )));
-            }
-            vals[i] = Some(v);
-        }
-        let missing: Vec<String> = (0..REQUIRED)
-            .filter(|&i| vals[i].is_none())
-            .map(|i| repr(FIELDS[i]))
-            .collect();
-        if !missing.is_empty() {
-            let list = match missing.len() {
-                1 => missing[0].clone(),
-                2 => format!("{} and {}", missing[0], missing[1]),
-                n => format!("{}, and {}", missing[..n - 1].join(", "), missing[n - 1]),
-            };
-            let noun = if missing.len() == 1 {
-                "argument"
-            } else {
-                "arguments"
-            };
-            return Err(SmError::type_(format!(
-                "{name} missing {} required positional {noun}: {list}",
-                missing.len()
-            )));
-        }
-        let text = |i: usize| -> Result<Option<String>, SmError> {
-            match vals[i] {
-                None => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
-                Some(Value::Null) if FIELDS[i] == "superseded_by" => Ok(None),
-                Some(v) => Err(SmError::type_(format!(
-                    "parity: Item.{} must be a str, got {v}",
-                    FIELDS[i]
-                ))),
-            }
-        };
-        let req = |i: usize| text(i).map(|v| v.expect("required fields are present"));
-        let mut it = Item::bare(&req(0)?, &req(1)?, &req(2)?, &req(3)?, &req(4)?, &req(5)?);
-        for (i, slot) in [
-            (6, &mut it.refs),
-            (7, &mut it.tags),
-            (8, &mut it.source),
-            (9, &mut it.evidence),
-            (10, &mut it.as_of),
-            (11, &mut it.status),
-            (13, &mut it.content_hash),
-        ] {
-            if let Some(v) = text(i)? {
-                *slot = v;
-            }
-        }
-        it.superseded_by = text(12)?;
-        if let Some(v) = vals[14] {
-            let Value::Array(a) = v else {
-                return Err(SmError::type_("parity: Item.supersedes must be a list"));
-            };
-            it.supersedes = a
-                .iter()
-                .map(|x| {
-                    x.as_str()
-                        .map(String::from)
-                        .ok_or_else(|| SmError::type_("parity: supersedes holds strs"))
-                })
-                .collect::<Result<_, _>>()?;
-        }
-        Ok(it.post_init())
-    }
-}
-
-#[cfg(any(test, feature = "parity"))]
-pub fn parity(f: &str, call: &Call) -> Option<crate::parity::Reply> {
-    match f {
-        "core.item.validate_as_of" => {
-            let val = call.args.first().and_then(|v| v.as_str());
-            let assume_utc = call.args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-            let allow_prefix = call.args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
-            Some(validate_as_of(val, assume_utc, allow_prefix).map(Value::String))
-        }
-        "core.item.epoch_to_as_of" => {
-            let ts = call.args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            Some(epoch_to_as_of(ts).map(Value::String))
-        }
-        _ => None,
     }
 }
 
@@ -1064,51 +928,5 @@ mod tests {
             clock::now_epoch().floor() as i64
         ));
         assert!(it.as_of.ends_with(&expected_off));
-        let call = Call {
-            args: vec![],
-            kwargs: serde_json::from_str(
-                r#"{"id": "m_1", "repo": "anvil", "kind": "fact", "title": "T", "body": "B"}"#,
-            )
-            .unwrap(),
-        };
-        let e = Item::from_call(&call).unwrap_err();
-        assert_eq!(
-            e.python_text(),
-            "TypeError: Item.__init__() missing 1 required positional argument: 'tag'"
-        );
-
-        // Python 3.15.1 texts for the other __init__ failures.
-        let kw = |extra: &str| -> serde_json::Map<String, Value> {
-            serde_json::from_str(&format!(
-                r#"{{"id": "m_1", "repo": "r", "kind": "fact", "title": "T", "body": "B", "tag": "t", "as_of": "x"{extra}}}"#
-            ))
-            .unwrap()
-        };
-        let err = |args: Vec<Value>, kwargs| {
-            Item::from_call(&Call { args, kwargs })
-                .unwrap_err()
-                .python_text()
-        };
-        assert_eq!(
-            err(vec![Value::from("m_1")], kw("")),
-            "TypeError: Item.__init__() got multiple values for argument 'id'"
-        );
-        assert_eq!(
-            err(vec![], kw(r#", "bogus": "x""#)),
-            "TypeError: Item.__init__() got an unexpected keyword argument 'bogus'"
-        );
-        let sixteen: Vec<Value> = "abcdefghijklmnop"
-            .chars()
-            .map(|c| Value::from(c.to_string()))
-            .collect();
-        assert_eq!(
-            err(sixteen, serde_json::Map::new()),
-            "TypeError: Item.__init__() takes from 7 to 16 positional arguments but 17 were given"
-        );
-        let only_id = serde_json::from_str(r#"{"id": "m"}"#).unwrap();
-        assert_eq!(
-            err(vec![], only_id),
-            "TypeError: Item.__init__() missing 5 required positional arguments: 'repo', 'kind', 'title', 'body', and 'tag'"
-        );
     }
 }

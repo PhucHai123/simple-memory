@@ -675,62 +675,6 @@ pub fn surrogate_char(n: u32) -> char {
     }
 }
 
-// ---------------------------------------------------------------- parity
-
-/// A parity argument as the Python value the Python parity reference decodes:
-/// `{"__float": ...}`, `{"__int": text}`, `{"__bytes": hex}`, `{"__tuple": [...]}`,
-/// `{"__set": [...]}`, `{"__dict": [[k, v], ...]}` (any key type); other objects are str-keyed dicts.
-#[cfg(test)]
-pub fn protocol_value(v: &serde_json::Value) -> Result<PyValue, SmError> {
-    use serde_json::Value as J;
-    let bad = || SmError::type_(format!("parity: no Python value for {v}"));
-    Ok(match v {
-        J::Array(a) => PyValue::List(a.iter().map(protocol_value).collect::<Result<_, _>>()?),
-        J::Object(m) if m.len() == 1 => {
-            let (k, inner) = m.iter().next().expect("one entry");
-            let list = || inner.as_array().ok_or_else(bad);
-            match k.as_str() {
-                "__float" => PyValue::Float(crate::parity::value_float(v).ok_or_else(bad)?),
-                "__int" => PyValue::Int(inner.as_str().ok_or_else(bad)?.to_string()),
-                "__bytes" => {
-                    let h = inner.as_str().ok_or_else(bad)?;
-                    let b = (0..h.len() / 2)
-                        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| bad()))
-                        .collect::<Result<_, _>>()?;
-                    PyValue::Bytes(b)
-                }
-                "__tuple" => PyValue::Tuple(
-                    list()?
-                        .iter()
-                        .map(protocol_value)
-                        .collect::<Result<_, _>>()?,
-                ),
-                "__set" => PyValue::Set(
-                    list()?
-                        .iter()
-                        .map(protocol_value)
-                        .collect::<Result<_, _>>()?,
-                ),
-                "__dict" => {
-                    let mut pairs = Vec::new();
-                    for p in list()? {
-                        let kv = p.as_array().filter(|kv| kv.len() == 2).ok_or_else(bad)?;
-                        pairs.push((protocol_value(&kv[0])?, protocol_value(&kv[1])?));
-                    }
-                    PyValue::Dict(pairs)
-                }
-                _ => PyValue::Dict(vec![(PyValue::Str(k.clone()), protocol_value(inner)?)]),
-            }
-        }
-        J::Object(m) => PyValue::Dict(
-            m.iter()
-                .map(|(k, x)| Ok((PyValue::Str(k.clone()), protocol_value(x)?)))
-                .collect::<Result<_, SmError>>()?,
-        ),
-        other => from_json(other),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

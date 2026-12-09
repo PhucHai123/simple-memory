@@ -563,7 +563,6 @@ fn sessions_with_traffic_var(env: &Env, inherited: Option<&str>) {
     cmd.args(["import", "sessions"])
         .env("HOME", &env.tmp)
         .env("SIMPLE_MEMORY_HOME", &env.home)
-        .env_remove("SM_PARITY_NOW")
         .env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
     if let Some(v) = inherited {
         cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", v);

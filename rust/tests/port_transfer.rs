@@ -85,9 +85,6 @@ fn sm_in(home: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .current_dir(cwd)
         .env("HOME", home.parent().unwrap())
         .env("SIMPLE_MEMORY_HOME", home)
-        .env_remove("SM_PARITY_NOW")
-        .env_remove("SM_PARITY_SEED")
-        .env_remove("SM_PARITY_TRACE")
         .output()
         .unwrap();
     (

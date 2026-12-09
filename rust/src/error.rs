@@ -282,8 +282,8 @@ impl SmError {
         &self.class
     }
 
-    /// `f"{type(exc).__name__}: {exc}"`, the form the parity protocol carries.
-    #[cfg(any(test, feature = "parity"))]
+    /// `f"{type(exc).__name__}: {exc}"`.
+    #[cfg(test)]
     pub fn python_text(&self) -> String {
         format!("{}: {}", self.class, self.msg)
     }

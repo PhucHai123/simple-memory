@@ -334,11 +334,10 @@ cd rust
 cargo fmt --check
 cargo build --release --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo clippy --all-targets --locked --features parity -- -D warnings
 mkdir -p /tmp/sm-test/.simple-memory
 env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
   HOME=/tmp/sm-test SIMPLE_MEMORY_HOME=/tmp/sm-test/.simple-memory \
-  cargo test --locked --features parity --no-fail-fast
+  cargo test --locked --no-fail-fast
 cd ..
 TMPDIR=/tmp bash scripts/dead_code_scan.sh rust
 TMPDIR=/tmp bash scripts/smoke.sh rust/target/release/sm
