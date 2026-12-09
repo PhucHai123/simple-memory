@@ -10,6 +10,9 @@
 - Word matching next to Unicode combining marks follows Rust's standard rules: a word character is a letter or digit by `char::is_alphanumeric`, or `_`. Case folding is unchanged.
 - Parse errors from JSON input read differently. A hook payload of `not json` gave `sm hook: Expecting value: line 1 column 1 (char 0)` and now gives `sm hook: expected ident at line 1 column 2`.
 - Number options such as `--limit` and `--days` take ASCII digits only. `--limit 1_0` and `--limit ١` (an Arabic-Indic digit) were read as 10 and 1, and are now refused with exit 2.
+- A config.toml syntax error that `sm config` prints reads differently and can name another column. For example, a key set twice gave `line 2, column 6: Cannot overwrite a value` and now gives `line 2, column 1: duplicate key`.
+- `sm mcp` whose client closed its end exits 1 with one `error: [Errno 32] Broken pipe` line. It exited 120 and added Python's `Exception ignored while flushing sys.stdout` lines.
+- Every command exits 1 with one `error: ...` line on stderr when its output cannot be written: a reader that closed early, a full disk, or a stdout open for reading only. It exited 120 with Python's `Exception ignored while flushing sys.stdout` lines.
 
 ### Fixed
 
