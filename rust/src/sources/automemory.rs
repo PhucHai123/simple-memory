@@ -5,16 +5,17 @@
 
 use std::sync::LazyLock;
 
+use indexmap::IndexMap;
+use regex::Regex;
+use saphyr::{ScalarOwned, YamlOwned};
+
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
 use crate::core::refs::item_refs;
 use crate::core::tags::VALID_TAGS;
 use crate::error::{Base, SmError};
-use crate::py::json::loads;
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{PyRegex, lower, split, splitlines, strip};
-use crate::py::value::PyValue;
-use crate::py::yaml::safe_load;
-use crate::sources::{TextLines, dict_get, mtime, sorted_paths};
+use crate::py::path::PyPath;
+use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str};
+use crate::sources::{TextLines, mtime, sorted_paths};
 
 pub const SOURCE_PREFIX: &str = "automemory:";
 const FALLBACK_KEYS: [&str; 7] = [
@@ -26,8 +27,8 @@ const FALLBACK_KEYS: [&str; 7] = [
     "as_of",
     "modified",
 ];
-static FALLBACK_RE: LazyLock<PyRegex> = LazyLock::new(|| {
-    PyRegex::new(&format!(r"^\s*({}):\s*(.*?)\s*$", FALLBACK_KEYS.join("|")))
+static FALLBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^\s*({}):\s*(.*?)\s*$", FALLBACK_KEYS.join("|")))
         .expect("fallback pattern")
 });
 const CWD_SCAN_LINES: usize = 200;
@@ -72,13 +73,44 @@ pub fn discover(root: &PyPath) -> Result<Vec<PyPath>, SmError> {
     Ok(sorted_paths(found))
 }
 
+fn split_lines(text: &str, keepends: bool) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let end = if keepends { i + 1 } else { i };
+            lines.push(&text[start..end]);
+            i += 1;
+            start = i;
+        } else if bytes[i] == b'\r' {
+            let step = if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            let end = if keepends { i + step } else { i };
+            lines.push(&text[start..end]);
+            i += step;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
 fn split_frontmatter(text: &str) -> (Option<String>, String) {
-    let lines = splitlines(text, true);
-    if lines.is_empty() || strip(lines[0]) != "---" {
+    let lines = split_lines(text, true);
+    if lines.is_empty() || lines[0].trim() != "---" {
         return (None, text.to_string());
     }
     for i in 1..lines.len() {
-        if strip(lines[i]) == "---" {
+        if lines[i].trim() == "---" {
             return (Some(lines[1..i].concat()), lines[i + 1..].concat());
         }
     }
@@ -86,7 +118,7 @@ fn split_frontmatter(text: &str) -> (Option<String>, String) {
 }
 
 fn unquote(value: &str) -> String {
-    let v = strip(value);
+    let v = value.trim();
     let chars: Vec<char> = v.chars().collect();
     if chars.len() >= 2
         && chars[0] == chars[chars.len() - 1]
@@ -97,65 +129,53 @@ fn unquote(value: &str) -> String {
     v.to_string()
 }
 
-type Fields = Vec<(PyValue, PyValue)>;
+type Fields = IndexMap<String, YamlOwned>;
 
-/// `dict[key] = value` with Python's key equality: an equal key keeps its place.
-fn set_key(d: &mut Fields, k: PyValue, v: PyValue) {
-    match d.iter_mut().find(|(dk, _)| dk.key_eq(&k)) {
-        Some(slot) => slot.1 = v,
-        None => d.push((k, v)),
-    }
-}
-
-/// Frontmatter keys, `metadata:` keys winning; on any error of the YAML loader (a YAML error,
-/// an impossible date, a value nested too deep), the known keys read line by line.
-fn fields(front: &str) -> Result<(Fields, bool), SmError> {
-    let data = match safe_load(front) {
+/// Frontmatter keys, `metadata:` keys winning; on any error of the YAML loader, the known keys
+/// read line by line.
+fn fields(front: &str) -> (Fields, bool) {
+    let data = match load_yaml_single(front) {
         Ok(v) => v,
         Err(_) => {
             let mut found = Fields::new();
-            for line in splitlines(front, false) {
-                if let Some(m) = FALLBACK_RE.search(line) {
+            for line in split_lines(front, false) {
+                if let Some(caps) = FALLBACK_RE.captures(line) {
                     // the last line wins, so a nested metadata key beats a top-level one
-                    let key = m.group(1).expect("group 1 always takes part").to_string();
-                    set_key(
-                        &mut found,
-                        PyValue::Str(key),
-                        PyValue::Str(unquote(m.group(2).unwrap_or(""))),
+                    let key = caps.get(1).expect("group 1 always takes part").as_str();
+                    let val = caps.get(2).map_or("", |m| m.as_str());
+                    found.insert(
+                        key.to_string(),
+                        YamlOwned::Value(ScalarOwned::String(unquote(val))),
                     );
                 }
             }
-            return Ok((found, true));
+            return (found, true);
         }
     };
-    let PyValue::Dict(data) = data else {
-        return Ok((Fields::new(), false));
+    let YamlOwned::Mapping(mut data) = data else {
+        return (Fields::new(), false);
     };
-    let meta = dict_get(&data, "metadata").cloned();
-    let metadata = PyValue::Str("metadata".into());
-    let mut merged: Fields = data
-        .into_iter()
-        .filter(|(k, _)| !k.key_eq(&metadata))
-        .collect();
-    if let Some(PyValue::Dict(meta)) = meta {
+    let meta = data.remove(&YamlOwned::Value(ScalarOwned::String("metadata".into())));
+    let mut merged = Fields::new();
+    for (k, v) in data {
+        merged.insert(yaml_to_str(&k), v);
+    }
+    if let Some(YamlOwned::Mapping(meta)) = meta {
         for (k, v) in meta {
-            set_key(&mut merged, k, v);
+            merged.insert(yaml_to_str(&k), v);
         }
     }
-    Ok((merged, false))
+    (merged, false)
 }
 
-/// A date, datetime or non-blank str as a local ISO timestamp; None when it is not
-/// one (a ValueError), while other errors (OverflowError) still raise.
-fn as_of_of(value: Option<&PyValue>) -> Result<Option<String>, SmError> {
+/// A non-blank YAML string (YAML 1.2 keeps dates and datetimes as strings) as a local ISO
+/// timestamp; None when it is not one (a ValueError), while other errors (OverflowError) raise.
+fn as_of_of(value: Option<&YamlOwned>) -> Result<Option<String>, SmError> {
     let text = match value {
-        Some(v @ (PyValue::Date(_) | PyValue::DateTime(_))) => {
-            v.isoformat().expect("a date has an isoformat")
-        }
-        Some(PyValue::Str(s)) if !strip(s).is_empty() => s.clone(),
+        Some(YamlOwned::Value(ScalarOwned::String(s))) if !s.trim().is_empty() => s.as_str(),
         _ => return Ok(None),
     };
-    match validate_as_of(Some(&text), false, false) {
+    match validate_as_of(Some(text), false, false) {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.is(Base::Value) => Ok(None),
         Err(e) => Err(e),
@@ -163,28 +183,33 @@ fn as_of_of(value: Option<&PyValue>) -> Result<Option<String>, SmError> {
 }
 
 /// `str(value)` with runs of whitespace as one space; None is "".
-fn text_of(value: Option<&PyValue>) -> Result<String, SmError> {
-    Ok(match value {
-        None | Some(PyValue::None) => String::new(),
-        Some(v) => split(&v.try_py_str()?).join(" "),
-    })
+fn text_of(value: Option<&YamlOwned>) -> String {
+    match value {
+        None | Some(YamlOwned::Value(ScalarOwned::Null)) | Some(YamlOwned::BadValue) => {
+            String::new()
+        }
+        Some(v) => yaml_to_str(v)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 /// `parse_memory_file(path)`: raises on a file that is not UTF-8, a field that cannot convert, or
 /// a note with no name, description or body (its item would hold only the file name).
 pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
-    let text = path.read_text(Errors::Strict)?;
+    let text = read_utf8_strict(&path.to_os())?;
     let (front, body) = split_frontmatter(&text);
     let (fields, yaml_error) = match &front {
-        Some(f) => fields(f)?,
+        Some(f) => fields(f),
         None => (Fields::new(), false),
     };
-    let get = |k: &str| dict_get(&fields, k);
-    let name = text_of(get("name"))?;
-    let description = text_of(get("description"))?;
+    let get = |k: &str| fields.get(k);
+    let name = text_of(get("name"));
+    let description = text_of(get("description"));
     if [&name, &description, &body]
         .iter()
-        .all(|t| strip(t).is_empty())
+        .all(|t| t.trim().is_empty())
     {
         return Err(SmError::value(
             "the note has no name, no description and no text after its front matter",
@@ -198,7 +223,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         t if t.is_empty() => name.clone(),
         t => t,
     };
-    let raw_tag = lower(&text_of(get("tag"))?);
+    let raw_tag = text_of(get("tag")).to_lowercase();
     let as_of = match as_of_of(get("modified"))? {
         Some(v) => v,
         None => match as_of_of(get("as_of"))? {
@@ -207,7 +232,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         },
     };
     check_stored_as_of(&as_of)?;
-    let type_ = match lower(&text_of(get("type"))?) {
+    let type_ = match text_of(get("type")).to_lowercase() {
         t if t.is_empty() => "unknown".to_string(),
         t => t,
     };
@@ -215,7 +240,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         path: path.clone(),
         project_dir: path.parent().parent().name().to_string(),
         name,
-        body: match strip(&body) {
+        body: match body.trim() {
             "" => title.clone(),
             b => b.to_string(),
         },
@@ -226,7 +251,7 @@ pub fn parse_memory_file(path: &PyPath) -> Result<MemoryFile, SmError> {
         } else {
             "assumed".into()
         },
-        evidence: text_of(get("evidence"))?,
+        evidence: text_of(get("evidence")),
         as_of,
         yaml_error,
     })
@@ -279,16 +304,13 @@ pub fn transcript_cwd(project: &PyPath) -> Result<Option<String>, SmError> {
                 break;
             }
             n += 1;
-            let row = match loads(&line) {
-                Ok(r) => r,
-                Err(e) if e.python_name() == "JSONDecodeError" => continue,
-                Err(e) => return Err(e),
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
             };
-            if let PyValue::Dict(row) = &row
-                && let Some(PyValue::Str(cwd)) = dict_get(row, "cwd")
-                && !strip(cwd).is_empty()
+            if let Some(cwd) = row.get("cwd").and_then(serde_json::Value::as_str)
+                && !cwd.trim().is_empty()
             {
-                return Ok(Some(strip(cwd).to_string()));
+                return Ok(Some(cwd.trim().to_string()));
             }
         }
     }
@@ -319,27 +341,6 @@ mod tests {
 
     const FULL: &str = "---\nname: alpha-rule\ndescription: \"Alpha rule: keep B short\"\nmetadata:\n  type: feedback\n  tag: client-stated\n  \
         evidence: \"owner in chat, 2026-10-01\"\n  as_of: 2026-10-01T08:00+00:00\n  modified: 2026-10-02T01:30:00.250Z\n---\n\nKeep B short.\n";
-
-    #[test]
-    fn a_field_int_past_4300_digits_raises_on_str() {
-        // Python 3.15.1 (probe 2026-11-05): _text(str(value)) of 0x f*3572 raises, f*3571 is 4300 digits
-        let d = tmp();
-        let big = parse_memory_file(&write(
-            d.path(),
-            "p/memory/a.md",
-            &format!("---\nname: 0x{}\n---\nbody\n", "f".repeat(3572)),
-        ));
-        assert_eq!(
-            big.unwrap_err().python_text(),
-            "ValueError: Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"
-        );
-        let ok = parse_memory_file(&write(
-            d.path(),
-            "p/memory/b.md",
-            &format!("---\nname: 0x{}\n---\nbody\n", "f".repeat(3571)),
-        ));
-        assert_eq!(ok.unwrap().name.len(), 4300);
-    }
 
     // Ports of the Python auto-memory parse tests, one test each.
     #[test]
@@ -647,16 +648,21 @@ mod tests {
             ),
             ("a b c", "7", "assumed", "a b c")
         );
-        // a datetime ValueError of the loader takes the line-by-line fallback
-        let mf = parse_memory_file(&write(
+        // YAML 1.2 reads an invalid date as a string and validate_as_of falls back to mtime.
+        let m_path = write(
             d.path(),
             "p/memory/m.md",
             "---\nmodified: 2026-13-01\n---\nM\n",
-        ))
-        .unwrap();
+        );
+        set_mtime(&m_path, 1_767_225_600);
+        let mf = parse_memory_file(&m_path).unwrap();
         assert_eq!(
             (mf.yaml_error, mf.name.as_str(), mf.body.as_str()),
-            (true, "m", "M")
+            (false, "m", "M")
+        );
+        assert_eq!(
+            mf.as_of,
+            crate::core::item::epoch_to_as_of(1_767_225_600.0).unwrap()
         );
         let e = parse_memory_file(&write(
             d.path(),

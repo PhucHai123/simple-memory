@@ -1,19 +1,41 @@
 //! The `doctor` command.
 
-use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
-use crate::py::value::PyValue;
-use crate::service::doctor::{repo_folder_roots, run_doctor};
-use crate::sources::{dict_get, get_attr, truthy};
+use clap::ArgMatches;
+use serde_json::Value;
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
+use crate::cli::CliOut;
+use crate::cli::args::bool_arg;
+use crate::error::SmError;
+use crate::service::doctor::{repo_folder_roots, run_doctor};
+
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+fn json_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        other => other.to_string(),
+    }
+}
+
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let (backfill, dry_run, imports) = (
-        ns.get_bool("backfill_refs"),
-        ns.get_bool("dry_run"),
-        ns.get_bool("imports"),
+        bool_arg(m, "backfill_refs"),
+        bool_arg(m, "dry_run"),
+        bool_arg(m, "imports"),
     );
-    let doc = run_doctor(ns.get_bool("rebuild_fts"), backfill, dry_run, imports, None)?;
+    let doc = run_doctor(bool_arg(m, "rebuild_fts"), backfill, dry_run, imports, None)?;
     for line in crate::config::unknown_keys(None)? {
         out.eprint(&line)?;
     }
@@ -84,35 +106,39 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
                 }
             }
         }
-        let shown = match row.as_ref().filter(|r| truthy(r)) {
-            Some(r) => crate::py::json::dumps(r, &crate::py::json::Opts::unicode())?,
+        let row_json = match row.as_ref() {
+            Some(r) => Some(super::py_to_json(r)?).filter(json_truthy),
+            None => None,
+        };
+        let shown = match &row_json {
+            Some(r) => super::json_compact_spaced(r),
             None => "none".into(),
         };
         out.print(&format!("last_catchup: {shown}"))?;
-        // `(row or {}).get("parts", {}).items()`, then `part.get("error")` on each part
-        let empty = PyValue::Dict(Vec::new());
-        let r = row.as_ref().filter(|r| truthy(r)).unwrap_or(&empty);
-        let parts = get_attr(r, "parts")?.unwrap_or(&empty);
-        let PyValue::Dict(items) = parts else {
-            return Err(SmError::from_python(
-                "AttributeError",
-                format!(
-                    "'{}' object has no attribute 'items'",
-                    crate::py::value::type_name(parts)
-                ),
-            ));
-        };
-        for (name, part) in items {
-            if let Some(e) = get_attr(part, "error")?.filter(|e| truthy(e)) {
-                let err = match part {
-                    PyValue::Dict(d) => dict_get(d, "error").unwrap_or(e),
-                    _ => e,
+        if let Some(Value::Object(map)) = &row_json
+            && let Some(parts) = map.get("parts")
+        {
+            let Value::Object(items) = parts else {
+                let kind = match parts {
+                    Value::Null => "NoneType",
+                    Value::Bool(_) => "bool",
+                    Value::Number(n) if n.is_i64() || n.is_u64() => "int",
+                    Value::Number(_) => "float",
+                    Value::String(_) => "str",
+                    Value::Array(_) => "list",
+                    Value::Object(_) => "dict",
                 };
-                out.print(&format!(
-                    "catchup_error: {}: {}",
-                    name.py_str(),
-                    err.py_str()
-                ))?;
+                return Err(SmError::from_python(
+                    "AttributeError",
+                    format!("'{kind}' object has no attribute 'items'"),
+                ));
+            };
+            for (name, part) in items {
+                if let Value::Object(p) = part
+                    && let Some(e) = p.get("error").filter(|e| json_truthy(e))
+                {
+                    out.print(&format!("catchup_error: {name}: {}", json_text(e)))?;
+                }
             }
         }
     }

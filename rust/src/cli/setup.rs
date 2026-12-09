@@ -1,63 +1,66 @@
 //! The `init`, `config` and `hooks print` commands.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::str_arg;
 use crate::config::{config_toml, get_home, load_config, unknown_keys};
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
-use crate::py::json::{Opts, dumps};
 use crate::service::setup::{HOOK_TARGETS, hook_binary, hook_snippet, run_init};
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    match ns.get_str("command") {
-        "init" => {
-            for line in run_init(None)? {
-                out.print(&line)?;
-            }
-            out.print("next: sm hooks print claude-code (or agy), then merge it into the hook file it names")?;
-            match load_config(None) {
-                Ok(_) => out.print(&format!(
-                    "next: if you have task logs or handoffs, set [upkeep] tasklog_roots and handoff_dirs in {}, then run sm import catch-up",
-                    get_home(None)?.join("config.toml")
-                ))?,
-                Err(e) => out.eprint(&format!("warning: {}", super::one_line(&e.msg)))?,
-            }
-        }
-        "config" => {
-            let cfg = load_config(None)?;
-            for line in unknown_keys(None)? {
-                out.eprint(&line)?;
-            }
-            out.write(&config_toml(&cfg, false)?)?
-        }
-        _ => {
-            let harness = ns.get_str("harness");
-            let (binary, note) = hook_binary()?;
-            if let Some(note) = note {
-                out.eprint(&note)?;
-            }
-            out.print(&dumps(
-                &hook_snippet(harness, &binary)?,
-                &Opts::default().with_indent(2),
-            )?)?;
-            let target = HOOK_TARGETS
-                .iter()
-                .find(|(k, _)| *k == harness)
-                .map(|(_, t)| *t);
-            let Some(target) = target else {
-                return Err(SmError::key(harness));
-            };
-            out.eprint(&format!("merge into {target}"))?;
-        }
+pub fn run_init_cmd(out: &mut CliOut) -> Result<i32, SmError> {
+    for line in run_init(None)? {
+        out.print(&line)?;
     }
+    out.print(
+        "next: sm hooks print claude-code (or agy), then merge it into the hook file it names",
+    )?;
+    match load_config(None) {
+        Ok(_) => out.print(&format!(
+            "next: if you have task logs or handoffs, set [upkeep] tasklog_roots and handoff_dirs in {}, then run sm import catch-up",
+            get_home(None)?.join("config.toml")
+        ))?,
+        Err(e) => out.eprint(&format!("warning: {}", super::one_line(&e.msg)))?,
+    }
+    Ok(0)
+}
+
+pub fn run_config_cmd(out: &mut CliOut) -> Result<i32, SmError> {
+    let cfg = load_config(None)?;
+    for line in unknown_keys(None)? {
+        out.eprint(&line)?;
+    }
+    out.write(&config_toml(&cfg, false)?)?;
+    Ok(0)
+}
+
+pub fn run_hooks_print_cmd(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let harness = str_arg(m, "harness");
+    let (binary, note) = hook_binary()?;
+    if let Some(note) = note {
+        out.eprint(&note)?;
+    }
+    let snippet = super::py_to_json(&hook_snippet(harness, &binary)?)?;
+    let rendered =
+        serde_json::to_string_pretty(&snippet).map_err(|e| SmError::value(e.to_string()))?;
+    out.print(&rendered)?;
+    let target = HOOK_TARGETS
+        .iter()
+        .find(|(k, _)| *k == harness)
+        .map(|(_, t)| *t);
+    let Some(target) = target else {
+        return Err(SmError::key(harness));
+    };
+    out.eprint(&format!("merge into {target}"))?;
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::py::io::Out;
+    use crate::cli::CliOut;
 
     fn run(argv: &[&str]) -> (i32, String, String) {
-        let mut out = Out::capture();
+        let mut out = CliOut::capture();
         let code = crate::cli::run(
             &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &mut out,
@@ -104,9 +107,12 @@ mod tests {
         );
         let (code, _, stderr) = run(&["hooks", "print", "vim"]);
         assert_eq!(code, 2);
-        assert_eq!(
-            stderr.lines().last().unwrap(),
-            "sm hooks print: error: argument {claude-code,agy,mcp}: invalid choice: 'vim' (choose from 'claude-code', 'agy', 'mcp')"
+        assert!(
+            stderr.contains("invalid value 'vim'")
+                && stderr.contains("claude-code")
+                && stderr.contains("agy")
+                && stderr.contains("mcp"),
+            "{stderr}"
         );
     }
 }

@@ -1,84 +1,354 @@
 use std::borrow::Cow;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use saphyr::{MappingOwned, Scalar, ScalarOwned, ScalarStyle, Tag, YamlLoader, YamlOwned};
+use saphyr_parser::{BufferedInput, Parser};
 
 use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, validate_as_of};
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
 use crate::error::{Base, SmError};
-use crate::py::path::{Errors, PyPath};
-use crate::py::str::{lower, split, strip};
-use crate::py::value::PyValue;
-use crate::py::yaml::safe_load;
-use crate::sources::{
-    Scan, dict_get as get, file_error, iterate, mtime, parse_each, sorted_paths, truthy,
-};
+use crate::py::path::PyPath;
+use crate::sources::{Scan, file_error, parse_each, sorted_paths};
 
-/// `str(data.get(key) or fallback)`.
-fn get_str_or(data: &[(PyValue, PyValue)], key: &str, fallback: &str) -> Result<String, SmError> {
-    match get(data, key) {
-        Some(v) if truthy(v) => v.try_py_str(),
-        _ => Ok(fallback.to_string()),
+/// Read a file as strict UTF-8, preserving OS error classes and `UnicodeDecodeError`.
+pub(crate) fn read_utf8_strict(path: &Path) -> Result<String, SmError> {
+    let bytes = std::fs::read(path).map_err(|e| SmError::from_io(&e, Some(path)))?;
+    String::from_utf8(bytes).map_err(|e| {
+        let pos = e.utf8_error().valid_up_to();
+        let b = e.as_bytes()[pos];
+        SmError::new(
+            Base::Value,
+            "UnicodeDecodeError",
+            format!(
+                "'utf-8' codec can't decode byte 0x{b:02x} in position {pos}: invalid start byte"
+            ),
+        )
+    })
+}
+
+/// Plain scalar matching `[+-]?[0-9]+[eE][+-]?[0-9]+` (no decimal point): YAML 1.1 kept these
+/// as strings, preventing short hex git SHAs like `408002e1` or `6e421836` from becoming floats or `inf`.
+fn is_dotless_exponent(s: &str) -> bool {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some((mant, exp)) = body.split_once(['e', 'E']) else {
+        return false;
+    };
+    let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+    !mant.is_empty()
+        && !exp.is_empty()
+        && mant.bytes().all(|b| b.is_ascii_digit())
+        && exp.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Plain scalar with a leading zero and a non-octal digit (e.g. `08047812`): YAML 1.1 kept these
+/// as strings, preserving leading zeros on all-digit git SHAs.
+fn is_leading_zero_non_octal(s: &str) -> bool {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    body.len() > 1
+        && body.starts_with('0')
+        && body.bytes().all(|b| b.is_ascii_digit())
+        && body.bytes().any(|b| b == b'8' || b == b'9')
+}
+
+fn resolve_yaml_node(node: YamlOwned) -> YamlOwned {
+    match node {
+        YamlOwned::Representation(raw, style, tag) => {
+            if tag.is_none()
+                && style == ScalarStyle::Plain
+                && (is_dotless_exponent(&raw) || is_leading_zero_non_octal(&raw))
+            {
+                return YamlOwned::Value(ScalarOwned::String(raw));
+            }
+            let tag_cow: Option<Cow<'_, Tag>> = tag.as_ref().map(Cow::Borrowed);
+            match Scalar::parse_from_cow_and_metadata(Cow::Borrowed(&raw), style, tag_cow.as_ref())
+            {
+                Some(scalar) => {
+                    let val = YamlOwned::Value(scalar.into_owned());
+                    match tag {
+                        Some(t) if !t.is_yaml_core_schema() => YamlOwned::Tagged(t, Box::new(val)),
+                        _ => val,
+                    }
+                }
+                None => YamlOwned::BadValue,
+            }
+        }
+        YamlOwned::Sequence(xs) => {
+            YamlOwned::Sequence(xs.into_iter().map(resolve_yaml_node).collect())
+        }
+        YamlOwned::Mapping(m) => YamlOwned::Mapping(
+            m.into_iter()
+                .map(|(k, v)| (resolve_yaml_node(k), resolve_yaml_node(v)))
+                .collect(),
+        ),
+        YamlOwned::Tagged(t, inner) => YamlOwned::Tagged(t, Box::new(resolve_yaml_node(*inner))),
+        other => other,
     }
 }
 
-/// A YAML scalar: a str, number, bool, date or null.
-fn is_scalar(v: &PyValue) -> bool {
-    matches!(
-        v,
-        PyValue::None
-            | PyValue::Bool(_)
-            | PyValue::Int(_)
-            | PyValue::Float(_)
-            | PyValue::Str(_)
-            | PyValue::Date(_)
-            | PyValue::DateTime(_)
-    )
+/// Load a single YAML 1.2 document; an empty document returns `ScalarOwned::Null`.
+/// Keeps dotless-exponent and leading-zero non-octal plain scalars as strings so unquoted git SHAs
+/// stay byte-identical to YAML 1.1 imports.
+pub(crate) fn load_yaml_single(text: &str) -> Result<YamlOwned, String> {
+    let mut parser = Parser::new(BufferedInput::new(text.chars()));
+    let mut loader: YamlLoader<'_, YamlOwned> = YamlLoader::default();
+    loader.early_parse(false);
+    loader.allow_duplicate_keys(true);
+    parser.load(&mut loader, true).map_err(|e| e.to_string())?;
+    if let Some(e) = loader.error() {
+        return Err(e.to_string());
+    }
+    let mut docs = loader.into_documents();
+    if docs.len() > 1 {
+        return Err("expected a single document in the stream".into());
+    }
+    Ok(match docs.pop() {
+        Some(YamlOwned::BadValue) | None => YamlOwned::Value(ScalarOwned::Null),
+        Some(doc) => resolve_yaml_node(doc),
+    })
 }
 
-fn format_section(heading: &str, value: Option<&PyValue>) -> Result<String, SmError> {
-    let Some(value) = value.filter(|v| truthy(v)) else {
-        return Ok(String::new());
+/// Python-compatible float formatting so YAML numeric scalars produce byte-identical bodies.
+fn format_yaml_float(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x == f64::INFINITY {
+        return "inf".into();
+    }
+    if x == f64::NEG_INFINITY {
+        return "-inf".into();
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
+    }
+    let s = x.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn quote_py_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    let use_double = s.contains('\'') && !s.contains('"');
+    let q = if use_double { '"' } else { '\'' };
+    out.push(q);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == q => {
+                out.push('\\');
+                out.push(q);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
+}
+
+fn yaml_repr(v: &YamlOwned) -> String {
+    match v {
+        YamlOwned::Value(ScalarOwned::String(s)) => quote_py_str(s),
+        YamlOwned::Tagged(_, inner) => yaml_repr(inner),
+        other => yaml_to_str(other),
+    }
+}
+
+/// Render a YAML node as text (matching Python `str(v)` so imported bodies stay byte-identical).
+pub(crate) fn yaml_to_str(v: &YamlOwned) -> String {
+    match v {
+        YamlOwned::Value(ScalarOwned::Null) | YamlOwned::BadValue | YamlOwned::Alias(_) => {
+            "None".into()
+        }
+        YamlOwned::Value(ScalarOwned::Boolean(true)) => "True".into(),
+        YamlOwned::Value(ScalarOwned::Boolean(false)) => "False".into(),
+        YamlOwned::Value(ScalarOwned::Integer(i)) => i.to_string(),
+        YamlOwned::Value(ScalarOwned::FloatingPoint(f)) => format_yaml_float(f.into_inner()),
+        YamlOwned::Value(ScalarOwned::String(s)) => s.clone(),
+        YamlOwned::Representation(s, _, _) => s.clone(),
+        YamlOwned::Tagged(_, inner) => yaml_to_str(inner),
+        YamlOwned::Sequence(xs) => format!(
+            "[{}]",
+            xs.iter().map(yaml_repr).collect::<Vec<_>>().join(", ")
+        ),
+        YamlOwned::Mapping(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, val)| format!("{}: {}", yaml_repr(k), yaml_repr(val)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn yaml_truthy(v: &YamlOwned) -> bool {
+    match v {
+        YamlOwned::Value(ScalarOwned::Null) | YamlOwned::BadValue | YamlOwned::Alias(_) => false,
+        YamlOwned::Value(ScalarOwned::Boolean(b)) => *b,
+        YamlOwned::Value(ScalarOwned::Integer(i)) => *i != 0,
+        YamlOwned::Value(ScalarOwned::FloatingPoint(f)) => f.into_inner() != 0.0,
+        YamlOwned::Value(ScalarOwned::String(s)) => !s.is_empty(),
+        YamlOwned::Representation(s, _, _) => !s.is_empty(),
+        YamlOwned::Sequence(xs) => !xs.is_empty(),
+        YamlOwned::Mapping(m) => !m.is_empty(),
+        YamlOwned::Tagged(_, inner) => yaml_truthy(inner),
+    }
+}
+
+fn map_get<'a>(m: &'a MappingOwned, key: &str) -> Option<&'a YamlOwned> {
+    m.get(&YamlOwned::Value(ScalarOwned::String(key.to_string())))
+}
+
+/// `str(data.get(key) or fallback)`.
+fn get_str_or(data: &MappingOwned, key: &str, fallback: &str) -> String {
+    match map_get(data, key) {
+        Some(v) if yaml_truthy(v) => yaml_to_str(v),
+        _ => fallback.to_string(),
+    }
+}
+
+/// A YAML scalar: string, number, bool or null.
+fn is_scalar(v: &YamlOwned) -> bool {
+    match v {
+        YamlOwned::Value(_) => true,
+        YamlOwned::Tagged(_, inner) => is_scalar(inner),
+        _ => false,
+    }
+}
+
+fn is_null(v: &YamlOwned) -> bool {
+    match v {
+        YamlOwned::Value(ScalarOwned::Null) | YamlOwned::BadValue => true,
+        YamlOwned::Tagged(_, inner) => is_null(inner),
+        _ => false,
+    }
+}
+
+fn format_section(heading: &str, value: Option<&YamlOwned>) -> String {
+    let Some(value) = value.filter(|v| yaml_truthy(v)) else {
+        return String::new();
     };
-    if let PyValue::List(items) = value {
+    if let YamlOwned::Sequence(items) = value {
         let mut lines: Vec<String> = Vec::new();
-        for x in items.iter().filter(|x| !matches!(x, PyValue::None)) {
+        for x in items.iter().filter(|x| !is_null(x)) {
             let text = match x {
                 // `- fixed X (tests: 14 passed)` loads as a one-key mapping: keep the line as written
-                PyValue::Dict(d)
+                YamlOwned::Mapping(d)
                     if d.len() == 1
-                        && !matches!(d[0].0, PyValue::None)
-                        && is_scalar(&d[0].0)
-                        && is_scalar(&d[0].1) =>
+                        && d.front()
+                            .is_some_and(|(k, v)| !is_null(k) && is_scalar(k) && is_scalar(v)) =>
                 {
-                    let (k, v) = &d[0];
-                    let v = match v {
-                        PyValue::None => String::new(),
-                        v => format!(" {}", v.try_py_str()?),
+                    let (k, v) = d.front().expect("len == 1");
+                    let v_text = if is_null(v) {
+                        String::new()
+                    } else {
+                        format!(" {}", yaml_to_str(v))
                     };
-                    format!("{}:{v}", k.try_py_str()?)
+                    format!("{}:{v_text}", yaml_to_str(k))
                 }
-                x => x.try_py_str()?,
+                x => yaml_to_str(x),
             };
-            if !strip(&text).is_empty() {
+            if !text.trim().is_empty() {
                 lines.push(format!("- {text}"));
             }
         }
         if lines.is_empty() {
-            return Ok(String::new());
+            return String::new();
         }
-        return Ok(format!("{heading}:\n{}", lines.join("\n")));
+        return format!("{heading}:\n{}", lines.join("\n"));
     }
-    let text = value.try_py_str()?;
-    let text = strip(&text);
+    let text = yaml_to_str(value);
+    let text = text.trim();
     if text.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
-    Ok(format!("{heading}:\n{text}"))
+    format!("{heading}:\n{text}")
+}
+
+/// Expand leading `~` using `HOME`, resolve relative paths against cwd, canonicalize the longest
+/// existing prefix, and normalize `.` / `..` on any nonexistent tail.
+fn resolve_path(raw: &str) -> Result<PathBuf, SmError> {
+    let expanded = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| SmError::runtime("Can't determine home directory"))?;
+        if raw == "~" {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(&raw[2..])
+        }
+    } else {
+        PathBuf::from(raw)
+    };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .map_err(|e| SmError::from_io(&e, None))?
+            .join(expanded)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize the longest existing prefix so symlinks like /var -> /private/var resolve.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        let Some(name) = cur.file_name() else {
+            return Ok(normalized);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(normalized);
+        };
+        cur = parent;
+    }
+}
+
+fn path_mtime(p: &Path) -> Result<f64, SmError> {
+    let md = std::fs::metadata(p).map_err(|e| SmError::from_io(&e, Some(p)))?;
+    Ok(md.mtime() as f64 + md.mtime_nsec() as f64 * 1e-9)
+}
+
+fn path_to_string(p: &Path) -> String {
+    String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned()
 }
 
 /// The folder above the first `docs` part of the resolved path (doctor calls it on an
 /// unresolved path).
 pub fn infer_tasklog_repo(path: &str) -> Result<String, SmError> {
-    let parts = PyPath::new(path).resolve()?.parts();
+    let resolved = resolve_path(path)?;
+    let parts: Vec<String> = resolved
+        .components()
+        .map(|c| String::from_utf8_lossy(c.as_os_str().as_bytes()).into_owned())
+        .collect();
     if let Some(idx) = parts.iter().position(|p| p == "docs")
         && idx > 0
     {
@@ -89,35 +359,39 @@ pub fn infer_tasklog_repo(path: &str) -> Result<String, SmError> {
 
 /// `parse_tasklog_file(path)`.
 pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
-    let p = PyPath::new(path).expanduser()?.resolve()?;
-    let text = p.read_text(Errors::Strict)?;
-    let data = match safe_load(&text) {
+    let p = resolve_path(path)?;
+    let p_str = path_to_string(&p);
+    let text = read_utf8_strict(&p)?;
+    let data = match load_yaml_single(&text) {
         Ok(v) => v,
-        // the loader reads text already in memory, so each of its errors (a YAML error, an
-        // impossible date, a value nested too deep) is a fault of this one file, not of the import
-        Err(e) => {
-            let msg = split(&e.message).join(" ");
+        Err(msg) => {
+            let msg = msg.split_whitespace().collect::<Vec<_>>().join(" ");
             return Err(SmError::value(format!("Malformed YAML: {msg}")));
         }
     };
-    let PyValue::Dict(data) = data else {
+    let YamlOwned::Mapping(data) = data else {
         return Err(SmError::type_(
             "the file is not a YAML mapping of task log fields (id, title, results)",
         ));
     };
 
-    let task_id = strip(&get_str_or(&data, "id", p.stem())?).to_string();
-    let title = strip(&get_str_or(&data, "title", &task_id)?).to_string();
-    let repo = match strip(&get_str_or(&data, "repo", "")?) {
-        "" => infer_tasklog_repo(p.as_str())?,
+    let stem = p
+        .file_stem()
+        .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+        .unwrap_or_default();
+    let task_id = get_str_or(&data, "id", &stem).trim().to_string();
+    let title = get_str_or(&data, "title", &task_id).trim().to_string();
+    let raw_repo = get_str_or(&data, "repo", "");
+    let repo = match raw_repo.trim() {
+        "" => infer_tasklog_repo(&p_str)?,
         r => r.to_string(),
     };
-    let mut tags_str = strip(&get_str_or(&data, "state", "")?).to_string();
-    let raw_as_of = strip(&get_str_or(&data, "as_of", "")?).to_string();
+    let mut tags_str = get_str_or(&data, "state", "").trim().to_string();
+    let raw_as_of = get_str_or(&data, "as_of", "").trim().to_string();
     let as_of = match validate_as_of(Some(&raw_as_of), false, false) {
         Ok(v) => v,
         Err(e) if e.is(Base::Value) => {
-            let v = epoch_to_as_of(mtime(&p)?)?;
+            let v = epoch_to_as_of(path_mtime(&p)?)?;
             tags_str = append_tag(Some(&tags_str), "as_of:mtime");
             v
         }
@@ -126,10 +400,10 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     check_stored_as_of(&as_of)?;
 
     let sections = [
-        format_section("Results", get(&data, "results"))?,
-        format_section("Directions", get(&data, "directions"))?,
-        format_section("Open", get(&data, "open"))?,
-        format_section("Next", get(&data, "next"))?,
+        format_section("Results", map_get(&data, "results")),
+        format_section("Directions", map_get(&data, "directions")),
+        format_section("Open", map_get(&data, "open")),
+        format_section("Next", map_get(&data, "next")),
     ];
     let joined = sections
         .iter()
@@ -137,36 +411,46 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
         .cloned()
         .collect::<Vec<_>>()
         .join("\n\n");
-    let body = match strip(&joined) {
+    let body = match joined.trim() {
         "" => title.clone(),
         b => b.to_string(),
     };
 
-    let commits: Vec<String> = match get(&data, "commits").filter(|v| truthy(v)) {
+    let commits: Vec<String> = match map_get(&data, "commits").filter(|v| yaml_truthy(v)) {
         None => Vec::new(),
         Some(v) => {
             // one scalar, a string or a number (a short commit id of digits loads as an int),
             // is one commit id: the list of one, never one id per character
-            let ids = match v {
-                PyValue::Str(_) | PyValue::Int(_) | PyValue::Float(_) => vec![Cow::Borrowed(v)],
-                _ => iterate(v)?,
+            let ids: Vec<&YamlOwned> = match v {
+                YamlOwned::Value(
+                    ScalarOwned::String(_)
+                    | ScalarOwned::Integer(_)
+                    | ScalarOwned::FloatingPoint(_),
+                ) => vec![v],
+                YamlOwned::Sequence(xs) => xs.iter().collect(),
+                YamlOwned::Mapping(m) => m.keys().collect(),
+                YamlOwned::Value(ScalarOwned::Boolean(_)) => {
+                    return Err(SmError::type_("'bool' object is not iterable"));
+                }
+                _ => return Err(SmError::type_("commits value is not iterable")),
             };
             let mut out = Vec::new();
-            for c in ids.iter().filter(|c| truthy(c)) {
-                let text = c.try_py_str()?;
-                if !strip(&text).is_empty() {
-                    out.push(strip(&text).to_string());
+            for c in ids.into_iter().filter(|c| yaml_truthy(c)) {
+                let text = yaml_to_str(c);
+                let t = text.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
                 }
             }
             out
         }
     };
-    let continues = get_str_or(&data, "continues", "")?;
-    let superseded_by = match get(&data, "superseded_by") {
-        Some(raw) if !matches!(raw, PyValue::None) => {
-            let s = raw.try_py_str()?;
-            let s = strip(&s);
-            if ["", "null", "none"].contains(&lower(s).as_str()) {
+    let continues = get_str_or(&data, "continues", "");
+    let superseded_by = match map_get(&data, "superseded_by") {
+        Some(raw) if !is_null(raw) => {
+            let s = yaml_to_str(raw);
+            let s = s.trim();
+            if ["", "null", "none"].contains(&s.to_lowercase().as_str()) {
                 None
             } else {
                 Some(s.to_string())
@@ -195,7 +479,7 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     ]);
 
     let (tag, evidence) = if commits.is_empty() {
-        ("derived", p.to_string())
+        ("derived", p_str)
     } else {
         ("executed", commits.join(", "))
     };
@@ -213,23 +497,47 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     .post_init())
 }
 
+fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), SmError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| SmError::from_io(&e, Some(dir)))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| SmError::from_io(&e, Some(dir)))?;
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_yaml_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// `load_tasklogs(path)`: each file with its item; a file the parser refuses stops the import of
 /// that one file, and in a folder only skips that file.
 pub fn load_tasklogs(path: &str) -> Result<Scan, SmError> {
-    let p = PyPath::new(path).expanduser()?.resolve()?;
+    let p = resolve_path(path)?;
+    let p_str = path_to_string(&p);
     if p.is_file() {
-        let item = parse_tasklog_file(p.as_str()).map_err(|e| file_error(p.as_str(), e))?;
-        return Ok((vec![(p, item)], Vec::new()));
+        let item = parse_tasklog_file(&p_str).map_err(|e| file_error(&p_str, e))?;
+        return Ok((vec![(PyPath::new(&p_str), item)], Vec::new()));
     }
     if p.is_dir() {
-        return Ok(parse_each(sorted_paths(p.rglob("*.yaml")?), |f| {
+        let mut found = Vec::new();
+        collect_yaml_files(&p, &mut found)?;
+        let py_paths: Vec<PyPath> = found
+            .into_iter()
+            .map(|f| PyPath::new(&path_to_string(&f)))
+            .collect();
+        return Ok(parse_each(sorted_paths(py_paths), |f| {
             parse_tasklog_file(f.as_str())
         }));
     }
     Err(SmError::new(
         Base::Os,
         "FileNotFoundError",
-        format!("Tasklog path not found: {p}"),
+        format!("Tasklog path not found: {p_str}"),
     ))
 }
 
@@ -243,44 +551,6 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, data).unwrap();
         p.to_str().unwrap().to_string()
-    }
-
-    // Python 3.15.1 (probe 2026-11-05): int() refuses a 4301-digit decimal while YAML loads, and
-    // str() refuses a hex, octal or binary int past 4300 decimal digits, nested ones included
-    #[test]
-    fn ints_past_4300_digits_raise_python_value_error() {
-        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
-        let parse = |yaml: String| {
-            parse_tasklog_file(&write(d.path(), "r/docs/tasklog/a.yaml", yaml.as_bytes()))
-        };
-        // the loader's error is malformed YAML for the file
-        let parse_msg = "ValueError: Malformed YAML: Exceeds the limit (4300 digits) for integer string conversion: \
-             value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit";
-        let str_msg = "ValueError: Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
-        assert_eq!(
-            parse(format!("id: x\ntitle: {}\n", "9".repeat(4301)))
-                .unwrap_err()
-                .python_text(),
-            parse_msg
-        );
-        assert_eq!(
-            parse(format!("id: x\nnext: [[0b{}]]\n", "1".repeat(14_300)))
-                .unwrap_err()
-                .python_text(),
-            str_msg
-        );
-        assert_eq!(
-            parse(format!("id: 0x{}\n", "f".repeat(3572)))
-                .unwrap_err()
-                .python_text(),
-            str_msg
-        );
-        assert_eq!(
-            parse(format!("id: x\ntitle: {}\n", "9".repeat(4300)))
-                .unwrap()
-                .title,
-            "9".repeat(4300)
-        );
     }
 
     #[test]
@@ -344,8 +614,7 @@ mod tests {
         let e = load_tasklogs(&bad).unwrap_err();
         assert!(e.is(Base::Value));
         assert!(
-            e.msg
-                .starts_with(&format!("{bad}: Malformed YAML: while parsing a flow")),
+            e.msg.starts_with(&format!("{bad}: Malformed YAML: ")),
             "{}",
             e.msg
         );
@@ -367,26 +636,26 @@ mod tests {
         let (files, skipped) = load_tasklogs(d.path().join("t").to_str().unwrap()).unwrap();
         let sources: Vec<&str> = files.iter().map(|(_, it)| it.source.as_str()).collect();
         assert_eq!(sources, ["task:b"]);
-        assert_eq!(
-            skipped,
-            [
-                format!(
-                    "{tab}: Malformed YAML: while scanning for the next token found character '\\t' \
-                     that cannot start any token at line 3, column 1: - x ^"
-                ),
-                format!(
-                    "{list}: the file is not a YAML mapping of task log fields (id, title, results)"
-                ),
-                format!("{shut}: [Errno 13] Permission denied: '{shut}'"),
-            ]
+        assert_eq!(skipped.len(), 3);
+        assert!(
+            skipped[0].starts_with(&format!("{tab}: Malformed YAML: ")),
+            "{}",
+            skipped[0]
         );
         assert_eq!(
-            load_tasklogs(&tab).unwrap_err().python_text(),
+            skipped[1],
             format!(
-                "ValueError: {tab}: Malformed YAML: while scanning for the next token found \
-                 character '\\t' that cannot start any token at line 3, column 1: - x ^"
-            ),
-            "one file the parser refuses stops its import"
+                "{list}: the file is not a YAML mapping of task log fields (id, title, results)"
+            )
+        );
+        assert_eq!(
+            skipped[2],
+            format!("{shut}: [Errno 13] Permission denied: '{shut}'")
+        );
+        let single_err = load_tasklogs(&tab).unwrap_err().python_text();
+        assert!(
+            single_err.starts_with(&format!("ValueError: {tab}: Malformed YAML: ")),
+            "one file the parser refuses stops its import: {single_err}"
         );
     }
 
@@ -467,9 +736,15 @@ mod tests {
         let it = parse_tasklog_file(&write(d.path(), "g.yaml", b"id: g\ncommits: 1e10\n")).unwrap();
         assert_eq!(
             it.evidence, "1e10",
-            "YAML 1.1 reads 1e10 as a str; a commits value that is one scalar, a string or a \
-             number, is one commit id"
+            "dotless exponent plain scalars stay strings so unquoted hex git SHAs are not turned into floats"
         );
+        let it = parse_tasklog_file(&write(
+            d.path(),
+            "sha.yaml",
+            b"id: sha\ncommits:\n  - 408002e1\n  - 6e421836\n  - 08047812\n",
+        ))
+        .unwrap();
+        assert_eq!(it.evidence, "408002e1, 6e421836, 08047812");
         let w = write(d.path(), "w.yaml", b"id: w\ncommits: '  '\n");
         let it = parse_tasklog_file(&w).unwrap();
         assert_eq!(
@@ -477,23 +752,19 @@ mod tests {
             (w.as_str(), "derived"),
             "a blank string is no commits"
         );
-        let e = parse_tasklog_file(&write(d.path(), "e.yaml", b"id: e\ncommits: 2026-10-25\n"))
-            .unwrap_err();
-        assert_eq!(
-            e.python_text(),
-            "TypeError: 'datetime.date' object is not iterable"
-        );
+        let e =
+            parse_tasklog_file(&write(d.path(), "e.yaml", b"id: e\ncommits: true\n")).unwrap_err();
+        assert_eq!(e.python_text(), "TypeError: 'bool' object is not iterable");
     }
 
     #[test]
     fn errors_keep_their_python_class() {
         let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
         let m = write(d.path(), "m.yaml", b"id: m\nas_of: 2026-13-01\n");
-        let e = parse_tasklog_file(&m).unwrap_err();
+        let it = parse_tasklog_file(&m).unwrap();
         assert_eq!(
-            e.python_text(),
-            "ValueError: Malformed YAML: month must be in 1..12, not 13",
-            "a datetime ValueError of the loader is malformed YAML for the file"
+            it.tags, "as_of:mtime",
+            "YAML 1.2 reads an invalid date as a string and validate_as_of falls back to mtime"
         );
         let e = parse_tasklog_file(&write(
             d.path(),
@@ -546,45 +817,36 @@ mod tests {
 
     #[test]
     fn format_section_values() {
-        let s = |v: PyValue| format_section("H", Some(&v)).unwrap();
-        assert_eq!(s(PyValue::None), "");
-        assert_eq!(s(PyValue::Str("  ".into())), "");
-        assert_eq!(s(PyValue::Int("0".into())), "");
-        assert_eq!(s(PyValue::Float(-0.0)), "");
-        assert_eq!(s(PyValue::Bool(true)), "H:\nTrue");
+        let y = |text: &str| load_yaml_single(text).unwrap();
+        let s = |text: &str| format_section("H", Some(&y(text)));
+        assert_eq!(s("null"), "");
+        assert_eq!(s("'  '"), "");
+        assert_eq!(s("0"), "");
+        assert_eq!(s("-0.0"), "");
+        assert_eq!(s("true"), "H:\nTrue");
+        assert_eq!(s("[null, ' ']"), "");
+        assert_eq!(s("[['x'], false, 1.5]"), "H:\n- ['x']\n- False\n- 1.5");
+        assert_eq!(s("{a: 1}"), "H:\n{'a': 1}");
         assert_eq!(
-            s(PyValue::List(vec![PyValue::None, PyValue::Str(" ".into())])),
-            ""
-        );
-        assert_eq!(
-            s(PyValue::List(vec![
-                PyValue::List(vec![PyValue::Str("x".into())]),
-                PyValue::Bool(false),
-                PyValue::Float(1.5)
-            ])),
-            "H:\n- ['x']\n- False\n- 1.5"
-        );
-        assert_eq!(
-            s(PyValue::Dict(vec![(
-                PyValue::Str("a".into()),
-                PyValue::int(1)
-            )])),
-            "H:\n{'a': 1}"
-        );
-        let one = |k: PyValue, v: PyValue| PyValue::Dict(vec![(k, v)]);
-        let str_ = |x: &str| PyValue::Str(x.into());
-        assert_eq!(
-            s(PyValue::List(vec![
-                one(str_("fixed X (tests"), str_("14 passed)")),
-                one(str_("tests"), PyValue::int(14)),
-                one(str_("blocked on"), PyValue::None),
-                one(str_("k"), PyValue::List(vec![str_("v")])),
-                one(PyValue::None, str_("v")),
-                PyValue::Dict(vec![(str_("a"), str_("1")), (str_("b"), str_("2"))]),
-            ])),
+            s(
+                "- fixed X (tests: 14 passed)\n- tests: 14\n- blocked on:\n- k: [v]\n- null: v\n- {a: '1', b: '2'}\n"
+            ),
             "H:\n- fixed X (tests: 14 passed)\n- tests: 14\n- blocked on:\n- {'k': ['v']}\n\
              - {None: 'v'}\n- {'a': '1', 'b': '2'}",
             "a list item that is a one-key mapping of two scalars reads as its line"
         );
+    }
+
+    #[test]
+    fn yaml12_yes_on_stay_strings() {
+        let d = tempfile::tempdir_in(crate::sources::TEST_TMP).unwrap();
+        let p = write(
+            d.path(),
+            "y.yaml",
+            b"id: y\ntitle: on\nresults:\n  - yes\n  - on\n",
+        );
+        let it = parse_tasklog_file(&p).unwrap();
+        assert_eq!(it.title, "on");
+        assert_eq!(it.body, "Results:\n- yes\n- on");
     }
 }

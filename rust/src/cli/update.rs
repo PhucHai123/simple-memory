@@ -4,13 +4,14 @@ use std::cmp::Ordering;
 use std::io::Write;
 use std::process::Command;
 
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
+use crate::cli::CliOut;
+use crate::cli::args::bool_arg;
 use crate::clock;
 use crate::config::get_home;
 use crate::error::SmError;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 
 const DEFAULT_UPDATE_URL: &str = "https://registry.npmjs.org/simple-memory/latest";
 const UPDATE_CACHE_FILE: &str = "update-check.json";
@@ -181,8 +182,8 @@ fn write_cache(home: &std::path::Path, latest: &str) -> Result<(), SmError> {
     Ok(())
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let check_only = ns.get_bool("check");
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let check_only = bool_arg(m, "check");
     let url = update_url();
     let (latest_str, latest) = match fetch_latest_version(&url) {
         Ok(v) => v,

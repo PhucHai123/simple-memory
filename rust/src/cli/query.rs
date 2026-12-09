@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{CliInt, bool_arg, comma_arg, int_arg, str_arg, str_list_arg};
 use crate::core::item::Item;
 use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
 use crate::error::SmError;
-use crate::py;
-use crate::py::argparse::{Namespace, Value};
-use crate::py::io::Out;
 use crate::py::value::PyValue;
 use crate::service::query::{
     Lookup, QueryArgs, StrList, item_text, item_tokens, lookup_json, narrowing_flags, next_cmds,
@@ -31,18 +32,18 @@ pub const MAX_KNOWN_REPOS: usize = 5;
 /// Leading refs that fit in max_chars (a longer first ref is
 /// cut), then ` +N`.
 pub fn compact_refs(refs: &str, max_chars: usize) -> String {
-    let tokens = py::str::split(refs);
+    let tokens: Vec<&str> = refs.split_whitespace().collect();
     let mut shown: Vec<String> = Vec::new();
     let mut used = 0;
     for tok in &tokens {
-        let mut tok = tok.to_string();
-        if shown.is_empty() && py::str::len(&tok) > max_chars {
+        let mut tok = (*tok).to_string();
+        if shown.is_empty() && tok.chars().count() > max_chars {
             tok = format!(
                 "{}...",
-                py::str::slice(&tok, None, Some(max_chars as isize - 3))
+                super::take_chars(&tok, max_chars.saturating_sub(3))
             );
         }
-        let cost = py::str::len(&tok) + usize::from(!shown.is_empty());
+        let cost = tok.chars().count() + usize::from(!shown.is_empty());
         if !shown.is_empty() && used + cost > max_chars {
             break;
         }
@@ -72,8 +73,8 @@ pub(crate) fn status_marker(it: &crate::core::item::Item) -> Option<String> {
 /// Refs minus the one equal to the source after its `prefix:`.
 pub fn refs_without_source(it: &crate::core::item::Item) -> String {
     let source_value = it.source.split_once(':').map_or("", |(_, v)| v);
-    py::str::split(&it.refs)
-        .into_iter()
+    it.refs
+        .split_whitespace()
         .filter(|t| *t != source_value)
         .collect::<Vec<_>>()
         .join(" ")
@@ -135,63 +136,76 @@ pub fn query_cmd(text: &str, flags: &[String]) -> String {
     parts.join(" ")
 }
 
-fn bias_of(ns: &Namespace) -> Option<Vec<String>> {
-    match ns.get("bias") {
-        Value::List(_) => {
-            if matches!(ns.get("bias_text"), Value::Str(_))
-                && split_list(StrList::Str(ns.get_str("bias_text"))).is_empty()
-            {
-                return None;
-            }
-            Some(ns.get_str_list("bias"))
+struct QueryOwned {
+    tags: String,
+    kinds: String,
+    sources: String,
+    scopes: String,
+}
+
+impl QueryOwned {
+    fn from_matches(m: &ArgMatches) -> QueryOwned {
+        QueryOwned {
+            tags: comma_arg(m, "tag"),
+            kinds: comma_arg(m, "kind"),
+            sources: comma_arg(m, "source"),
+            scopes: comma_arg(m, "in"),
         }
-        _ => None,
     }
+
+    fn as_args<'a>(&'a self, m: &'a ArgMatches, bias: Option<&'a [String]>) -> QueryArgs<'a> {
+        QueryArgs {
+            limit: int_arg(m, "limit").value,
+            tags: StrList::Str(&self.tags),
+            kinds: StrList::Str(&self.kinds),
+            sources: StrList::Str(&self.sources),
+            since: str_arg(m, "since"),
+            until: str_arg(m, "until"),
+            bias: bias.map_or(StrList::None, StrList::List),
+            all_repos: bool_arg(m, "all_repos"),
+            repo: str_arg(m, "repo"),
+            include_history: bool_arg(m, "include_history"),
+            scopes: StrList::Str(&self.scopes),
+            extra_scopes: StrList::None,
+            home: None,
+            cwd: None,
+        }
+    }
+}
+
+fn bias_of(m: &ArgMatches) -> Option<Vec<String>> {
+    let raw = m
+        .get_many::<String>("bias")
+        .map(|xs| xs.map(String::as_str).collect::<Vec<_>>().join(","))?;
+    if split_list(StrList::Str(&raw)).is_empty() {
+        return None;
+    }
+    Some(crate::service::query::parse_bias(&raw).expect("validated by clap"))
 }
 
 /// (scope flags, filter flags) to carry into the footer commands; the filter flags start with
 /// the `narrowing_flags`.
-fn query_flags(ns: &Namespace) -> (Vec<String>, Vec<String>) {
+fn query_flags(m: &ArgMatches, owned: &QueryOwned) -> (Vec<String>, Vec<String>) {
     let s = |v: &str| v.to_string();
-    let repo = ns.get_str("repo");
-    let paths = split_list(StrList::Str(ns.get_str("in")));
+    let repo = str_arg(m, "repo");
+    let paths = split_list(StrList::Str(&owned.scopes));
     let scope = if !paths.is_empty() {
         vec![s("--in"), paths.join(",")]
-    } else if ns.get_bool("all_repos") {
+    } else if bool_arg(m, "all_repos") {
         vec![s("--all")]
     } else if !repo.is_empty() {
         vec![s("--repo"), shlex_quote(repo)]
     } else {
         vec![]
     };
-    let mut filters = narrowing_flags(&query_args(ns, None));
-    if ns.get_bool("include_history") {
+    let mut filters = narrowing_flags(&owned.as_args(m, None));
+    if bool_arg(m, "include_history") {
         filters.push(s("--include-history"));
     }
-    if let Some(b) = bias_of(ns).filter(|b| !b.is_empty()) {
+    if let Some(b) = bias_of(m).filter(|b| !b.is_empty()) {
         filters.extend([s("--bias"), b.join(",")]);
     }
     (scope, filters)
-}
-
-fn query_args<'a>(ns: &'a Namespace, bias: Option<&'a [String]>) -> QueryArgs<'a> {
-    QueryArgs {
-        // a limit past i64 saturates: the same slices, and the same ValueError when negative
-        limit: ns.get_int("limit"),
-        tags: StrList::Str(ns.get_str("tag")),
-        kinds: StrList::Str(ns.get_str("kind")),
-        sources: StrList::Str(ns.get_str("source")),
-        since: ns.get_str("since"),
-        until: ns.get_str("until"),
-        bias: bias.map_or(StrList::None, StrList::List),
-        all_repos: ns.get_bool("all_repos"),
-        repo: ns.get_str("repo"),
-        include_history: ns.get_bool("include_history"),
-        scopes: StrList::Str(ns.get_str("in")),
-        extra_scopes: StrList::None,
-        home: None,
-        cwd: None,
-    }
 }
 
 /// `str(limit)` and `str(limit + n)` for the --limit flag, which may lie past i64.
@@ -199,12 +213,8 @@ fn query_args<'a>(ns: &'a Namespace, bias: Option<&'a [String]>) -> QueryArgs<'a
 struct LimitText(String);
 
 impl LimitText {
-    fn of(v: &Value) -> LimitText {
-        match v {
-            Value::Int(n) => LimitText(n.to_string()),
-            Value::BigInt(s) => LimitText(s.clone()),
-            other => panic!("--limit holds {other:?}, not an int"),
-        }
+    fn of(v: &CliInt) -> LimitText {
+        LimitText(v.text.clone())
     }
 
     /// `limit + n` for a positive limit (a bad limit raised before any output) and n in 0..=10,
@@ -232,14 +242,14 @@ impl LimitText {
     }
 }
 
-fn footer_lines(lk: &Lookup, ns: &Namespace, limit: &LimitText) -> Vec<String> {
-    let (scope, filters) = query_flags(ns);
+fn footer_lines(lk: &Lookup, m: &ArgMatches, owned: &QueryOwned, limit: &LimitText) -> Vec<String> {
+    let (scope, filters) = query_flags(m, owned);
     let with = |a: &[String], b: &[String]| -> Vec<String> { a.iter().chain(b).cloned().collect() };
-    let narrow = narrowing_flags(&query_args(ns, None));
+    let narrow = narrowing_flags(&owned.as_args(m, None));
     let other_flags = with(&["--all".to_string()], &filters);
     // a missing term that is the whole query would repeat the more: line's other repos command
-    let whole = (!lk.other_repos.is_empty())
-        .then(|| crate::core::fold::fold(Some(py::str::strip(&lk.query))));
+    let whole =
+        (!lk.other_repos.is_empty()).then(|| crate::core::fold::fold(Some(lk.query.trim())));
     let mut lines = Vec::new();
     if !lk.missing.is_empty() {
         let parts: Vec<String> = lk
@@ -359,7 +369,7 @@ pub fn item_header(it: &Item, rank: i128, why: Option<String>) -> String {
         format!("repo={}", it.repo),
         format!("kind={}", it.kind),
         format!("tag={}", it.tag),
-        format!("as_of={}", py::str::slice(&it.as_of, None, Some(10))),
+        format!("as_of={}", super::take_chars(&it.as_of, 10)),
         format!("~{} tok", item_tokens(it)),
     ];
     parts.extend(why);
@@ -382,11 +392,11 @@ pub fn text_caps(
     budget: usize,
 ) -> Vec<usize> {
     let budget = budget as i64;
-    let lens: Vec<i64> = texts.iter().map(|t| py::str::len(t) as i64).collect();
-    let footer_chars: i64 = footer.iter().map(|l| py::str::len(l) as i64 + 1).sum();
+    let lens: Vec<i64> = texts.iter().map(|t| t.chars().count() as i64).collect();
+    let footer_chars: i64 = footer.iter().map(|l| l.chars().count() as i64 + 1).sum();
     let total_overhead: i64 = headers
         .iter()
-        .map(|h| py::str::len(h) as i64 + 4)
+        .map(|h| h.chars().count() as i64 + 4)
         .sum::<i64>()
         + footer_chars;
     let floor: i64 = lens.iter().map(|&n| n.min(MIN_TEXT_CHARS as i64)).sum();
@@ -451,7 +461,10 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
 
 /// One brief line: id, rank, repo, kind, tag, date, tokens and status, then the clipped title.
 pub fn brief_line(it: &Item, rank: i128) -> String {
-    let title = clip(&py::str::split(&it.title).join(" "), HOOK_TITLE_CHARS);
+    let title = clip(
+        &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
+        HOOK_TITLE_CHARS,
+    );
     let marker = status_marker(it).map_or_else(String::new, |m| format!(" [{m}]"));
     format!(
         "[{}] #{rank} {} {} {} {} ~{} tok{marker}: {title}",
@@ -459,7 +472,7 @@ pub fn brief_line(it: &Item, rank: i128) -> String {
         it.repo,
         it.kind,
         it.tag,
-        py::str::slice(&it.as_of, None, Some(10)),
+        super::take_chars(&it.as_of, 10),
         item_tokens(it)
     )
 }
@@ -477,18 +490,16 @@ pub fn format_query_brief(lk: &Lookup, footer: &[String]) -> String {
 
 fn print_query(
     lk: &Lookup,
-    ns: &Namespace,
+    m: &ArgMatches,
+    owned: &QueryOwned,
     limit: &LimitText,
-    out: &mut Out,
+    out: &mut CliOut,
 ) -> Result<(), SmError> {
-    let format = ns.get_str("format");
+    let format = str_arg(m, "format");
     if format == "json" {
-        return out.print(&py::json::dumps_value(
-            &lookup_json(lk),
-            &py::json::Opts::unicode(),
-        ));
+        return out.print(&super::json_compact_spaced(&lookup_json(lk)));
     }
-    let footer = footer_lines(lk, ns, limit);
+    let footer = footer_lines(lk, m, owned, limit);
     if lk.hits.is_empty() && footer.is_empty() {
         return Ok(());
     }
@@ -520,12 +531,13 @@ fn join_query_tokens(parts: &[String]) -> String {
         .join(" ")
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let limit_text = LimitText::of(ns.get("limit"));
-    let bias = bias_of(ns);
-    let a = query_args(ns, bias.as_deref());
-    let query = join_query_tokens(&ns.get_str_list("query"));
-    let repo = py::str::strip(a.repo);
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let limit_text = LimitText::of(int_arg(m, "limit"));
+    let owned = QueryOwned::from_matches(m);
+    let bias = bias_of(m);
+    let a = owned.as_args(m, bias.as_deref());
+    let query = join_query_tokens(&str_list_arg(m, "query"));
+    let repo = a.repo.trim();
     if a.all_repos && !repo.is_empty() {
         out.eprint(&format!(
             "--all searches every repo; --repo {repo} only gives that repo's items the current-repo boost"
@@ -558,21 +570,21 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
             ))?;
         }
     }
-    print_query(&lookup, ns, &limit_text, out)?;
+    print_query(&lookup, m, &owned, &limit_text, out)?;
     let ids: Vec<String> = lookup.hits.iter().map(|h| h.item.id.clone()).collect();
     let flags = PyValue::Dict(vec![
         (
             s("bias"),
             PyValue::List(lookup.bias.iter().map(|b| s(b)).collect()),
         ),
-        (s("kind"), s(ns.get_str("kind"))),
-        (s("tag"), s(ns.get_str("tag"))),
-        (s("source"), s(ns.get_str("source"))),
-        (s("since"), s(ns.get_str("since"))),
-        (s("until"), s(ns.get_str("until"))),
-        (s("format"), s(ns.get_str("format"))),
+        (s("kind"), s(&owned.kinds)),
+        (s("tag"), s(&owned.tags)),
+        (s("source"), s(&owned.sources)),
+        (s("since"), s(str_arg(m, "since"))),
+        (s("until"), s(str_arg(m, "until"))),
+        (s("format"), s(str_arg(m, "format"))),
         (s("limit"), PyValue::Int(limit_text.0.clone())),
-        (s("all"), PyValue::Bool(ns.get_bool("all_repos"))),
+        (s("all"), PyValue::Bool(bool_arg(m, "all_repos"))),
     ]);
     log_usage("query", &ids, lookup.repo.as_deref(), Some(&flags), None)?;
     Ok(0)
@@ -671,12 +683,12 @@ mod tests {
             "100000000000000000000000000000000000000009"
         );
         assert_eq!(
-            LimitText::of(&Value::Int(i64::MAX)).plus(10),
+            LimitText::of(&CliInt::from_i64(i64::MAX)).plus(10),
             "9223372036854775817"
         );
-        assert_eq!(LimitText::of(&Value::Int(4)).plus(3), "7");
-        assert_eq!(LimitText::of(&Value::Int(95)).plus(10), "105");
-        assert_eq!(LimitText::of(&Value::Int(1)).plus(0), "1");
+        assert_eq!(LimitText::of(&CliInt::from_i64(4)).plus(3), "7");
+        assert_eq!(LimitText::of(&CliInt::from_i64(95)).plus(10), "105");
+        assert_eq!(LimitText::of(&CliInt::from_i64(1)).plus(0), "1");
     }
 
     #[test]
@@ -765,10 +777,10 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let ns = crate::cli::args::build_parser()
-            .parse_args(&argv, &mut Out::capture())
-            .unwrap();
-        let (scope, filters) = query_flags(&ns);
+        let top = crate::cli::args::parse_args(&argv, &mut CliOut::capture()).unwrap();
+        let m = top.subcommand_matches("query").unwrap();
+        let owned = QueryOwned::from_matches(m);
+        let (scope, filters) = query_flags(m, &owned);
         assert_eq!(scope, vec!["--repo", "'my repo'\"'\"'s'"]);
         assert_eq!(
             filters,
@@ -785,9 +797,9 @@ mod tests {
         let empty_src: Vec<String> = ["query", "kiwi", "--source", " , , "]
             .map(String::from)
             .to_vec();
-        let ns_empty = crate::cli::args::build_parser()
-            .parse_args(&empty_src, &mut Out::capture())
-            .unwrap();
-        assert_eq!(query_flags(&ns_empty), (vec![], vec![]));
+        let top_empty = crate::cli::args::parse_args(&empty_src, &mut CliOut::capture()).unwrap();
+        let m_empty = top_empty.subcommand_matches("query").unwrap();
+        let owned_empty = QueryOwned::from_matches(m_empty);
+        assert_eq!(query_flags(m_empty, &owned_empty), (vec![], vec![]));
     }
 }

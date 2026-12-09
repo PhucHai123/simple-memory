@@ -1,11 +1,12 @@
 //! The `list` command with its brief, text, and JSON formatters.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{bool_arg, comma_arg, int_arg, opt_str_arg, str_arg};
 use crate::cli::query::{MAX_TOTAL_CHARS, brief_line, item_header, shlex_quote, text_caps};
 use crate::core::rank::match_snippet;
 use crate::error::SmError;
-use crate::py;
-use crate::py::argparse::{Namespace, Value};
-use crate::py::io::Out;
 use crate::py::value::PyValue;
 use crate::service::list::{
     DEFAULT_LIST_LIMIT, ListArgs, ListPage, list_json, list_next_cmds, run_list,
@@ -15,41 +16,35 @@ use crate::service::usage::log_usage;
 use crate::sources::s;
 use crate::store::search::StatusFilter;
 
-fn int_text(v: &Value) -> String {
-    match v {
-        Value::Int(n) => n.to_string(),
-        Value::BigInt(s) => s.clone(),
-        other => panic!("expected an int value, got {other:?}"),
-    }
-}
-
-fn list_filter_flags(ns: &Namespace) -> Vec<String> {
+fn list_filter_flags(m: &ArgMatches) -> Vec<String> {
     let mut flags: Vec<String> = Vec::new();
     for (flag, dest) in [("--kind", "kind"), ("--tag", "tag")] {
-        let vals = split_list(StrList::Str(ns.get_str(dest)));
+        let raw = comma_arg(m, dest);
+        let vals = split_list(StrList::Str(&raw));
         if !vals.is_empty() {
             flags.extend([flag.to_string(), vals.join(",")]);
         }
     }
-    let sources = split_list(StrList::Str(ns.get_str("source")));
+    let raw_src = comma_arg(m, "source");
+    let sources = split_list(StrList::Str(&raw_src));
     if !sources.is_empty() {
         flags.extend(["--source".to_string(), shlex_quote(&sources.join(","))]);
     }
     for (flag, dest) in [("--since", "since"), ("--until", "until")] {
-        let val = ns.get_str(dest);
+        let val = str_arg(m, dest);
         if !val.is_empty() {
             flags.extend([flag.to_string(), shlex_quote(val)]);
         }
     }
-    if let Some(st) = ns.get_opt_str("status") {
+    if let Some(st) = opt_str_arg(m, "status") {
         flags.extend(["--status".to_string(), st.to_string()]);
-    } else if ns.get_bool("include_history") {
+    } else if bool_arg(m, "include_history") {
         flags.push("--include-history".to_string());
     }
     flags
 }
 
-fn format_other_repos_hint(other_repos: &[(String, i64)], ns: &Namespace) -> Option<String> {
+fn format_other_repos_hint(other_repos: &[(String, i64)], m: &ArgMatches) -> Option<String> {
     if other_repos.is_empty() {
         return None;
     }
@@ -59,23 +54,24 @@ fn format_other_repos_hint(other_repos: &[(String, i64)], ns: &Namespace) -> Opt
         .collect::<Vec<_>>()
         .join(" ");
     let mut cmd = vec!["sm list --all".to_string()];
-    cmd.extend(list_filter_flags(ns));
+    cmd.extend(list_filter_flags(m));
     Some(format!("other repos: {counts} -> {}", cmd.join(" ")))
 }
 
-fn list_flags(ns: &Namespace, next_offset: i128, page: &ListPage) -> Vec<String> {
+fn list_flags(m: &ArgMatches, next_offset: i128, page: &ListPage) -> Vec<String> {
     let mut flags: Vec<String> = Vec::new();
-    let repo = ns.get_str("repo");
-    let paths = split_list(StrList::Str(ns.get_str("in")));
+    let repo = str_arg(m, "repo");
+    let raw_in = comma_arg(m, "in");
+    let paths = split_list(StrList::Str(&raw_in));
     if !paths.is_empty() {
         flags.extend(["--in".to_string(), paths.join(",")]);
-    } else if ns.get_bool("all_repos") {
+    } else if bool_arg(m, "all_repos") {
         flags.push("--all".to_string());
     } else if !repo.is_empty() {
         flags.extend(["--repo".to_string(), shlex_quote(repo)]);
     }
-    flags.extend(list_filter_flags(ns));
-    let format = ns.get_str("format");
+    flags.extend(list_filter_flags(m));
+    let format = str_arg(m, "format");
     if format != "brief" {
         flags.extend(["--format".to_string(), format.to_string()]);
     }
@@ -86,12 +82,12 @@ fn list_flags(ns: &Namespace, next_offset: i128, page: &ListPage) -> Vec<String>
     flags
 }
 
-fn footer_lines(page: &ListPage, ns: &Namespace) -> Vec<String> {
+fn footer_lines(page: &ListPage, m: &ArgMatches) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let shown_end = page.offset as i128 + page.items.len() as i128;
     if shown_end < page.total as i128 {
         let remaining = page.total as i128 - shown_end;
-        let flags = list_flags(ns, shown_end, page);
+        let flags = list_flags(m, shown_end, page);
         lines.push(format!(
             "more: {remaining} remaining (showing {}-{} of {}) -> sm list {}",
             page.offset as i128 + 1,
@@ -138,15 +134,12 @@ pub fn format_list_text(page: &ListPage, footer: &[String]) -> String {
     blocks.join("\n")
 }
 
-fn print_list(page: &ListPage, ns: &Namespace, out: &mut Out) -> Result<(), SmError> {
-    let format = ns.get_str("format");
+fn print_list(page: &ListPage, m: &ArgMatches, out: &mut CliOut) -> Result<(), SmError> {
+    let format = str_arg(m, "format");
     if format == "json" {
-        return out.print(&py::json::dumps_value(
-            &list_json(page),
-            &py::json::Opts::unicode(),
-        ));
+        return out.print(&super::json_compact_spaced(&list_json(page)));
     }
-    let footer = footer_lines(page, ns);
+    let footer = footer_lines(page, m);
     if page.items.is_empty() && footer.is_empty() {
         return Ok(());
     }
@@ -158,27 +151,33 @@ fn print_list(page: &ListPage, ns: &Namespace, out: &mut Out) -> Result<(), SmEr
     out.print(&text)
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let status = match ns.get_opt_str("status") {
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let status = match opt_str_arg(m, "status") {
         Some("active") => StatusFilter::Active,
         Some("superseded") => StatusFilter::Superseded,
         Some("retired") => StatusFilter::Retired,
         Some("all") => StatusFilter::All,
         Some(other) => return Err(SmError::value(format!("Invalid status '{other}'"))),
-        None if ns.get_bool("include_history") => StatusFilter::All,
+        None if bool_arg(m, "include_history") => StatusFilter::All,
         None => StatusFilter::Active,
     };
+    let limit = int_arg(m, "limit");
+    let offset = int_arg(m, "offset");
+    let scopes = comma_arg(m, "in");
+    let kinds = comma_arg(m, "kind");
+    let tags = comma_arg(m, "tag");
+    let sources = comma_arg(m, "source");
     let a = ListArgs {
-        limit: ns.get_int("limit"),
-        offset: ns.get_int("offset"),
-        repo: ns.get_str("repo"),
-        all_repos: ns.get_bool("all_repos"),
-        scopes: StrList::Str(ns.get_str("in")),
-        kinds: StrList::Str(ns.get_str("kind")),
-        tags: StrList::Str(ns.get_str("tag")),
-        sources: StrList::Str(ns.get_str("source")),
-        since: ns.get_str("since"),
-        until: ns.get_str("until"),
+        limit: limit.value,
+        offset: offset.value,
+        repo: str_arg(m, "repo"),
+        all_repos: bool_arg(m, "all_repos"),
+        scopes: StrList::Str(&scopes),
+        kinds: StrList::Str(&kinds),
+        tags: StrList::Str(&tags),
+        sources: StrList::Str(&sources),
+        since: str_arg(m, "since"),
+        until: str_arg(m, "until"),
         status,
         ..Default::default()
     };
@@ -189,16 +188,16 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
         }
         r => r?,
     };
-    print_list(&page, ns, out)?;
+    print_list(&page, m, out)?;
     if page.total == 0
         && !page.all_repos
         && page.scopes.is_empty()
-        && ns.get_str("format") != "json"
-        && let Some(hint) = format_other_repos_hint(&page.other_repos, ns)
+        && str_arg(m, "format") != "json"
+        && let Some(hint) = format_other_repos_hint(&page.other_repos, m)
     {
         out.print(&hint)?;
     } else if page.total == 0 {
-        let matching = if list_filter_flags(ns).is_empty() {
+        let matching = if list_filter_flags(m).is_empty() {
             ""
         } else {
             " match the filters"
@@ -220,16 +219,16 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     }
     let ids: Vec<String> = page.items.iter().map(|it| it.id.clone()).collect();
     let flags = PyValue::Dict(vec![
-        (s("kind"), s(ns.get_str("kind"))),
-        (s("tag"), s(ns.get_str("tag"))),
-        (s("source"), s(ns.get_str("source"))),
-        (s("since"), s(ns.get_str("since"))),
-        (s("until"), s(ns.get_str("until"))),
+        (s("kind"), s(&kinds)),
+        (s("tag"), s(&tags)),
+        (s("source"), s(&sources)),
+        (s("since"), s(str_arg(m, "since"))),
+        (s("until"), s(str_arg(m, "until"))),
         (s("status"), s(page.status.as_str())),
-        (s("format"), s(ns.get_str("format"))),
-        (s("limit"), PyValue::Int(int_text(ns.get("limit")))),
-        (s("offset"), PyValue::Int(int_text(ns.get("offset")))),
-        (s("all"), PyValue::Bool(ns.get_bool("all_repos"))),
+        (s("format"), s(str_arg(m, "format"))),
+        (s("limit"), PyValue::Int(limit.text.clone())),
+        (s("offset"), PyValue::Int(offset.text.clone())),
+        (s("all"), PyValue::Bool(bool_arg(m, "all_repos"))),
     ]);
     log_usage("list", &ids, page.repo.as_deref(), Some(&flags), None)?;
     Ok(0)
@@ -263,11 +262,10 @@ mod tests {
         it
     }
 
-    fn parse(argv: &[&str]) -> Namespace {
+    fn parse(argv: &[&str]) -> ArgMatches {
         let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
-        crate::cli::args::build_parser()
-            .parse_args(&args, &mut Out::capture())
-            .unwrap()
+        let m = crate::cli::args::parse_args(&args, &mut CliOut::capture()).unwrap();
+        m.subcommand_matches("list").unwrap().clone()
     }
 
     #[test]

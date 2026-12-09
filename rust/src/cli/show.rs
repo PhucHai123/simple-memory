@@ -1,11 +1,12 @@
 //! The `show` command and its text and JSON output.
 
+use clap::ArgMatches;
+
+use crate::cli::CliOut;
+use crate::cli::args::{str_arg, str_list_arg};
 use crate::core::item::Item;
 use crate::core::tags::retired_label;
 use crate::error::SmError;
-use crate::py;
-use crate::py::argparse::Namespace;
-use crate::py::io::Out;
 use crate::service::mcp::item_json;
 use crate::service::query::title_in_body;
 use crate::service::show::run_show_many;
@@ -13,7 +14,7 @@ use crate::service::usage::log_usage;
 
 /// The fields, then the body. A line goes when it says nothing: an empty field, the status of
 /// an active item, a title the body starts with.
-pub fn print_item(it: &Item, out: &mut Out) -> Result<(), SmError> {
+pub fn print_item(it: &Item, out: &mut CliOut) -> Result<(), SmError> {
     let status = if it.status == "active" {
         ""
     } else {
@@ -46,11 +47,11 @@ pub fn print_item(it: &Item, out: &mut Out) -> Result<(), SmError> {
     out.print(&format!("\n{}", it.body))
 }
 
-pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
-    let (found, missing) = run_show_many(&ns.get_str_list("ids"), None)?;
-    if ns.get_str("format") == "json" {
+pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
+    let (found, missing) = run_show_many(&str_list_arg(m, "ids"), None)?;
+    if str_arg(m, "format") == "json" {
         let arr = serde_json::Value::Array(found.iter().map(item_json).collect());
-        out.print(&py::json::dumps_value(&arr, &py::json::Opts::unicode()))?;
+        out.print(&super::json_compact_spaced(&arr))?;
     } else {
         for (n, it) in found.iter().enumerate() {
             if n > 0 {

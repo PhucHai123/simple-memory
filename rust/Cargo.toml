@@ -18,11 +18,14 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = "0.4.45"
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
 getrandom = "0.4.3"
 indexmap = "2.14.2"
 libc = "0.2.191"
 regex = "1.13.1"
 rusqlite = { version = "0.41.1", features = ["bundled", "functions", "backup"] }
+saphyr = { version = "0.4.1", default-features = false }
+saphyr-parser = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11.1"
