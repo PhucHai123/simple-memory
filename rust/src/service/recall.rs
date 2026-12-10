@@ -2711,6 +2711,13 @@ mod tests {
                 "3.0".to_string()
             )
         );
+
+        // a floor that is set is used as set, even at the default's value: no cap
+        for set in ["7.0", "8.0"] {
+            let strict = home_with(19, &format!("{config}local_min_idf = {set}\n"), &item);
+            assert_eq!(hook(&strict, &fake, prompt, ""), None, "{set}");
+            assert_eq!(field(&rows(&strict)[0], "local_min_idf"), set);
+        }
     }
 
     #[test]
