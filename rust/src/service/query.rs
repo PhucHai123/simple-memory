@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::cli::query::shlex_quote;
 use crate::config::{
-    aliases_val, db_path_for, load_config_value, resolve_repo_until, roots_val, scope_matchers,
-    scopes_val,
+    aliases_val, config_sets, db_path_for, load_config_value, resolve_repo_until, roots_val,
+    scope_matchers, scopes_val,
 };
 use crate::core::fold::fold;
 use crate::core::item::{Item, validate_date_range};
@@ -36,6 +36,9 @@ pub const LOCAL_MAX_TERMS: usize = 12;
 /// An item from the local search is injected only when the idf, ln(scope items / df), of the
 /// query terms it matches sums to at least LOCAL_TAU (lead decision 2026-11-04 06:22).
 pub const LOCAL_TAU: f64 = 8.0;
+/// The default LOCAL_TAU is capped at this many words found in one scope item each, so a small
+/// store does not need more rare words than a large one (custom floors are used as set).
+pub const LOCAL_TAU_RARE_WORDS: f64 = 2.0;
 pub const LOCAL_SEARCH_DEPTH: i64 = 20;
 pub const JSON_SNIPPET_CHARS: usize = 300;
 
@@ -449,6 +452,12 @@ fn over_floor_at(
     ))
 }
 
+/// The local floor for `n_scope` items: a floor that was set is used as set, LOCAL_TAU included;
+/// with none (`None`), the default LOCAL_TAU is capped at LOCAL_TAU_RARE_WORDS * ln(n_scope).
+pub fn effective_local_floor(set: Option<f64>, n_scope: i64) -> f64 {
+    set.unwrap_or_else(|| LOCAL_TAU.min(LOCAL_TAU_RARE_WORDS * (n_scope as f64).ln()))
+}
+
 /// Parse and validate `[prompt_hook] local_min_idf`: default `LOCAL_TAU` when missing;
 /// rejects booleans, non-finite floats, negative numbers, and non-numeric values.
 pub fn local_min_idf_from_cfg(cfg: &toml::Value) -> Result<f64, SmError> {
@@ -519,10 +528,13 @@ fn local_query_at<S: AsRef<str>>(
 ) -> Result<LocalFound, SmError> {
     let (limit, home) = (a.limit, a.home);
     let (filters, bias_list, scope_biases, cfg) = prepare(a, deadline)?;
-    let tau = match tau_override {
-        Some(t) => t,
-        None => local_min_idf_from_cfg(&cfg)?,
+    // validated even when the file leaves it out, as the default is
+    let configured = local_min_idf_from_cfg(&cfg)?;
+    let set = match tau_override {
+        Some(t) => Some(t),
+        None => config_sets(home, "prompt_hook", "local_min_idf")?.then_some(configured),
     };
+    let tau = set.unwrap_or(configured);
     let conn = open(home, deadline)?;
     let mut all: Vec<String> = terms.iter().map(|t| t.as_ref().to_string()).collect();
     all.extend(codes.iter().map(|c| fold(Some(c.as_ref()))));
@@ -556,6 +568,7 @@ fn local_query_at<S: AsRef<str>>(
             (query, kept, None)
         });
     }
+    let tau = effective_local_floor(set, n_scope);
     let (kept, best) = over_floor_at(&conn, found, &units, &df, n_scope, tau)?;
     Ok(if kept.is_empty() {
         let below = BelowFloor {
@@ -1062,6 +1075,22 @@ mod tests {
             [("B-1".to_string(), 3), ("A-1".to_string(), 2)]
         );
         assert!(shared_refs(&hits[..1], "q").is_empty());
+    }
+
+    #[test]
+    fn default_local_floor_scales_with_scope_size_and_custom_floors_stay_as_set() {
+        // two words found in one item each always clear the default floor
+        for n in [20, 30, 54, 55, 1000] {
+            let two_rare = 2.0 * (n as f64).ln();
+            assert!(two_rare >= effective_local_floor(None, n), "{n}");
+            assert!((n as f64).ln() < effective_local_floor(None, n), "{n}");
+        }
+        assert_eq!(effective_local_floor(None, 1000), LOCAL_TAU);
+        assert_eq!(effective_local_floor(Some(3.5), 20), 3.5);
+        assert_eq!(effective_local_floor(Some(12.0), 20), 12.0);
+        assert_eq!(effective_local_floor(Some(0.0), 20), 0.0);
+        // set to the default's value, it is still a floor that was set
+        assert_eq!(effective_local_floor(Some(LOCAL_TAU), 20), LOCAL_TAU);
     }
 
     #[test]

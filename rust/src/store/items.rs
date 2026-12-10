@@ -1273,7 +1273,8 @@ pub fn amend_item(
 
         let old_ref_tokens = split_refs(Some(&RefsArg::Str(&old.refs)));
         let mut extracted_refs: Vec<String> = Vec::new();
-        if new_title != old.title {
+        // a title made from the body's first line is part of the body (see `item_refs`)
+        if new_title != old.title && !new_body.starts_with(new_title.as_str()) {
             extracted_refs.extend(extract_refs(Some(&new_title)));
         }
         if new_body != old.body {
@@ -1635,6 +1636,34 @@ mod tests {
         };
         let (new_id, _) = amend_item(&conn, "m_1", &patch).unwrap();
         assert_eq!(get_item(&conn, &new_id).unwrap().unwrap().refs, "TKT-9");
+    }
+
+    #[test]
+    fn amend_reads_a_title_cut_from_the_new_body_as_part_of_it() {
+        let (_d, conn) = store();
+        put_item(&conn, &it("m_1", "anvil", "old note", "derived"), None).unwrap();
+        let body = "run CI, then ./scripts/install.sh and PR-5";
+        // the title is the new body's first line cut short: its `./s` is no ref
+        let patch = AmendPatch {
+            title: Some("run CI, then ./s"),
+            body: Some(body),
+            ..Default::default()
+        };
+        let (cut, _) = amend_item(&conn, "m_1", &patch).unwrap();
+        assert_eq!(
+            get_item(&conn, &cut).unwrap().unwrap().refs,
+            "PR-5 ./scripts/install.sh"
+        );
+        // a title of its own still gives its refs
+        let patch = AmendPatch {
+            title: Some("see ADR-004"),
+            ..Default::default()
+        };
+        let (own, _) = amend_item(&conn, &cut, &patch).unwrap();
+        assert_eq!(
+            get_item(&conn, &own).unwrap().unwrap().refs,
+            "PR-5 ./scripts/install.sh ADR-004"
+        );
     }
 
     #[test]

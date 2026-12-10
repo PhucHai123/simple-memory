@@ -300,6 +300,13 @@ pub fn load_config_value(home: Option<&str>) -> Result<toml::Value, SmError> {
     Ok(default)
 }
 
+/// Does config.toml itself set `[section] key`? `load_config_value` fills in each default, so
+/// only the file tells a value set to the default from one left out.
+pub fn config_sets(home: Option<&str>, section: &str, key: &str) -> Result<bool, SmError> {
+    Ok(read_config(home)?
+        .is_some_and(|(_, raw)| raw.get(section).and_then(|t| t.get(key)).is_some()))
+}
+
 /// One warning line per section or key config.toml sets that DEFAULTS does not name, and per
 /// `[query] default_bias` word that a query would refuse. A table whose default is empty
 /// (`[repo_aliases]`, `[scopes]`, `[prompt_hook.projects]`) takes any key.
