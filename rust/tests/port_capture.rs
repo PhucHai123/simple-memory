@@ -211,7 +211,7 @@ impl Env {
             "omp_root = \"\"\n"
         };
         let text = format!(
-            "[capture]\nroot = \"{}\"\n{agy}{omp}{capture_extra}\n{bin}{other}",
+            "[capture]\nenabled = true\nroot = \"{}\"\n{agy}{omp}{capture_extra}\n{bin}{other}",
             self.root.display()
         );
         common::write(&self.home.join("config.toml"), &text);
@@ -1334,6 +1334,47 @@ fn cli_import_sessions_dry_run_prints_counts() {
              unmapped=0 candidates=1 carded=0 plain=0 unreadable=0",
             "  repo alpha: 1",
         ]
+    );
+}
+
+#[test]
+fn cli_import_sessions_writes_no_card_while_capture_is_off() {
+    let env = Env::new();
+    let cfg = env.home.join("config.toml");
+    common::write(
+        &cfg,
+        &format!(
+            "[capture]\nroot = \"{}\"\nagy_root = \"\"\n",
+            env.root.display()
+        ),
+    );
+    let rows: Vec<Value> = (0..5)
+        .map(|k| {
+            ask(
+                &format!("ask {k}"),
+                json!({"cwd": env.repo.to_str().unwrap()}),
+            )
+        })
+        .collect();
+    env.transcript(SID_A, &rows, now_epoch() - 2.0 * HOUR);
+    let (code, out, err) = common::sm(&env.home, &["import", "sessions"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err.trim_end(),
+        format!(
+            "sm import sessions: session cards are off: set enabled = true under [capture] in {} \
+             to write them (they send transcript excerpts to Haiku); --dry-run shows what they \
+             would hold",
+            cfg.display()
+        )
+    );
+    assert!(env.calls().is_empty(), "no model call while capture is off");
+    // a dry run calls no model, so it still shows what the cards would hold
+    let (code, out, err) = common::sm(&env.home, &["import", "sessions", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("import sessions (dry-run): scanned=1 "),
+        "{out}"
     );
 }
 

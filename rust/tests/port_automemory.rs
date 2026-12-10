@@ -573,7 +573,7 @@ fn cli_env() -> Env {
     write(
         &home.join("config.toml"),
         &format!(
-            "[automemory]\nroot = \"{}\"\n[capture]\nroot = \"{}\"\n[upkeep]\ntasklog_roots = []\nhandoff_dirs = []\n",
+            "[automemory]\nroot = \"{}\"\n[capture]\nenabled = true\nroot = \"{}\"\n[upkeep]\ntasklog_roots = []\nhandoff_dirs = []\n",
             am.display(),
             transcripts.display()
         ),

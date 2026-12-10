@@ -82,7 +82,8 @@ pub fn defaults_value() -> toml::Value {
         (
             "capture",
             tbl(vec![
-                ("enabled", toml::Value::Boolean(true)),
+                // Opt-in: cards send transcript excerpts to Haiku.
+                ("enabled", toml::Value::Boolean(false)),
                 ("root", tstr("~/.claude/projects")),
                 ("agy_root", tstr("~/.gemini/antigravity-cli/brain")),
                 ("omp_root", tstr("~/.omp/agent/sessions")),
@@ -174,7 +175,7 @@ pub const NOTES: &[(&str, &str)] = &[
     ),
     (
         "capture",
-        "Session cards for idle Claude Code sessions, agy conversations (agy_root) and OMP sessions (omp_root; \"\" turns either off) with real work and no item (Haiku).",
+        "Session cards for idle Claude Code sessions, agy conversations (agy_root) and OMP sessions (omp_root; \"\" turns either off) with real work and no item (Haiku). Off by default: it sends transcript excerpts to Haiku.",
     ),
     (
         "automemory",
@@ -311,9 +312,39 @@ pub fn config_sets(home: Option<&str>, section: &str, key: &str) -> Result<bool,
         .is_some_and(|(_, raw)| raw.get(section).and_then(|t| t.get(key)).is_some()))
 }
 
-/// One warning line per section or key config.toml sets that DEFAULTS does not name, and per
-/// `[query] default_bias` word that a query would refuse. A table whose default is empty
-/// (`[repo_aliases]`, `[scopes]`, `[prompt_hook.projects]`) takes any key.
+/// The warning for a config.toml an older `sm init` wrote: its `[capture]` holds the commented
+/// default `# enabled = true` and sets no `enabled`, so its session cards stopped when the
+/// default became false.
+fn capture_opt_in_line(path: &Path, raw: &toml::Value) -> Result<Option<String>, SmError> {
+    if raw.get("capture").and_then(|t| t.get("enabled")).is_some() {
+        return Ok(None);
+    }
+    let text = crate::core::path::read_text_strict(path)?;
+    let mut in_capture = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            // a header may carry a comment: `[capture]  # cards`
+            in_capture = line
+                .split('#')
+                .next()
+                .is_some_and(|h| h.trim() == "[capture]");
+        } else if in_capture && line == "# enabled = true" {
+            return Ok(Some(format!(
+                "warning: {}: session cards are now off by default (they send transcript \
+                 excerpts to Haiku) and this file, from an older sm init, does not set \
+                 [capture] enabled: set enabled = true there to keep them, or enabled = false \
+                 to drop this warning",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// One warning line per section or key config.toml sets that DEFAULTS does not name, per
+/// `[query] default_bias` word that a query would refuse, and for session cards an older
+/// config.toml lost to the opt-in default. A table whose default is empty (`[repo_aliases]`,
+/// `[scopes]`, `[prompt_hook.projects]`) takes any key.
 pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
     let Some((path, raw)) = read_config(home)? else {
         return Ok(Vec::new());
@@ -358,6 +389,7 @@ pub fn unknown_keys(home: Option<&str>) -> Result<Vec<String>, SmError> {
             )),
         }
     }
+    lines.extend(capture_opt_in_line(&path, &raw)?);
     Ok(lines)
 }
 

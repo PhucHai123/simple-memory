@@ -5,12 +5,12 @@ use clap::ArgMatches;
 
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, opt_float_arg, opt_int_arg, opt_str_arg, str_arg};
-use crate::config::load_config_value;
+use crate::config::{home_dir_for, load_config_value};
 use crate::error::SmError;
 use crate::service::capture::capture_sessions_val;
 use crate::service::catchup::run_catchup;
 use crate::service::doctor::repo_folder_roots_val;
-use crate::service::import_::{ImportResult, run_automemory_import, run_import};
+use crate::service::import_::{ImportResult, cfg_on_val, run_automemory_import, run_import};
 
 use super::upkeep::manual_run_lock;
 
@@ -81,9 +81,20 @@ fn sessions(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let Some(lock) = manual_run_lock(!dry_run, out)? else {
         return Ok(1);
     };
+    let cfg = load_config_value(None)?;
+    // a card sends transcript excerpts to Haiku: only with capture on, as catch-up runs it
+    if !dry_run && !cfg_on_val(&cfg, "capture", "enabled")? {
+        out.eprint(&format!(
+            "sm import sessions: session cards are off: set enabled = true under [capture] in {} \
+             to write them (they send transcript excerpts to Haiku); --dry-run shows what they \
+             would hold",
+            home_dir_for(None)?.join("config.toml").display()
+        ))?;
+        return Ok(1);
+    }
     let res = capture_sessions_val(
         None,
-        &load_config_value(None)?,
+        &cfg,
         dry_run,
         opt_float_arg(m, "since_days"),
         opt_int_arg(m, "limit").map(|i| i.value),
