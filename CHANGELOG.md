@@ -2,14 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- OMP (oh-my-pi) sessions get session cards, as Claude Code and agy sessions do (`[capture] omp_root`, default `~/.omp/agent/sessions`; `""` turns it off). A handoff, resume or branch of an OMP session needs one new prompt for its first card.
+- A session in progress gets one live item (`[capture] live`, on by default, and only while `[capture] enabled` is on): its latest turns, redacted, with no model call, so search finds the work at once. Its card replaces it once the session is quiet, and a session busy for `max_active_hours` (default 3) is carded anyway. The prompt hook never gives a session its own live item back.
+
 ### Changed
 
 - Session cards are off by default: `[capture] enabled` defaults to `false`, since a card sends transcript excerpts to Haiku. A config.toml written by an earlier `sm init` holds only the commented line `# enabled = true` under `[capture]`, so its cards stop after the upgrade. `sm config`, `sm doctor` and `sm import catch-up` run by hand warn about such a file; the automatic catch-up the prompt hook starts runs quietly and does not. Set `enabled = true` under `[capture]` to keep the cards.
 - `sm import sessions` exits 1 without writing a card or calling Haiku while `[capture] enabled = false`. `--dry-run` still runs.
+- When `[prompt_hook] local_min_idf` is left out of config.toml, the local recall floor is `8.0` capped at `2 × ln(items in scope)`, so two words that each occur in one item always clear it. A scope of 20 to 54 items now gets a floor of 5.99 to 8.0, so more recall can be injected there. A value set in config.toml is used as set.
 
 ### Fixed
 
 - A prompt from `agy --mode plan`, which agy sends as `/plan <prompt>`, now gets recall from the prompt hook. A bare `/plan` is still skipped.
+- A title cut from the start of an item's body no longer adds refs the body does not have.
+- A session message is redacted before it is cut to 3,000 characters, so a `<private>` block or a private key that runs past the cut is still redacted.
 
 ## 0.8.0
 
