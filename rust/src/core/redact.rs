@@ -509,16 +509,23 @@ fn password_char(c: char) -> bool {
 }
 
 /// Does the value read as a secret, not prose or a reference? It is no assignment
-/// (`password: max_tokens=4096`), holds no marker (a value an earlier pattern took part of is left
+/// of a snake_case name (`password: max_tokens=4096`), holds no marker (a value an earlier pattern took part of is left
 /// to the passes that handle markers), and is no variable or placeholder as a whole (`$DB_PW`,
 /// `${pw}`, `%PW%`, `<your-password>`, `{{pw}}`). Past any sentence punctuation at its end it holds
 /// a char that is not a letter, beyond the one hyphen of a compound word (`case-sensitive`). A
 /// value cut at the judge limit (`whole` false) is too long to be a word and needs no such char.
 fn secret_like(v: &str, whole: bool) -> bool {
     let core = v.trim_end_matches(['.', ':', '!', '?', ')']);
-    let assignment = core
-        .split_once('=')
-        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    // a snake_case name and a value (`max_tokens=4096`); a secret may hold `=` itself
+    // (`Pa55=word`, base64 padding as in `cGFzc3dvcmQ=` or `s3cr3tKey==`)
+    let assignment = core.split_once('=').is_some_and(|(k, r)| {
+        !r.is_empty()
+            && !r.starts_with('=')
+            && k.starts_with(|c: char| c.is_ascii_lowercase())
+            && k.contains('_')
+            && k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    });
     let marker = core.to_ascii_uppercase().contains("[REDACTED:");
     if assignment || marker || !whole {
         return !assignment && !marker;
@@ -1142,6 +1149,14 @@ mod tests {
             ("password is $3cret!", "password is [REDACTED:password]"),
             ("password: <hunter2>", "password: [REDACTED:password]"),
             ("password: {{abc}}def123", "password: [REDACTED:password]"),
+            // a secret that holds `=` is no assignment
+            (
+                "the prod password is cGFzc3dvcmQ=",
+                "the prod password is [REDACTED:password]",
+            ),
+            ("password: Pa55=word", "password: [REDACTED:password]"),
+            ("passphrase: s3cr3tKey==", "passphrase: [REDACTED:password]"),
+            ("password: hunter2=abc", "password: [REDACTED:password]"),
             // a key inside a value the pass refused is still read
             (
                 "the password is password: x1y2z3",
@@ -1174,7 +1189,13 @@ mod tests {
         // 88 KB: each refused value used to be read again to the end of the text from each key
         let raw = "password:x=".repeat(8000);
         let started = std::time::Instant::now();
-        assert_eq!(redact_text(&raw, None, None), raw);
+        // `x=` is no snake_case assignment, so the run is one value, read to its end once
+        assert_eq!(
+            redact_text(&raw, None, None),
+            "password:[REDACTED:password]"
+        );
+        let chain = "password: max_tokens=4 ".repeat(8000);
+        assert_eq!(redact_text(&chain, None, None), chain);
         let long = format!("password is 9{} done", "a".repeat(100_000));
         assert_eq!(
             redact_text(&long, None, None),
