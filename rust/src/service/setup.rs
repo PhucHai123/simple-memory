@@ -388,14 +388,16 @@ mod tests {
             config_text(&claude).unwrap()
         );
         std::fs::write(&cfg, "[prompt_hook]\nlimit = 2\n").unwrap();
-        assert_eq!(
-            run_init(Some(&h)).unwrap(),
-            [
-                format!("kept home {h}"),
-                format!("kept database {h}/memory.db"),
-                format!("kept config {h}/config.toml (sm init never overwrites it)"),
-            ]
-        );
+        let mut kept = vec![
+            format!("kept home {h}"),
+            format!("kept database {h}/memory.db"),
+            format!("kept config {h}/config.toml (sm init never overwrites it)"),
+        ];
+        // a kept config that leaves capture off is told so, as a new one is
+        if claude.is_dir() {
+            kept.push(note);
+        }
+        assert_eq!(run_init(Some(&h)).unwrap(), kept);
         assert_eq!(
             std::fs::read_to_string(&cfg).unwrap(),
             "[prompt_hook]\nlimit = 2\n"

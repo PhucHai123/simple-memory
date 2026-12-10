@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- Session cards are off by default: `[capture] enabled` defaults to `false`, since a card sends transcript excerpts to Haiku. A config.toml written by an earlier `sm init` holds only the commented line `# enabled = true` under `[capture]`, so its cards stop after the upgrade. `sm config`, `sm doctor` and `sm import catch-up` run by hand warn about such a file; the automatic catch-up the prompt hook starts runs quietly and does not. Set `enabled = true` under `[capture]` to keep the cards.
+- `sm import sessions` exits 1 without writing a card or calling Haiku while `[capture] enabled = false`. `--dry-run` still runs.
+
 ### Fixed
 
 - A prompt from `agy --mode plan`, which agy sends as `/plan <prompt>`, now gets recall from the prompt hook. A bare `/plan` is still skipped.

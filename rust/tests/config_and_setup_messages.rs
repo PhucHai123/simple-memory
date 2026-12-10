@@ -334,6 +334,38 @@ fn doctor_with_a_good_config_prints_what_it_printed_before() {
 }
 
 #[test]
+fn a_config_from_an_older_init_is_told_session_cards_are_opt_in() {
+    let (_d, home) = scratch();
+    let cfg = home.join("config.toml");
+    // the commented default an older `sm init` wrote, before cards became opt-in
+    write(&cfg, "[capture]\n# enabled = true\n# idle_minutes = 60\n");
+    let want = format!(
+        "warning: {}: session cards are now off by default (they send transcript excerpts to \
+         Haiku) and this file, from an older sm init, does not set [capture] enabled: set \
+         enabled = true there to keep them, or enabled = false to drop this warning\n",
+        cfg.display()
+    );
+    for argv in [&["config"][..], &["doctor"]] {
+        let (code, _, err) = sm(&home, argv);
+        assert_eq!((code, err.as_str()), (0, want.as_str()), "{argv:?}");
+    }
+    write(&cfg, "[capture]   # cards\n# enabled = true\n");
+    let (code, _, err) = sm(&home, &["config"]);
+    assert_eq!((code, err.as_str()), (0, want.as_str()));
+    // set either way, or written by this init (`# enabled = false`), it says nothing
+    for text in [
+        "[capture]\n# enabled = true\nenabled = false\n",
+        "[capture]\nenabled = true\n",
+        "[capture]\n# enabled = false\n",
+        "[automemory]\n# enabled = true\n",
+    ] {
+        write(&cfg, text);
+        let (code, _, err) = sm(&home, &["config"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{text:?}");
+    }
+}
+
+#[test]
 fn unknown_sections_and_keys_are_named_by_config_and_doctor_only() {
     let (_d, home) = scratch();
     let cfg = home.join("config.toml");
