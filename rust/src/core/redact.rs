@@ -1196,6 +1196,10 @@ mod tests {
         );
         let chain = "password: max_tokens=4 ".repeat(8000);
         assert_eq!(redact_text(&chain, None, None), chain);
+        // `a_b=` is a snake_case assignment, so each value is refused and read again from the
+        // next key: the chain the judge limit keeps linear
+        let refused = "password:a_b=".repeat(8000);
+        assert_eq!(redact_text(&refused, None, None), refused);
         let long = format!("password is 9{} done", "a".repeat(100_000));
         assert_eq!(
             redact_text(&long, None, None),
