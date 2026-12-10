@@ -299,7 +299,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 - `[prompt_hook]`: `enabled`, `model` (`"haiku"` or `"none"`), `timeout`, `limit`, `claude_bin`, `extra_stopwords`, `min_idf` (default `3.0`; `0.0` disables), `local_min_idf` (default `8.0`; `0.0` disables), and `[prompt_hook.projects]` project codes.
 - `[catch_up]`: `enabled`, `interval_minutes` (default `10`).
 - `[upkeep]`: `tasklog_roots` and `handoff_dirs`.
-- `[capture]`: `enabled` (off by default; turning it on sends transcript excerpts to Haiku), `root` (`~/.claude/projects`), `agy_root` (`~/.gemini/antigravity-cli/brain`, agy conversation logs; `""` turns it off, a missing folder reads nothing), `idle_minutes`, `since_days`, `min_prompts`, `max_per_run`, `model`, `timeout`, `dialogue_chars`.
+- `[capture]`: `enabled` (off by default; turning it on sends transcript excerpts to Haiku; while it is off, `sm import sessions` writes no card and only `--dry-run` runs), `root` (`~/.claude/projects`), `agy_root` (`~/.gemini/antigravity-cli/brain`, agy conversation logs; `""` turns it off, a missing folder reads nothing), `idle_minutes`, `since_days`, `min_prompts`, `max_per_run`, `model`, `timeout`, `dialogue_chars`.
 - `[automemory]`: `enabled`, `root` (`~/.claude/projects`).
 - `[scopes]` and `[backup]`: Path matchers plus backup `interval_hours` (`24`) and `keep` (`7`).
 
