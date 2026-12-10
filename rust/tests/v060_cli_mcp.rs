@@ -499,12 +499,12 @@ fn update_uses_pnpm_add_for_pnpm_installs() {
             ("SM_INSTALL_METHOD", "pnpm"),
             ("STUB_NPM_LOG", npm_log_s),
             ("STUB_PNPM_LOG", pnpm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(
-        out.contains("run: sm update  (or: pnpm add -g simple-memory@latest)"),
+        out.contains("run: sm update  (or: pnpm add -g simple-memory@0.10.0)"),
         "{out}"
     );
     assert!(!npm_log.exists());
@@ -518,18 +518,18 @@ fn update_uses_pnpm_add_for_pnpm_installs() {
             ("SM_INSTALL_METHOD", "pnpm"),
             ("STUB_NPM_LOG", npm_log_s),
             ("STUB_PNPM_LOG", pnpm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(
-        out.contains("updating via pnpm add -g simple-memory@latest..."),
+        out.contains("updating via pnpm add -g simple-memory@0.10.0..."),
         "{out}"
     );
-    assert!(out.contains("updated simple-memory to 0.9.0"), "{out}");
+    assert!(out.contains("updated simple-memory to 0.10.0"), "{out}");
     assert_eq!(
         std::fs::read_to_string(&pnpm_log).unwrap(),
-        "add -g simple-memory@latest\n"
+        "add -g simple-memory@0.10.0\n"
     );
     assert!(!npm_log.exists());
 
@@ -542,7 +542,7 @@ fn update_uses_pnpm_add_for_pnpm_installs() {
             ("STUB_NPM_LOG", npm_log_s),
             ("STUB_PNPM_LOG", pnpm_log_s),
             ("STUB_PNPM_RC", "1"),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!(code, 1);
@@ -657,10 +657,10 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.contains("npm install -g simple-memory@latest"), "{out}");
+    assert!(out.contains("npm install -g simple-memory@0.10.0"), "{out}");
     assert!(!npm_log.exists());
 
-    // 4. Newer release (0.10.0), SM_INSTALL_METHOD=npm without --check: executes npm install -g simple-memory@latest.
+    // 4. Newer release (0.10.0), SM_INSTALL_METHOD=npm without --check: executes npm install -g simple-memory@0.10.0.
     let (code, out, err) = fx.sm_env(
         &["update"],
         &[
@@ -676,7 +676,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
     assert!(out.contains("updated simple-memory to 0.10.0"), "{out}");
     assert_eq!(
         std::fs::read_to_string(&npm_log).unwrap(),
-        "install -g simple-memory@latest\n"
+        "install -g simple-memory@0.10.0\n"
     );
 
     // 5. Failing npm install exits 1 with clean error.

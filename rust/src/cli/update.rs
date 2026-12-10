@@ -227,35 +227,28 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     out.print(&format!(
         "update available: simple-memory {CURRENT_VERSION} -> {latest_str}"
     ))?;
-    if check_only {
-        match method {
-            InstallMethod::Npm => {
-                out.print("run: sm update  (or: npm install -g simple-memory@latest)")?
-            }
-            InstallMethod::Pnpm => {
-                out.print("run: sm update  (or: pnpm add -g simple-memory@latest)")?
-            }
-            InstallMethod::Source => out.print("run: git pull && ./scripts/install.sh")?,
-        }
-        return Ok(0);
-    }
-    let (tool, tool_args, shown) = match method {
-        InstallMethod::Npm => (
-            "npm",
-            ["install", "-g", "simple-memory@latest"],
-            "npm install -g simple-memory@latest",
-        ),
-        InstallMethod::Pnpm => (
-            "pnpm",
-            ["add", "-g", "simple-memory@latest"],
-            "pnpm add -g simple-memory@latest",
-        ),
+    // The exact version the check found, not `@latest`: pnpm 12 resolves `@latest` to an older
+    // release until the newest one is older than its `minimumReleaseAge` (about a day).
+    let spec = format!("simple-memory@{latest_str}");
+    let (tool, verb) = match method {
+        InstallMethod::Npm => ("npm", "install"),
+        InstallMethod::Pnpm => ("pnpm", "add"),
         InstallMethod::Source => {
-            out.print("source install detected; update with:")?;
-            out.print("  git pull && ./scripts/install.sh")?;
+            if check_only {
+                out.print("run: git pull && ./scripts/install.sh")?;
+            } else {
+                out.print("source install detected; update with:")?;
+                out.print("  git pull && ./scripts/install.sh")?;
+            }
             return Ok(0);
         }
     };
+    let tool_args = [verb, "-g", spec.as_str()];
+    let shown = format!("{tool} {verb} -g {spec}");
+    if check_only {
+        out.print(&format!("run: sm update  (or: {shown})"))?;
+        return Ok(0);
+    }
 
     out.print(&format!("updating via {shown}..."))?;
     let output = match Command::new(tool).args(tool_args).output() {

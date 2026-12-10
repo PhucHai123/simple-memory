@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `sm update` upgrades a pnpm install with `pnpm add -g`. An npm install still runs `npm install -g`.
+- `sm update` installs the exact version it found, such as `simple-memory@0.10.0`, not `simple-memory@latest`, since pnpm 12 resolves `@latest` to an older release until the newest one is older than its `minimumReleaseAge` (about a day).
+
 ## 0.9.0
 
 ### Added
@@ -13,8 +20,6 @@
 - Session cards are off by default: `[capture] enabled` defaults to `false`, since a card sends transcript excerpts to Haiku. A config.toml written by an earlier `sm init` holds only the commented line `# enabled = true` under `[capture]`, so its cards stop after the upgrade. `sm config`, `sm doctor` and `sm import catch-up` run by hand warn about such a file; the automatic catch-up the prompt hook starts runs quietly and does not. Set `enabled = true` under `[capture]` to keep the cards.
 - `sm import sessions` exits 1 without writing a card or calling Haiku while `[capture] enabled = false`. `--dry-run` still runs.
 - When `[prompt_hook] local_min_idf` is left out of config.toml, the local recall floor is `8.0` capped at `2 × ln(items in scope)`, so two words that each occur in one item always clear it. A scope of 20 to 54 items now gets a floor of 5.99 to 8.0, so more recall can be injected there. A value set in config.toml is used as set.
-- `sm update` upgrades a pnpm install with `pnpm add -g simple-memory@latest`. npm installs still run `npm install -g simple-memory@latest`.
-- The release scripts pack and publish the npm packages with pnpm.
 
 ### Fixed
 

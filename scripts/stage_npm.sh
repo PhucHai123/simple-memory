@@ -12,7 +12,7 @@ Usage: scripts/stage_npm.sh [options]
   --pack              Pack staged packages into <out>/tarballs/
   --verify-pack       Verify all tarballs in <out>/tarballs/
   --publish           Verify, preflight, and publish tarballs in <out>/tarballs/
-  --dry-run           With --publish, stop after whoami + pnpm publish --dry-run preflight
+  --dry-run           With --publish, stop after whoami + npm publish --dry-run preflight
   -h, --help          Show this help
 EOF
 }
@@ -218,13 +218,6 @@ PY
     fi
 }
 
-require_pnpm() {
-    if ! command -v pnpm >/dev/null 2>&1; then
-        echo "stage_npm.sh: pnpm must be on PATH for --pack and --publish" >&2
-        exit 1
-    fi
-}
-
 stage_packages() {
     local version
     version=$(python3 - "$repo" "${bin_targets[@]}" <<'PY'
@@ -363,12 +356,11 @@ PY
     echo "staged simple-memory@$version (${bin_targets[*]}) into $out/packages"
 
     if [[ $do_pack -eq 1 ]]; then
-        require_pnpm
         for ((i = 0; i < ${#bin_targets[@]}; i++)); do
             local t="${bin_targets[$i]}"
-            pnpm pack --dir "$out/packages/simple-memory-$t" --pack-destination "$out/tarballs"
+            npm pack --pack-destination "$out/tarballs" "$out/packages/simple-memory-$t"
         done
-        pnpm pack --dir "$main_dir" --pack-destination "$out/tarballs"
+        npm pack --pack-destination "$out/tarballs" "$main_dir"
     fi
 }
 
@@ -587,7 +579,6 @@ PY
 }
 
 publish_packs() {
-    require_pnpm
     verify_packs
 
     local token
@@ -635,13 +626,13 @@ print(main_tgz)
 PY
 )
 
-    echo "preflight: pnpm whoami"
-    pnpm whoami --userconfig "$npmrc"
+    echo "preflight: npm whoami"
+    npm whoami --userconfig "$npmrc"
 
     local tgz
     for tgz in "${ordered_tgz[@]}"; do
-        echo "preflight: pnpm publish --dry-run $(basename "$tgz")"
-        pnpm publish --dry-run --no-git-checks --access public --userconfig "$npmrc" "$tgz"
+        echo "preflight: npm publish --dry-run $(basename "$tgz")"
+        npm publish --dry-run --access public --userconfig "$npmrc" "$tgz"
     done
 
     if [[ $do_dry_run -eq 1 ]]; then
@@ -651,7 +642,7 @@ PY
 
     for tgz in "${ordered_tgz[@]}"; do
         echo "publishing: $(basename "$tgz")"
-        pnpm publish --no-git-checks --access public --userconfig "$npmrc" "$tgz"
+        npm publish --access public --userconfig "$npmrc" "$tgz"
     done
 }
 

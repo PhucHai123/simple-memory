@@ -823,8 +823,23 @@ describe("lib/install-method.js", () => {
       ),
       "pnpm"
     );
+    assert.equal(
+      detectInstallMethod(
+        "/opt/pnpmhome/store/v11/links/@/simple-memory/0.9.0/abc/node_modules/simple-memory",
+        givenPath
+      ),
+      "pnpm"
+    );
+    assert.equal(
+      detectInstallMethod(
+        "/mnt/data/.pnpm-store/v11/links/@/simple-memory/0.9.0/abc/node_modules/simple-memory",
+        givenPath
+      ),
+      "pnpm"
+    );
     assert.equal(detectInstallMethod("/opt/homebrew/lib/node_modules/simple-memory", givenPath), "npm");
     assert.equal(detectInstallMethod("/Users/me/pnpm/simple-memory/npm/simple-memory", givenPath), "npm");
+    assert.equal(detectInstallMethod("/srv/store/v2/lib/node_modules/simple-memory", givenPath), "npm");
   });
 
   it("follows a global symlink to the real package path", () => {
@@ -2148,10 +2163,10 @@ describe("scripts/stage_npm.sh", () => {
 
       const fakeBinDir = path.join(dir, "fake-bin");
       fs.mkdirSync(fakeBinDir);
-      const logFile = path.join(dir, "pnpm-calls.jsonl");
-      const fakePnpm = path.join(fakeBinDir, "pnpm");
+      const logFile = path.join(dir, "npm-calls.jsonl");
+      const fakeNpm = path.join(fakeBinDir, "npm");
       fs.writeFileSync(
-        fakePnpm,
+        fakeNpm,
         `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
@@ -2171,7 +2186,7 @@ if (args[0] === "whoami") {
 `,
         { mode: 0o755 }
       );
-      fs.chmodSync(fakePnpm, 0o755);
+      fs.chmodSync(fakeNpm, 0o755);
 
       const env = { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH}` };
       delete env.NPM_TOKEN;
@@ -2196,7 +2211,6 @@ if (args[0] === "whoami") {
       assert.equal(dryCalls[0].args[0], "whoami");
       assert.equal(dryCalls[1].args[0], "publish");
       assert.ok(dryCalls[1].args.includes("--dry-run"));
-      assert.ok(dryCalls[1].args.includes("--no-git-checks"));
       assert.equal(path.basename(dryCalls[1].args.at(-1)), `simple-memory-linux-x64-${PKG_VERSION}.tgz`);
       assert.equal(dryCalls[2].args[0], "publish");
       assert.ok(dryCalls[2].args.includes("--dry-run"));
@@ -2231,7 +2245,6 @@ if (args[0] === "whoami") {
       assert.equal(liveCalls[3].args.includes("--dry-run"), false);
       assert.equal(path.basename(liveCalls[3].args.at(-1)), `simple-memory-linux-x64-${PKG_VERSION}.tgz`);
       assert.equal(liveCalls[4].args.includes("--dry-run"), false);
-      assert.ok(liveCalls[4].args.includes("--no-git-checks"));
       assert.equal(path.basename(liveCalls[4].args.at(-1)), `simple-memory-${PKG_VERSION}.tgz`);
       assert.equal(fs.existsSync(liveCalls[0].ucPath), false);
 
@@ -2249,7 +2262,7 @@ if (args[0] === "whoami") {
       fs.writeFileSync(path.join(repo, ".env"), `NPM_TOKEN="${sampleToken}"\n`);
       fs.rmSync(logFile);
       fs.writeFileSync(
-        fakePnpm,
+        fakeNpm,
         `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
@@ -2263,7 +2276,7 @@ if (args[0] === "publish" && args.includes("--dry-run")) {
 `,
         { mode: 0o755 }
       );
-      fs.chmodSync(fakePnpm, 0o755);
+      fs.chmodSync(fakeNpm, 0o755);
       const failPreflight = spawnSync(
         "bash",
         [STAGE_SCRIPT, "--repo", repo, "--out", out, "--publish"],
