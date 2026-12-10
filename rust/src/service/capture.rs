@@ -737,7 +737,9 @@ pub fn parse_card(text: &str) -> Result<(String, Vec<String>), SmError> {
 
 /// `plain_card(scan)`: the first prompt line and the commits and writes, when Haiku gave none.
 pub fn plain_card(scan: &SessionScan) -> (String, Vec<String>) {
-    let first_line = splitlines(&scan.first_prompt, false)
+    // redacted whole: a `<private>` block that opens on the first line may close on a later one
+    let prompt = redact_text(&scan.first_prompt, None, None);
+    let first_line = splitlines(&prompt, false)
         .into_iter()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -1467,6 +1469,20 @@ mod tests {
         };
         let item = live_item(&scan, "r", Path::new("/x/s.jsonl"), 0.0).unwrap();
         assert!(!item.body.contains("AKIA"), "{}", item.body);
+    }
+
+    #[test]
+    fn a_title_holds_no_private_block_that_closes_on_a_later_line() {
+        let scan = SessionScan {
+            session_id: "s".into(),
+            prompts: 1,
+            first_prompt: "<private>hunter2 is the vault code\nand more</private>\nFix the loader"
+                .into(),
+            ..Default::default()
+        };
+        let item = live_item(&scan, "r", Path::new("/x/s.jsonl"), 0.0).unwrap();
+        assert_eq!(item.title, "In progress: [REDACTED:private]");
+        assert!(!plain_card(&scan).0.contains("hunter2"));
     }
 
     #[test]
