@@ -78,12 +78,12 @@ fn version_flags_print_060() {
     let fx = Fx::new();
     for flag in ["--version", "-v"] {
         let (code, out, err) = fx.sm(&[flag]);
-        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.8.0\n", ""));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.9.0\n", ""));
     }
     // clap reads `-v=1` as -v with a value the flag ignores: the version, exit 0 (argparse
     // refused it with exit 2).
     let (code, out, err) = fx.sm(&["-v=1"]);
-    assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.8.0\n", ""));
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.9.0\n", ""));
 }
 
 #[test]
@@ -493,7 +493,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
     let curl_log_s = curl_log.to_str().unwrap();
     let npm_log_s = npm_log.to_str().unwrap();
 
-    // 1. Up to date (0.8.0): writes cache, does not call npm.
+    // 1. Up to date (0.9.0): writes cache, does not call npm.
     let (code, out, err) = fx.sm_env(
         &["update", "--check"],
         &[
@@ -503,19 +503,19 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("STUB_NPM_LOG", npm_log_s),
             (
                 "STUB_CURL_BODY",
-                r#"{"name":"simple-memory","version":"0.8.0"}"#,
+                r#"{"name":"simple-memory","version":"0.9.0"}"#,
             ),
         ],
     );
     assert_eq!(
         (code, out.as_str(), err.as_str()),
-        (0, "simple-memory 0.8.0 is up to date (latest: 0.8.0)\n", "")
+        (0, "simple-memory 0.9.0 is up to date (latest: 0.9.0)\n", "")
     );
     let cache: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cache["latest"], "0.8.0");
+    assert_eq!(cache["latest"], "0.9.0");
     assert!(
         cache["checked_at"]
             .as_i64()
@@ -528,7 +528,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
     );
     assert!(!npm_log.exists());
 
-    // 2. Newer release (0.9.0), source install, no --check: prints ./scripts/install.sh, never runs npm.
+    // 2. Newer release (0.10.0), source install, no --check: prints ./scripts/install.sh, never runs npm.
     let (code, out, err) = fx.sm_env(
         &["update"],
         &[
@@ -536,12 +536,12 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_UPDATE_CHECK_URL", url),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(
-        out.contains("update available: simple-memory 0.8.0 -> 0.9.0"),
+        out.contains("update available: simple-memory 0.9.0 -> 0.10.0"),
         "{out}"
     );
     assert!(out.contains("./scripts/install.sh"), "{out}");
@@ -550,9 +550,9 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cache["latest"], "0.9.0");
+    assert_eq!(cache["latest"], "0.10.0");
 
-    // 3. Newer release (0.9.0), SM_INSTALL_METHOD=npm with --check: prints npm hint, does NOT execute npm.
+    // 3. Newer release (0.10.0), SM_INSTALL_METHOD=npm with --check: prints npm hint, does NOT execute npm.
     let (code, out, err) = fx.sm_env(
         &["update", "--check"],
         &[
@@ -561,14 +561,14 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_INSTALL_METHOD", "npm"),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.contains("npm install -g simple-memory@latest"), "{out}");
     assert!(!npm_log.exists());
 
-    // 4. Newer release (0.9.0), SM_INSTALL_METHOD=npm without --check: executes npm install -g simple-memory@latest.
+    // 4. Newer release (0.10.0), SM_INSTALL_METHOD=npm without --check: executes npm install -g simple-memory@latest.
     let (code, out, err) = fx.sm_env(
         &["update"],
         &[
@@ -577,11 +577,11 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_INSTALL_METHOD", "npm"),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.contains("updated simple-memory to 0.9.0"), "{out}");
+    assert!(out.contains("updated simple-memory to 0.10.0"), "{out}");
     assert_eq!(
         std::fs::read_to_string(&npm_log).unwrap(),
         "install -g simple-memory@latest\n"
@@ -596,7 +596,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_INSTALL_METHOD", "npm"),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.9.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.10.0"}"#),
             ("STUB_NPM_RC", "1"),
         ],
     );
@@ -625,7 +625,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cache["latest"], "0.9.0");
+    assert_eq!(cache["latest"], "0.10.0");
 
     // 7. Malformed registry payload exits 1 gracefully.
     let (code, _, err) = fx.sm_env(
@@ -652,16 +652,16 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_UPDATE_CHECK_URL", url),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"v0.10.0"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"v0.11.0"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.contains("0.8.0 -> 0.10.0"), "{out}");
+    assert!(out.contains("0.9.0 -> 0.11.0"), "{out}");
     let cache: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cache["latest"], "0.10.0");
+    assert_eq!(cache["latest"], "0.11.0");
     let (code, _, err) = fx.sm_env(
         &["update", "--check"],
         &[
@@ -669,7 +669,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
             ("SM_UPDATE_CHECK_URL", url),
             ("STUB_CURL_LOG", curl_log_s),
             ("STUB_NPM_LOG", npm_log_s),
-            ("STUB_CURL_BODY", r#"{"version":"0.11.0-rc.1"}"#),
+            ("STUB_CURL_BODY", r#"{"version":"0.12.0-rc.1"}"#),
         ],
     );
     assert_eq!((code, err.as_str()), (0, ""));
@@ -677,7 +677,7 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cache["latest"], "0.10.0");
+    assert_eq!(cache["latest"], "0.11.0");
 }
 
 #[test]

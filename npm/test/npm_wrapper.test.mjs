@@ -694,7 +694,7 @@ setInterval(() => {}, 10000);
     const srv = await startServer((req, res) => {
       reqs.push(req.url);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ name: "simple-memory", version: "0.9.1" }));
+      res.end(JSON.stringify({ name: "simple-memory", version: "0.10.1" }));
     });
     try {
       await withTempDirAsync(async (dir) => {
@@ -716,7 +716,7 @@ process.stdout.write(JSON.stringify({
         const cachePath = path.join(smHome, "update-check.json");
 
         // Non-TTY run passes SM_INSTALL_METHOD=npm, emits zero stderr, and triggers zero HTTP calls.
-        fs.writeFileSync(cachePath, JSON.stringify({ checked_at: Date.now(), latest: "0.9.0" }));
+        fs.writeFileSync(cachePath, JSON.stringify({ checked_at: Date.now(), latest: "0.10.0" }));
         const nonTtyEnv = { ...process.env, SM_BINARY_PATH: stub, SIMPLE_MEMORY_HOME: smHome, SM_UPDATE_CHECK_URL: srv.baseUrl };
         delete nonTtyEnv.CI;
         delete nonTtyEnv.SM_NO_UPDATE_CHECK;
@@ -735,7 +735,7 @@ process.stdout.write(JSON.stringify({
         assert.deepEqual(JSON.parse(ttyRun.stdout), { installMethod: "npm", argv: ["list"] });
         assert.equal(
           ttyRun.stderr,
-          `Update available: ${PKG_VERSION} -> 0.9.0. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
+          `Update available: ${PKG_VERSION} -> 0.10.0. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
         );
         assert.equal(reqs.length, 0);
 
@@ -785,7 +785,7 @@ process.stdout.write(JSON.stringify({
         assert.equal(firstTty.stderr, "");
         await pollUntil(() => fs.existsSync(cachePath));
         const written = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-        assert.equal(written.latest, "0.9.1");
+        assert.equal(written.latest, "0.10.1");
         assert.equal(typeof written.checked_at, "number");
         assert.equal(reqs.length, 1);
 
@@ -793,7 +793,7 @@ process.stdout.write(JSON.stringify({
         assert.equal(secondTty.status, 0);
         assert.equal(
           secondTty.stderr,
-          `Update available: ${PKG_VERSION} -> 0.9.1. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
+          `Update available: ${PKG_VERSION} -> 0.10.1. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
         );
         assert.equal(reqs.length, 1);
       });
