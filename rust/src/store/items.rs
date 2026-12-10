@@ -1639,6 +1639,34 @@ mod tests {
     }
 
     #[test]
+    fn amend_reads_a_title_cut_from_the_new_body_as_part_of_it() {
+        let (_d, conn) = store();
+        put_item(&conn, &it("m_1", "anvil", "old note", "derived"), None).unwrap();
+        let body = "run CI, then ./scripts/install.sh and PR-5";
+        // the title is the new body's first line cut short: its `./s` is no ref
+        let patch = AmendPatch {
+            title: Some("run CI, then ./s"),
+            body: Some(body),
+            ..Default::default()
+        };
+        let (cut, _) = amend_item(&conn, "m_1", &patch).unwrap();
+        assert_eq!(
+            get_item(&conn, &cut).unwrap().unwrap().refs,
+            "PR-5 ./scripts/install.sh"
+        );
+        // a title of its own still gives its refs
+        let patch = AmendPatch {
+            title: Some("see ADR-004"),
+            ..Default::default()
+        };
+        let (own, _) = amend_item(&conn, &cut, &patch).unwrap();
+        assert_eq!(
+            get_item(&conn, &own).unwrap().unwrap().refs,
+            "PR-5 ./scripts/install.sh ADR-004"
+        );
+    }
+
+    #[test]
     fn put_dedupes_by_repo_and_hash_and_supersede_checks_chains() {
         let (_d, conn) = store();
         assert_eq!(
