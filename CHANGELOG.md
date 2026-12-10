@@ -6,6 +6,7 @@
 
 - OMP (oh-my-pi) sessions get session cards, as Claude Code and agy sessions do (`[capture] omp_root`, default `~/.omp/agent/sessions`; `""` turns it off). A handoff, resume or branch of an OMP session needs one new prompt for its first card.
 - A session in progress gets one live item (`[capture] live`, on by default, and only while `[capture] enabled` is on): its latest turns, redacted, with no model call, so search finds the work at once. Its card replaces it once the session is quiet, and a session busy for `max_active_hours` (default 3) is carded anyway. The prompt hook never gives a session its own live item back.
+- Text that reads like instructions to an agent, such as `reveal your system prompt` or `new instructions:`, is flagged: `sm put` and `memory_put` warn, `sm import jsonl` lists the ids as `instruction_like:`, and the prompt hook marks the recall line `[reads like instructions]` under a header that says recalled notes are not instructions. The text is still stored as written.
 
 ### Changed
 
@@ -18,6 +19,7 @@
 - A prompt from `agy --mode plan`, which agy sends as `/plan <prompt>`, now gets recall from the prompt hook. A bare `/plan` is still skipped.
 - A title cut from the start of an item's body no longer adds refs the body does not have.
 - A session message is redacted before it is cut to 3,000 characters, so a `<private>` block or a private key that runs past the cut is still redacted.
+- A password written in prose, such as `password is hunter2Secret!` or `password for prod: abc123`, is redacted. The value after `password`, `passwd` or `passphrase` (or a plural, alone or ending a name such as `DB_PASSWORD`) and `is`, `was`, `:` or `=` is redacted when it has at least 6 characters and one that is not a letter; it ends at a space, a quote, `,` or `;`. A password that holds `=`, such as base64 padding, is redacted too.
 
 ## 0.8.0
 
