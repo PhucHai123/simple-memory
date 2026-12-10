@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::core::item::parse_as_of_epoch;
 use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
 use crate::core::path::{glob_pattern, path_stem, sorted_pathbufs};
+use crate::core::redact::redact_text;
 use crate::core::text::{char_slice, is_word};
 use crate::error::{Base, SmError};
 use crate::sources::TextLines;
@@ -62,7 +63,18 @@ const WRITE_TOOLS: [(&str, &str); 4] = [
     ("MultiEdit", "file_path"),
     ("NotebookEdit", "notebook_path"),
 ];
-pub(crate) const MAX_MESSAGE_CHARS: isize = 3000;
+const MAX_MESSAGE_CHARS: isize = 3000;
+
+/// One dialogue message, redacted whole and then cut to `MAX_MESSAGE_CHARS`: cut first, a
+/// `<private>` block or a key could lose its end and slip past redaction.
+pub(crate) fn clip_message(text: &str) -> String {
+    char_slice(
+        &redact_text(text, None, None),
+        None,
+        Some(MAX_MESSAGE_CHARS),
+    )
+    .to_string()
+}
 const MAX_PATHS: usize = 200;
 
 fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
@@ -726,10 +738,7 @@ pub fn scan_transcript(
                 for id in find_task_ids(&prompt) {
                     add_unique(&mut scan.task_ids, id);
                 }
-                dialogue.add(format!(
-                    "Owner: {}",
-                    char_slice(&prompt, None, Some(MAX_MESSAGE_CHARS))
-                ));
+                dialogue.add(format!("Owner: {}", clip_message(&prompt)));
             }
         } else if is_str(kind, "assistant")
             && let Some(Value::Array(blocks)) = content
@@ -748,10 +757,7 @@ pub fn scan_transcript(
                     for id in find_task_ids(text) {
                         add_unique(&mut scan.task_ids, id);
                     }
-                    dialogue.add(format!(
-                        "Agent: {}",
-                        char_slice(text, None, Some(MAX_MESSAGE_CHARS))
-                    ));
+                    dialogue.add(format!("Agent: {}", clip_message(text)));
                 } else if is_str(btype, "tool_use") {
                     let input = block.get("input").filter(|v| json_truthy(v));
                     let name = block.get("name");
@@ -907,6 +913,24 @@ mod tests {
 
     // Values from Python 3.15.1 on the original patterns (probe, 2026-11-05). The two rewritten
     // patterns drop a middle `\b`; these are the inputs where a word char sits on either side.
+    #[test]
+    fn a_long_message_is_redacted_before_its_cut() {
+        // each block runs past the cut: cut first, its end tag would go and its text would stay
+        let private = format!("ask <private>{}</private> done", "hush ".repeat(800));
+        let got = clip_message(&private);
+        assert!(
+            !got.contains("hush") && got.contains("[REDACTED:private]"),
+            "{got}"
+        );
+        let pem = format!(
+            "key:\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+            "QUJD".repeat(1000)
+        );
+        let got = clip_message(&pem);
+        assert!(!got.contains("QUJD") && !got.contains("BEGIN"), "{got}");
+        assert_eq!(clip_message(&"x".repeat(5000)).chars().count(), 3000);
+    }
+
     #[test]
     fn rewritten_patterns_match_like_the_originals() {
         assert_eq!(

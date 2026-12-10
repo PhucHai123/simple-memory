@@ -15,11 +15,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::core::text::char_slice;
 use crate::error::SmError;
 use crate::sources::TextLines;
 use crate::sources::transcript::{
-    Dialogue, MAX_MESSAGE_CHARS, SessionScan, add_unique, contains, epoch_of, find_commit_lines,
+    Dialogue, SessionScan, add_unique, clip_message, contains, epoch_of, find_commit_lines,
     find_task_ids, has_commit_cmd, newest, puts_to_store, row_of, texts,
 };
 
@@ -195,10 +194,7 @@ pub fn scan_omp(
                 for id in find_task_ids(prompt) {
                     add_unique(&mut scan.task_ids, id);
                 }
-                dialogue.add(format!(
-                    "Owner: {}",
-                    char_slice(prompt, None, Some(MAX_MESSAGE_CHARS))
-                ));
+                dialogue.add(format!("Owner: {}", clip_message(prompt)));
             }
             "toolResult" => {
                 let id = str_of(message.get("toolCallId"));
@@ -241,10 +237,7 @@ pub fn scan_omp(
                             for id in find_task_ids(text) {
                                 add_unique(&mut scan.task_ids, id);
                             }
-                            dialogue.add(format!(
-                                "Agent: {}",
-                                char_slice(text, None, Some(MAX_MESSAGE_CHARS))
-                            ));
+                            dialogue.add(format!("Agent: {}", clip_message(text)));
                         }
                         "toolCall" => {
                             let id = str_of(block.get("id")).to_string();
