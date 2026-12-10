@@ -382,7 +382,7 @@ mod tests {
                 claude.display()
             )
         };
-        assert_eq!(lines[3..], [note]);
+        assert_eq!(&lines[3..], std::slice::from_ref(&note));
         assert_eq!(
             std::fs::read_to_string(&cfg).unwrap(),
             config_text(&claude).unwrap()
