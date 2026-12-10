@@ -829,12 +829,25 @@ fn a_repo_folder_given_as_a_task_log_root_gets_a_hint() {
     );
 }
 
-/// Copy the built binary to `<dir>/sm`.
+/// Copy the built binary to `<dir>/sm` and wait until the copy runs. A child that another
+/// test thread forks while the copy is open for writing keeps it open until its own exec,
+/// and on Linux an exec of the copy in that window fails with "Text file busy" (ETXTBSY).
 fn copy_sm(dir: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let to = dir.join("sm");
     std::fs::copy(env!("CARGO_BIN_EXE_sm"), &to).unwrap();
-    to
+    for _ in 0..100 {
+        match Command::new(&to).arg("--version").output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            run => {
+                run.unwrap();
+                return to;
+            }
+        }
+    }
+    panic!("{} was still busy after 2 s", to.display());
 }
 
 fn hooks_print(bin: &Path, home: &Path, path: &str, harness: &str) -> (i32, String, String) {
