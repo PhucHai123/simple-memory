@@ -1374,6 +1374,22 @@ pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
     }
 }
 
+/// Does the store hold an item from `source`? Best effort: a store that cannot answer here fails
+/// the search after this, which reports it.
+fn has_item_from(home: Option<&str>, source: &str, deadline: Instant) -> bool {
+    db_path_for(home)
+        .ok()
+        .and_then(|p| connect(&p.to_string_lossy(), Some(deadline)).ok())
+        .is_some_and(|c| {
+            c.query_row(
+                "SELECT 1 FROM items WHERE source = ? LIMIT 1",
+                [source],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn haiku_search_and_floor(
     cfg: &toml::Value,
@@ -1666,7 +1682,12 @@ pub fn run_prompt_hook_json(
         .as_ref()
         .map(|x| x.injected.iter().cloned().collect())
         .unwrap_or_default();
-    let fetch_limit = (limit + injected.len() as i64).min(MAX_QUERY_LIMIT);
+    // the rows the search fetches past `limit`, as they are dropped after it: the injected ones
+    // and this session's own live item. A store read, so it is timed with the search.
+    let skipped = || {
+        injected.len() as i64
+            + i64::from(!session_id.is_empty() && has_item_from(home, &own_live, deadline))
+    };
     let projects = toml_or(hook_cfg.get("projects"), &empty_tbl).clone();
     // The store's lock wait ended (at the deadline or at its own cap), or the repo lookup's git
     // call ran into the deadline.
@@ -1695,7 +1716,7 @@ pub fn run_prompt_hook_json(
         let found = local_query(
             &prompt,
             limit,
-            injected.len() as i64,
+            skipped(),
             Some(&projects),
             "",
             home,
@@ -1853,6 +1874,7 @@ pub fn run_prompt_hook_json(
         row.insert("scopes".into(), json!(matched_scopes));
     }
     let db_started = Instant::now();
+    let fetch_limit = (limit + skipped()).min(MAX_QUERY_LIMIT);
     let fetched = if min_idf == 0.0 {
         let a = QueryArgs {
             limit: fetch_limit,

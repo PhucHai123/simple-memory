@@ -695,6 +695,43 @@ fn a_session_never_gets_its_own_live_item_back() {
     assert_eq!(ids, ["m_sess_other"]);
 }
 
+#[test]
+fn a_sessions_own_live_item_takes_no_recall_slot() {
+    let (d, home) = scratch();
+    let repo = init_git_repo(d.path(), "anvil");
+    let conn = open(&home);
+    // the own item matches best, so a fetch of `limit` rows would hold it alone
+    for (sid, body) in [
+        ("sess-own", "zephyr zephyr zephyr tuning, zephyr work"),
+        ("sess-other", "zephyr notes"),
+    ] {
+        let mut it = Item::bare(
+            &format!("m_{}", sid.replace('-', "_")),
+            "anvil",
+            "episode",
+            &format!("In progress: zephyr work in {sid}"),
+            body,
+            "derived",
+        );
+        it.source = format!("live:{sid}");
+        it.tags = "session-live".into();
+        it.as_of = TS.to_string();
+        put_item(&conn, &it.post_init(), None).unwrap();
+    }
+    write_cfg(&home, "[prompt_hook]\nlimit = 1\nmin_idf = 0\n");
+    let res = run_ok(
+        &home,
+        "how is the zephyr work going",
+        &repo,
+        "sess-own",
+        "zephyr",
+    )
+    .unwrap()
+    .unwrap();
+    let ids: Vec<&str> = res.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["m_sess_other"]);
+}
+
 // ---------------------------------------------------------------- 5. Exact ref_hits bypass
 
 #[test]
