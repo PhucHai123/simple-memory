@@ -85,10 +85,14 @@ pub fn defaults_value() -> toml::Value {
                 ("enabled", toml::Value::Boolean(true)),
                 ("root", tstr("~/.claude/projects")),
                 ("agy_root", tstr("~/.gemini/antigravity-cli/brain")),
+                ("omp_root", tstr("~/.omp/agent/sessions")),
                 ("idle_minutes", int(60)),
                 ("since_days", int(14)),
                 ("min_prompts", int(5)),
                 ("max_per_run", int(5)),
+                // live items for sessions in progress; a busy session is carded after this long
+                ("live", toml::Value::Boolean(true)),
+                ("max_active_hours", toml::Value::Integer(3)),
                 ("model", tstr("haiku")),
                 ("timeout", float(120.0)),
                 ("dialogue_chars", int(30000)),
@@ -170,7 +174,7 @@ pub const NOTES: &[(&str, &str)] = &[
     ),
     (
         "capture",
-        "Session cards for idle Claude Code sessions and agy conversations (agy_root; \"\" turns it off) with real work and no item (Haiku).",
+        "Session cards for idle Claude Code sessions, agy conversations (agy_root) and OMP sessions (omp_root; \"\" turns either off) with real work and no item (Haiku).",
     ),
     (
         "automemory",

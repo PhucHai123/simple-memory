@@ -14,11 +14,10 @@ use serde_json::Value;
 
 use crate::core::json::loads_lenient;
 use crate::core::path::{file_name_str, read_text_strict};
-use crate::core::text::char_slice;
 use crate::error::SmError;
 use crate::sources::TextLines;
 use crate::sources::transcript::{
-    Dialogue, MAX_MESSAGE_CHARS, SessionScan, add_unique, contains, epoch_of, find_commit_lines,
+    Dialogue, SessionScan, add_unique, clip_message, contains, epoch_of, find_commit_lines,
     find_task_ids, has_commit_cmd, newest, puts_to_store, row_of,
 };
 
@@ -173,10 +172,7 @@ pub fn scan_agy(
             for id in find_task_ids(prompt) {
                 add_unique(&mut scan.task_ids, id);
             }
-            dialogue.add(format!(
-                "Owner: {}",
-                char_slice(prompt, None, Some(MAX_MESSAGE_CHARS))
-            ));
+            dialogue.add(format!("Owner: {}", clip_message(prompt)));
         } else if kind == "GENERIC" {
             if !later {
                 continue;
@@ -200,10 +196,7 @@ pub fn scan_agy(
                 for id in find_task_ids(text) {
                     add_unique(&mut scan.task_ids, id);
                 }
-                dialogue.add(format!(
-                    "Agent: {}",
-                    char_slice(text, None, Some(MAX_MESSAGE_CHARS))
-                ));
+                dialogue.add(format!("Agent: {}", clip_message(text)));
             }
             let calls = match row.get("tool_calls") {
                 Some(Value::Array(calls)) => calls.as_slice(),

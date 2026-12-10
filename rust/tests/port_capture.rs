@@ -204,8 +204,14 @@ impl Env {
         } else {
             "agy_root = \"\"\n"
         };
+        // OMP too: the default omp_root is under the real HOME
+        let omp = if capture_extra.contains("omp_root") {
+            ""
+        } else {
+            "omp_root = \"\"\n"
+        };
         let text = format!(
-            "[capture]\nroot = \"{}\"\n{agy}{capture_extra}\n{bin}{other}",
+            "[capture]\nroot = \"{}\"\n{agy}{omp}{capture_extra}\n{bin}{other}",
             self.root.display()
         );
         common::write(&self.home.join("config.toml"), &text);
@@ -1953,4 +1959,458 @@ fn a_file_that_is_not_utf8_is_counted_unreadable_and_the_run_goes_on() {
         out.starts_with("import sessions (applied): scanned=0 unchanged=3 "),
         "{out}"
     );
+}
+
+// ---------------------------------------------------------------- OMP sessions
+
+const OMP_SID: &str = "01aaaaaa-4444-7444-8444-00000000000d";
+const OMP_TS: &str = "2027-01-15T08:00:00.000Z";
+
+/// An OMP session row of `role` with `content`.
+fn omp_msg(role: &str, content: Value) -> Value {
+    json!({"type": "message", "timestamp": OMP_TS, "message": {"role": role, "content": content}})
+}
+
+/// An OMP session in `cwd`: `prompts` owner prompts, each answered, then one commit.
+fn omp_rows(cwd: &str, prompts: usize) -> Vec<Value> {
+    let mut rows = vec![
+        json!({"type": "title", "v": 1, "title": "x"}),
+        json!({"type": "session", "version": 3, "id": OMP_SID, "timestamp": OMP_TS, "cwd": cwd}),
+    ];
+    for n in 0..prompts {
+        rows.push(omp_msg(
+            "user",
+            json!([{"type": "text", "text": format!("step {n} of the beta work")}]),
+        ));
+        rows.push(omp_msg(
+            "assistant",
+            json!([{"type": "text", "text": format!("Done with step {n}.")}]),
+        ));
+    }
+    rows.push(omp_msg(
+        "assistant",
+        json!([{"type": "toolCall", "id": "t1", "name": "bash",
+            "arguments": {"command": "git commit -m 'fix beta loader'"}}]),
+    ));
+    rows.push(
+        json!({"type": "message", "timestamp": OMP_TS, "message": {"role": "toolResult",
+        "toolCallId": "t1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "[main abc1234] fix beta loader\n 1 file changed"}]}}),
+    );
+    rows
+}
+
+impl Env {
+    fn omp_root(&self) -> PathBuf {
+        self.tmp.join("omp-sessions")
+    }
+
+    /// `[capture] omp_root` set; the stub answers for Haiku.
+    fn omp_config(&self) {
+        self.write_config(
+            &format!("omp_root = \"{}\"", self.omp_root().display()),
+            "",
+            Some(&self.stub.join("claude")),
+        );
+    }
+}
+
+#[test]
+fn omp_session_gets_one_card_with_the_repo_of_its_cwd() {
+    let env = Env::new();
+    env.omp_config();
+    // the cwd is a git repo, as for a Claude Code session
+    let cwd = env.repo.clone();
+    let log = write_rows(
+        &env.omp_root()
+            .join("-code-beta")
+            .join(format!("2027-01-15T07-00-00-000Z_{OMP_SID}.jsonl")),
+        &omp_rows(cwd.to_str().unwrap(), 5),
+        now_epoch() - 2.0 * HOUR,
+    );
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "import sessions (applied): scanned=1 unchanged=0 active=0 headless=0 light=0 covered=0 \
+             unmapped=0 candidates=1 carded=1 plain=0 unreadable=0",
+            "  repo alpha: 1",
+        ]
+    );
+    let got = cards(&env.home);
+    assert_eq!(got.len(), 1);
+    let card = &got[0];
+    assert_eq!(card.repo, "alpha");
+    assert_eq!(card.source, format!("session:{OMP_SID}"));
+    assert_eq!(card.evidence, log.to_str().unwrap());
+    assert!(
+        card.body.ends_with(&format!(
+            "\n\nSession {OMP_SID}: owner prompts 5, commits 1, last active 2027-01-15T08:00:00+00:00."
+        )),
+        "{}",
+        card.body
+    );
+    assert!(
+        card.refs.split_whitespace().any(|r| r == "abc1234"),
+        "{}",
+        card.refs
+    );
+    let calls = env.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .stdin
+            .starts_with("Owner: step 0 of the beta work\n\nAgent: Done with step 0."),
+        "{}",
+        calls[0].stdin
+    );
+    // the same file again is unchanged, not carded twice
+    let (_, out, _) = env.sm(&["import", "sessions"]);
+    assert!(out.contains("scanned=0 unchanged=1"), "{out}");
+}
+
+#[test]
+fn a_continued_omp_session_needs_only_one_new_prompt_for_its_first_card() {
+    let ask = |ts: &str, text: &str| {
+        json!({"type": "message", "timestamp": ts,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+    };
+    for parent in [None, Some("continuationOf"), Some("parentSession")] {
+        let continued = parent.is_some();
+        let env = Env::new();
+        env.omp_config();
+        let mut rows = omp_rows(env.repo.to_str().unwrap(), 0);
+        rows.truncate(2); // the title and session rows; no commit
+        if let Some(key) = parent {
+            rows[1][key] = json!("01aaaaaa-4444-7444-8444-00000000000c");
+        }
+        // six prompts copied from the parent, dated before the session row: they count for nothing
+        for n in 0..6 {
+            rows.push(ask("2027-01-14T08:00:00.000Z", &format!("parent step {n}")));
+        }
+        rows.push(ask(OMP_TS, "one new ask"));
+        let log = env
+            .omp_root()
+            .join("-code-beta")
+            .join(format!("2027-01-15T07-00-00-000Z_{OMP_SID}.jsonl"));
+        write_rows(&log, &rows, now_epoch() - 3.0 * HOUR);
+        let (rc, out, err) = env.sm(&["import", "sessions"]);
+        assert_eq!(rc, 0, "{err}");
+        if !continued {
+            assert!(out.contains("light=1"), "{out}");
+            assert!(cards(&env.home).is_empty());
+            continue;
+        }
+        assert!(out.contains("carded=1"), "{out}");
+        let got = cards(&env.home);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].body.contains("owner prompts 1,"), "{}", got[0].body);
+        // one more prompt after that card is not enough for a second one
+        rows.push(ask("2027-01-15T09:00:00.000Z", "a follow-up"));
+        write_rows(&log, &rows, now_epoch() - 2.0 * HOUR);
+        let (rc, out, err) = env.sm(&["import", "sessions"]);
+        assert_eq!(rc, 0, "{err}");
+        assert!(out.contains("covered=1"), "{out}");
+        assert_eq!(cards(&env.home).len(), 1);
+    }
+}
+
+/// (source, title, body) of each live item, by source.
+fn live_items(home: &Path) -> Vec<(String, String, String, String)> {
+    let conn = common::open(home);
+    let mut stmt = conn
+        .prepare(
+            "SELECT source, title, body, id FROM items WHERE tags LIKE '%session-live%' \
+             ORDER BY source",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+impl Env {
+    fn omp_log(&self) -> PathBuf {
+        self.omp_root()
+            .join("-code-beta")
+            .join(format!("2027-01-15T07-00-00-000Z_{OMP_SID}.jsonl"))
+    }
+}
+
+#[test]
+fn an_active_session_gets_a_live_item_that_its_card_replaces() {
+    let env = Env::new();
+    env.omp_config();
+    let cwd = env.repo.to_str().unwrap().to_string();
+    // in progress: written a minute ago, inside idle_minutes
+    write_rows(&env.omp_log(), &omp_rows(&cwd, 2), now_epoch() - 60.0);
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        out.contains("active=1") && out.contains("carded=0"),
+        "{out}"
+    );
+    let live = live_items(&env.home);
+    assert_eq!(live.len(), 1, "{live:?}");
+    let (source, title, body, id) = &live[0];
+    assert_eq!(source, &format!("live:{OMP_SID}"));
+    assert_eq!(title, "In progress: step 0 of the beta work");
+    assert!(body.contains("Owner: step 1 of the beta work"), "{body}");
+    assert!(cards(&env.home).is_empty(), "a live item is not a card");
+    assert!(env.calls().is_empty(), "a live item needs no model call");
+
+    // more work: the one live item is rewritten in place, keeping its id for recall
+    write_rows(&env.omp_log(), &omp_rows(&cwd, 3), now_epoch() - 30.0);
+    env.sm(&["import", "sessions"]);
+    let again = live_items(&env.home);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(&again[0].3, id);
+    assert!(
+        again[0].2.contains("Owner: step 2 of the beta work"),
+        "{}",
+        again[0].2
+    );
+
+    // quiet: the session is judged, carded, and its live item goes; the live item covered nothing
+    write_rows(&env.omp_log(), &omp_rows(&cwd, 5), now_epoch() - 2.0 * HOUR);
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("carded=1"), "{out}");
+    assert!(live_items(&env.home).is_empty());
+    assert_eq!(cards(&env.home).len(), 1);
+}
+
+#[test]
+fn a_dry_run_or_live_off_writes_no_live_item() {
+    for (extra, args) in [
+        ("", &["import", "sessions", "--dry-run"][..]),
+        ("live = false\n", &["import", "sessions"][..]),
+    ] {
+        let env = Env::new();
+        env.write_config(
+            &format!("{extra}omp_root = \"{}\"", env.omp_root().display()),
+            "",
+            Some(&env.stub.join("claude")),
+        );
+        write_rows(
+            &env.omp_log(),
+            &omp_rows(env.repo.to_str().unwrap(), 2),
+            now_epoch() - 60.0,
+        );
+        let (rc, out, err) = env.sm(args);
+        assert_eq!(rc, 0, "{err}");
+        assert!(out.contains("active=1"), "{out}");
+        assert!(live_items(&env.home).is_empty(), "{extra:?}");
+    }
+}
+
+#[test]
+fn a_session_busy_past_max_active_hours_is_carded_while_in_progress() {
+    let env = Env::new();
+    env.omp_config();
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 5),
+        now_epoch() - 60.0,
+    );
+    // first seen in progress four hours ago, past the default three
+    std::fs::write(
+        env.home.join("capture-state.json"),
+        format!(
+            "{{\"live:{OMP_SID}\": {{\"since\": {}}}}}",
+            now_epoch() - 4.0 * HOUR
+        ),
+    )
+    .unwrap();
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        out.contains("active=0") && out.contains("carded=1"),
+        "{out}"
+    );
+    assert_eq!(cards(&env.home).len(), 1);
+    // the same file, still in progress: it was judged as it is, so no live item repeats the card
+    let (_, out, _) = env.sm(&["import", "sessions"]);
+    assert!(out.contains("active=1"), "{out}");
+    assert!(live_items(&env.home).is_empty());
+    // new work starts a new active spell, with a live item again
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 6),
+        now_epoch() - 30.0,
+    );
+    let (_, out, _) = env.sm(&["import", "sessions"]);
+    assert!(out.contains("active=1"), "{out}");
+    assert_eq!(live_items(&env.home).len(), 1);
+}
+
+#[test]
+fn a_note_put_by_hand_with_a_live_source_survives_the_sweep() {
+    let env = Env::new();
+    env.omp_config();
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        "live:demo",
+        "keep this note",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    // and one named like a real session's live item, which its swap must not take either
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        &format!("live:{OMP_SID}"),
+        "keep this one too",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 2),
+        now_epoch() - 60.0,
+    );
+    env.sm(&["import", "sessions"]);
+    std::fs::remove_file(env.omp_log()).unwrap();
+    let (rc, _, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    let conn = common::open(&env.home);
+    let kept: Vec<String> = conn
+        .prepare("SELECT body FROM items WHERE source LIKE 'live:%' ORDER BY body")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(kept, ["keep this note", "keep this one too"]);
+}
+
+#[test]
+fn a_live_item_goes_when_its_transcript_does() {
+    let env = Env::new();
+    env.omp_config();
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 2),
+        now_epoch() - 60.0,
+    );
+    env.sm(&["import", "sessions"]);
+    assert_eq!(live_items(&env.home).len(), 1);
+    std::fs::remove_file(env.omp_log()).unwrap();
+    let (rc, _, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(live_items(&env.home).is_empty());
+    let state = std::fs::read_to_string(env.home.join("capture-state.json")).unwrap();
+    assert!(!state.contains("live:"), "{state}");
+}
+
+#[test]
+fn a_session_the_cap_stops_short_of_keeps_its_live_item() {
+    let env = Env::new();
+    let root = env.omp_root();
+    env.write_config(
+        &format!("max_per_run = 1\nomp_root = \"{}\"", root.display()),
+        "",
+        Some(&env.stub.join("claude")),
+    );
+    let cwd = env.repo.to_str().unwrap().to_string();
+    let (a, b) = (
+        "01aaaaaa-4444-7444-8444-0000000000a1",
+        "01aaaaaa-4444-7444-8444-0000000000b2",
+    );
+    let log = |sid: &str| {
+        root.join("-code-beta")
+            .join(format!("2027-01-15T07-00-00-000Z_{sid}.jsonl"))
+    };
+    // both in progress; a is newer, so the pass reaches it first
+    write_rows(&log(a), &omp_rows(&cwd, 5), now_epoch() - 60.0);
+    write_rows(&log(b), &omp_rows(&cwd, 2), now_epoch() - 120.0);
+    env.sm(&["import", "sessions"]);
+    assert_eq!(live_items(&env.home).len(), 2);
+    // a has been busy for four hours: it is carded, which fills max_per_run before b is reached
+    let path = env.home.join("capture-state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    state[format!("live:{a}")]["since"] = json!(now_epoch() - 4.0 * HOUR);
+    std::fs::write(&path, state.to_string()).unwrap();
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("carded=1"), "{out}");
+    let live: Vec<String> = live_items(&env.home).into_iter().map(|l| l.0).collect();
+    assert_eq!(live, [format!("live:{b}")]);
+    let state = std::fs::read_to_string(&path).unwrap();
+    assert!(state.contains(&format!("live:{b}")), "{state}");
+}
+
+#[test]
+fn sms_own_card_calls_get_no_live_item() {
+    let env = Env::new();
+    env.omp_config();
+    let cwd = env.repo.to_str().unwrap().to_string();
+    // a live item from before: the next pass over a card call removes it
+    write_rows(&env.omp_log(), &omp_rows(&cwd, 1), now_epoch() - 90.0);
+    env.sm(&["import", "sessions"]);
+    assert_eq!(live_items(&env.home).len(), 1);
+    let mut rows = omp_rows(&cwd, 0);
+    rows.truncate(2);
+    rows.push(omp_msg(
+        "user",
+        json!([{"type": "text", "text": "/plan You write a session card for a memory store. \
+            The input is an excerpt of one session."}]),
+    ));
+    write_rows(&env.omp_log(), &rows, now_epoch() - 60.0);
+    let (rc, out, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("active=1"), "{out}");
+    assert!(live_items(&env.home).is_empty());
+}
+
+#[test]
+fn empty_or_missing_omp_root_turns_the_source_off() {
+    let env = Env::new();
+    env.omp_config();
+    write_rows(
+        &env.omp_root()
+            .join("-code-beta")
+            .join(format!("t_{OMP_SID}.jsonl")),
+        &omp_rows(env.repo.to_str().unwrap(), 5),
+        now_epoch() - 2.0 * HOUR,
+    );
+    // the default root has the session too, so "" reading nothing shows it is off, not defaulted
+    let default_root = env
+        .home
+        .parent()
+        .unwrap()
+        .join(".omp/agent/sessions/-code-beta");
+    write_rows(
+        &default_root.join(format!("t_{OMP_SID}.jsonl")),
+        &omp_rows(env.repo.to_str().unwrap(), 5),
+        now_epoch() - 2.0 * HOUR,
+    );
+    // set, the source reads the session
+    let (rc, out, err) = env.sm(&["import", "sessions", "--dry-run"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        out.starts_with("import sessions (dry-run): scanned=1 "),
+        "{out}"
+    );
+    for root in [
+        String::new(),
+        env.tmp.join("no-such-folder").display().to_string(),
+    ] {
+        env.write_config(&format!("omp_root = \"{root}\""), "", None);
+        let (rc, out, err) = env.sm(&["import", "sessions", "--dry-run"]);
+        assert_eq!(rc, 0, "{err}");
+        assert!(
+            out.starts_with("import sessions (dry-run): scanned=0 "),
+            "{root}: {out}"
+        );
+    }
 }
