@@ -737,7 +737,7 @@ process.stdout.write(JSON.stringify({
         assert.deepEqual(JSON.parse(ttyRun.stdout), { installMethod: "npm", argv: ["list"] });
         assert.equal(
           ttyRun.stderr,
-          `Update available: ${PKG_VERSION} -> 0.10.0. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
+          `Update available: ${PKG_VERSION} -> 0.10.0. Run: sm update (disable: SM_NO_UPDATE_CHECK=1)\n`
         );
         assert.equal(reqs.length, 0);
 
@@ -795,7 +795,7 @@ process.stdout.write(JSON.stringify({
         assert.equal(secondTty.status, 0);
         assert.equal(
           secondTty.stderr,
-          `Update available: ${PKG_VERSION} -> 0.10.1. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n`
+          `Update available: ${PKG_VERSION} -> 0.10.1. Run: sm update (disable: SM_NO_UPDATE_CHECK=1)\n`
         );
         assert.equal(reqs.length, 1);
       });
@@ -1032,7 +1032,7 @@ describe("lib/update.js", () => {
 
     assert.equal(
       formatUpdateNotice("0.6.0", "0.7.0"),
-      "Update available: 0.6.0 -> 0.7.0. Run: sm update (or npm install -g simple-memory@latest; disable: SM_NO_UPDATE_CHECK=1)\n"
+      "Update available: 0.6.0 -> 0.7.0. Run: sm update (disable: SM_NO_UPDATE_CHECK=1)\n"
     );
 
     withTempDir((dir) => {
