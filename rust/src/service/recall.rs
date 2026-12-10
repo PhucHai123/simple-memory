@@ -1374,7 +1374,7 @@ pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
     }
 }
 
-/// Does the store hold an item from `source`? Best effort: a store that cannot answer here fails
+/// Does the store hold a live item from `source`? Best effort: a store that cannot answer here fails
 /// the search after this, which reports it.
 fn has_item_from(home: Option<&str>, source: &str, deadline: Instant) -> bool {
     db_path_for(home)
@@ -1382,7 +1382,7 @@ fn has_item_from(home: Option<&str>, source: &str, deadline: Instant) -> bool {
         .and_then(|p| connect(&p.to_string_lossy(), Some(deadline)).ok())
         .is_some_and(|c| {
             c.query_row(
-                "SELECT 1 FROM items WHERE source = ? LIMIT 1",
+                "SELECT 1 FROM items WHERE source = ? AND tags = 'session-live' LIMIT 1",
                 [source],
                 |_| Ok(()),
             )
@@ -1552,6 +1552,8 @@ pub fn run_prompt_hook_json(
     let first = session.as_ref().is_some_and(|s| s.pos == "first");
     // this session's own live item holds the turns it already has: never inject it back
     let own_live = format!("{}{session_id}", crate::service::capture::LIVE_PREFIX);
+    // a note put by hand with that source is the owner's: only the item capture wrote is dropped
+    let is_own_live = |it: &Item| it.source == own_live && it.tags == "session-live";
     let model = match hook_cfg.get("model") {
         Some(v) if toml_truthy(v) => toml_py_str(v),
         _ => "haiku".to_string(),
@@ -1765,7 +1767,7 @@ pub fn run_prompt_hook_json(
                     .collect();
                 let kept: Vec<Item> = fetched
                     .into_iter()
-                    .filter(|it| !injected.contains(&it.id) && it.source != own_live)
+                    .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
                     .collect();
                 finish(
                     row,
@@ -1932,7 +1934,7 @@ pub fn run_prompt_hook_json(
         .collect();
     let kept: Vec<Item> = fetched
         .into_iter()
-        .filter(|it| !injected.contains(&it.id) && it.source != own_live)
+        .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
         .collect();
     finish(
         &mut row,

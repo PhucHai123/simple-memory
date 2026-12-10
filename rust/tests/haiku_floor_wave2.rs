@@ -718,6 +718,18 @@ fn a_sessions_own_live_item_takes_no_recall_slot() {
         it.as_of = TS.to_string();
         put_item(&conn, &it.post_init(), None).unwrap();
     }
+    // a note put by hand with this session's live source is the owner's, and is recalled
+    let mut note = Item::bare(
+        "m_hand",
+        "anvil",
+        "fact",
+        "zephyr hand note",
+        "zephyr zephyr zephyr zephyr tuning, zephyr work by hand",
+        "decided",
+    );
+    note.source = "live:sess-own".into();
+    note.as_of = TS.to_string();
+    put_item(&conn, &note.post_init(), None).unwrap();
     write_cfg(&home, "[prompt_hook]\nlimit = 1\nmin_idf = 0\n");
     let res = run_ok(
         &home,
@@ -729,7 +741,7 @@ fn a_sessions_own_live_item_takes_no_recall_slot() {
     .unwrap()
     .unwrap();
     let ids: Vec<&str> = res.items.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, ["m_sess_other"]);
+    assert_eq!(ids, ["m_hand"]);
 }
 
 // ---------------------------------------------------------------- 5. Exact ref_hits bypass
