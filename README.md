@@ -1,6 +1,6 @@
 # simple-memory (`sm`)
 
-![Three cards lifted out of a card-file drawer, drawn as a blueprint, with the line "memory db that can't be forgotten."](assets/banner.jpg)
+![A flock of paper cranes folded from ruled index cards rises over a sea of scale-pattern waves; one crane is aqua. Beside it, the line "memory db that can't be forgotten."](assets/banner.jpg)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)](rust/rust-toolchain.toml)
