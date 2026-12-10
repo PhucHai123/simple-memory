@@ -130,6 +130,7 @@ enum Matcher {
     Guarded(Guarded),
     KeyValue,
     QuerySignature(Regex),
+    Password,
 }
 
 impl Matcher {
@@ -140,6 +141,7 @@ impl Matcher {
             Matcher::Guarded(g) => Box::new(|pos| g.find(t, pos)),
             Matcher::KeyValue => Box::new(|pos| key_value_find(t, pos)),
             Matcher::QuerySignature(re) => return query_signature_spans(re, t),
+            Matcher::Password => Box::new(|pos| password_find(t, pos)),
         };
         let mut out = Vec::new();
         let mut pos = 0;
@@ -233,6 +235,8 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Matcher)>> = LazyLock::new(|
         ),
         ("azure_key", word("(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/=]{16,}")),
         ("key_value", Matcher::KeyValue),
+        // after key_value: the values it leaves (short, or after `is`)
+        ("password", Matcher::Password),
     ]
 });
 
@@ -475,6 +479,121 @@ fn key_value_find(t: &str, pos: usize) -> Option<(usize, usize)> {
             return Some((start, end));
         }
         i = e;
+    }
+    None
+}
+
+// ---------------------------------------------------------------- password
+
+/// Values the password pattern takes are at least this many chars long.
+const PASSWORD_MIN_CHARS: usize = 6;
+/// A value is judged by at most this many chars: each rejected value is read again from its
+/// start for a key inside it, so an unbounded read makes a chain of N keys cost N^2.
+const PASSWORD_JUDGE_CHARS: usize = 128;
+
+/// The key and separator of `password is <value>`, `password for <word> is <value>`,
+/// `password: <value>`, `DB_PASSWORD=<value>` and `"password": "<value>"`, through an opening
+/// quote: the value starts at the match end. The key starts after a non-word char or a literal
+/// escape, or after `_` in a longer name; a quote may close it.
+static PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let (w, s) = (W_INNER, S_INNER);
+    Regex::new(&format!(
+        "(?:\\A|[^{w}]|\\\\[nrt])(?:[{w}]*_)?(?i:pass(?:word|wd|phrase)s?)[\"']?(?:[ \\t]+(?i:for|of|on)[ \\t]+[^{s}:=]+)?(?:[ \\t]*[:=]|[ \\t]+(?i:is|was)(?::|[ \\t]))[ \\t]*[\"'`]?"
+    ))
+    .expect("redact pattern compiles")
+});
+
+/// A char of a password value: no space, quote, `,` or `;`.
+fn password_char(c: char) -> bool {
+    !isspace(c) && !matches!(c, '"' | '\'' | '`' | ',' | ';')
+}
+
+/// Does the value read as a secret, not prose or a reference? It is no assignment
+/// of a snake_case name (`password: max_tokens=4096`), holds no marker (a value an earlier pattern took part of is left
+/// to the passes that handle markers), and is no variable or placeholder as a whole (`$DB_PW`,
+/// `${pw}`, `%PW%`, `<your-password>`, `{{pw}}`). Past any sentence punctuation at its end it holds
+/// a char that is not a letter, beyond the one hyphen of a compound word (`case-sensitive`). A
+/// value cut at the judge limit (`whole` false) is too long to be a word and needs no such char.
+fn secret_like(v: &str, whole: bool) -> bool {
+    let core = v.trim_end_matches(['.', ':', '!', '?', ')']);
+    // a snake_case name and a value (`max_tokens=4096`); a secret may hold `=` itself
+    // (`Pa55=word`, base64 padding as in `cGFzc3dvcmQ=` or `s3cr3tKey==`)
+    let assignment = core.split_once('=').is_some_and(|(k, r)| {
+        !r.is_empty()
+            && !r.starts_with('=')
+            && k.starts_with(|c: char| c.is_ascii_lowercase())
+            && k.contains('_')
+            && k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    });
+    let marker = core.to_ascii_uppercase().contains("[REDACTED:");
+    if assignment || marker || !whole {
+        return !assignment && !marker;
+    }
+    let ident = |s: &str, upper: bool| {
+        let mut c = s.chars();
+        c.next().is_some_and(|f| {
+            f == '_'
+                || if upper {
+                    f.is_ascii_uppercase()
+                } else {
+                    f.is_ascii_alphabetic()
+                }
+        }) && c.all(|x| {
+            x == '_'
+                || x.is_ascii_digit()
+                || if upper {
+                    x.is_ascii_uppercase()
+                } else {
+                    x.is_ascii_alphabetic()
+                }
+        })
+    };
+    let inner =
+        |open: &str, close: &str| core.strip_prefix(open).and_then(|r| r.strip_suffix(close));
+    let reference = core.strip_prefix('$').is_some_and(|n| ident(n, true))
+        || inner("${", "}").is_some_and(|n| ident(n, false))
+        || inner("%", "%").is_some_and(|n| ident(n, true))
+        || inner("{{", "}}").is_some_and(|n| ident(n.trim(), false))
+        || inner("<", ">").is_some_and(|n| {
+            !n.is_empty()
+                && n.chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '-' | '_'))
+        });
+    let compound =
+        core.matches('-').count() <= 1 && core.chars().all(|c| c.is_alphabetic() || c == '-');
+    !reference && !compound && core.chars().count() >= PASSWORD_MIN_CHARS
+}
+
+/// The first password value from `pos` that reads as a secret: only the value is replaced. A
+/// literal escape (`\n` as a backslash and a letter) ends the value, as a line break would.
+fn password_find(t: &str, pos: usize) -> Option<(usize, usize)> {
+    let mut from = pos;
+    while let Some(m) = PASSWORD_RE.find_at(t, from) {
+        let start = m.end();
+        let mut end = start;
+        let mut n = 0;
+        while let Some(c) = char_at(t, end) {
+            if n == PASSWORD_JUDGE_CHARS || !password_char(c) || escape_at(t, end) {
+                break;
+            }
+            end += c.len_utf8();
+            n += 1;
+        }
+        let whole = n < PASSWORD_JUDGE_CHARS;
+        if end > start && secret_like(&t[start..end], whole) {
+            // a value longer than the judged part goes whole, as far as it runs
+            while let Some(c) = char_at(t, end) {
+                if !password_char(c) || escape_at(t, end) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            return Some((start, end));
+        }
+        // a key may stand at the value's start (`password is password: s3cret`): read again from
+        // the char before it, an ASCII separator, which the key's boundary takes
+        from = start - 1;
     }
     None
 }
@@ -956,6 +1075,140 @@ mod tests {
             Some(&mut removed),
         );
         assert_eq!(removed, ["<private>p1</private>", "<private>p2</private>"]);
+    }
+
+    #[test]
+    fn password_values_in_prose_and_short_assignments() {
+        let r = |t: &str| redact_text(t, None, None);
+        // the value goes, the words around it stay
+        for (raw, want) in [
+            (
+                "Staging DB password is hunter2Secret! for now",
+                "Staging DB password is [REDACTED:password] for now",
+            ),
+            (
+                "the password for prod is Tr0ub4dor, rotate it",
+                "the password for prod is [REDACTED:password], rotate it",
+            ),
+            (
+                "Passphrase was: 'abc123' ok",
+                "Passphrase was: '[REDACTED:password]' ok",
+            ),
+            ("password: hunter2", "password: [REDACTED:password]"),
+            ("password=hunter2", "password=[REDACTED:password]"),
+            (
+                "x\\npassword is s3cret99",
+                "x\\npassword is [REDACTED:password]",
+            ),
+        ] {
+            assert_eq!(r(raw), want, "{raw}");
+        }
+        let (_, c) = counted("password is hunter2Secret!");
+        assert_eq!(c, counts(&[("password", 1)]));
+        // prose, short values and other words are left
+        for raw in [
+            "the password is required.",
+            "password is stored in the vault",
+            "Password is Swordfish",
+            "password: abc12",
+            "the passwords were rotated on 2024-01-01",
+            "password_hash: abc123def",
+            "compass is n0rth-east",
+            "password: max_tokens=4096",
+            "password:,Hunter2-x,redis",
+        ] {
+            assert_eq!(r(raw), raw);
+        }
+        // key_value still takes the long forms whole
+        assert_eq!(r("password: Hunter2Secret99"), "[REDACTED:key_value]");
+    }
+
+    #[test]
+    fn password_values_in_env_names_and_json() {
+        let r = |t: &str| redact_text(t, None, None);
+        for (raw, want) in [
+            ("DB_PASSWORD=hunter2", "DB_PASSWORD=[REDACTED:password]"),
+            (
+                "export PG_PASSWORD='hunter2' && run",
+                "export PG_PASSWORD='[REDACTED:password]' && run",
+            ),
+            (
+                r#"{"password": "hunter2"}"#,
+                r#"{"password": "[REDACTED:password]"}"#,
+            ),
+            (
+                r#"{'user': 'a', 'Passwd':'s3cret!'}"#,
+                r#"{'user': 'a', 'Passwd':'[REDACTED:password]'}"#,
+            ),
+            // a passphrase of several words, and secrets that look like references only in part
+            (
+                "password: correct-horse-battery-staple",
+                "password: [REDACTED:password]",
+            ),
+            ("password: $ecretPa55", "password: [REDACTED:password]"),
+            ("password is $3cret!", "password is [REDACTED:password]"),
+            ("password: <hunter2>", "password: [REDACTED:password]"),
+            ("password: {{abc}}def123", "password: [REDACTED:password]"),
+            // a secret that holds `=` is no assignment
+            (
+                "the prod password is cGFzc3dvcmQ=",
+                "the prod password is [REDACTED:password]",
+            ),
+            ("password: Pa55=word", "password: [REDACTED:password]"),
+            ("passphrase: s3cr3tKey==", "passphrase: [REDACTED:password]"),
+            ("password: hunter2=abc", "password: [REDACTED:password]"),
+            // a key inside a value the pass refused is still read
+            (
+                "the password is password: x1y2z3",
+                "the password is password: [REDACTED:password]",
+            ),
+        ] {
+            assert_eq!(r(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn password_prose_and_references_are_left() {
+        for raw in [
+            "the password is case-sensitive",
+            "the password is well-known, change it",
+            "password: $DB_PASSWORD",
+            "password=${DB_PASSWORD}",
+            "password: %DB_PASSWORD%",
+            "password: <your-password>",
+            "password: {{ secrets.pw }}",
+            "password: {{pw_secret}}",
+            "compass_password_hash: abc123def",
+        ] {
+            assert_eq!(redact_text(raw, None, None), raw);
+        }
+    }
+
+    #[test]
+    fn a_chain_of_password_keys_takes_linear_time() {
+        // 88 KB: each refused value used to be read again to the end of the text from each key
+        let raw = "password:x=".repeat(8000);
+        let started = std::time::Instant::now();
+        // `x=` is no snake_case assignment, so the run is one value, read to its end once
+        assert_eq!(
+            redact_text(&raw, None, None),
+            "password:[REDACTED:password]"
+        );
+        let chain = "password: max_tokens=4 ".repeat(8000);
+        assert_eq!(redact_text(&chain, None, None), chain);
+        let long = format!("password is 9{} done", "a".repeat(100_000));
+        assert_eq!(
+            redact_text(&long, None, None),
+            "password is [REDACTED:password] done"
+        );
+        // letters past the judge limit: too long to be a word of prose
+        let letters = format!("password: {}123", "a".repeat(130));
+        assert_eq!(
+            redact_text(&letters, None, None),
+            "password: [REDACTED:password]"
+        );
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
     }
 
     #[test]
@@ -2521,8 +2774,8 @@ mod tests {
                 "TKT-1",
             ),
             // the head before the first escape is too short to be a value: the value is read on
-            // over it and over every later escape, as before (the second row stays in clear, as
-            // it does before this rule: its value runs on to `host:`)
+            // over it and over every later escape, as before (in the second row key_value takes
+            // no value, as its value runs on to `host:`; the password pass takes the head)
             (
                 "password: Hunter2\\nexample-Zz9 rest",
                 "[REDACTED:key_value] rest",
@@ -2530,8 +2783,8 @@ mod tests {
             ),
             (
                 "password: Hunter2\\nexample-Zz9\\nhost: db",
-                "password: Hunter2\\nexample-Zz9\\nhost: db",
-                "TKT-1 password: Hunter2\\nexample-Zz9\\nhost: db",
+                "password: [REDACTED:password]\\nexample-Zz9\\nhost: db",
+                "TKT-1 password: db",
             ),
             (
                 "password: AKIAIOSFODNN7EXAMPLETOKEN=\\n\\nexample-Zz9Hunter2",
@@ -2718,7 +2971,8 @@ mod tests {
     fn a_bare_colon_value_is_cut_at_an_escape_only_after_twelve_chars_with_a_digit_and_both_cases()
     {
         // a head that is no value is read on over the escape, as before: with more value after
-        // it the whole run is the value, and with a `:` after it there is no match
+        // it the whole run is the value, and with a `:` after it key_value has no match (the
+        // password pass takes the head)
         let rows: [(&str, &str, &str); 5] = [
             (
                 "password: Hunter2-exam\\nhost: db",
@@ -2727,8 +2981,8 @@ mod tests {
             ),
             (
                 "password: Hunter2-exa\\nhost: db",
-                "password: Hunter2-exa\\nhost: db",
-                "TKT-1 password: Hunter2-exa\\nhost: db",
+                "password: [REDACTED:password]\\nhost: db",
+                "TKT-1 password: db",
             ),
             (
                 "password: Hunter2-exa\\nmple rest",
