@@ -30,7 +30,7 @@ fn clap_command_tree_passes_debug_assert() {
 fn root_version_help_and_errors() {
     for flag in ["-v", "--version"] {
         let (code, out, err) = fail(&[flag]);
-        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.8.0\n", ""));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.9.0\n", ""));
     }
     for flag in ["-h", "--help"] {
         let (code, out, err) = fail(&[flag]);

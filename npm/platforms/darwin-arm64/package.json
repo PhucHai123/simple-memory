@@ -1,6 +1,6 @@
 {
   "name": "simple-memory-darwin-arm64",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Prebuilt simple-memory (sm) binary for macOS arm64",
   "license": "MIT",
   "repository": {
