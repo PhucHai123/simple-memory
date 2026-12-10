@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A prompt from `agy --mode plan`, which agy sends as `/plan <prompt>`, now gets recall from the prompt hook. A bare `/plan` is still skipped.
+
 ## 0.8.0
 
 ### Changed
