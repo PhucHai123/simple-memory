@@ -2247,6 +2247,53 @@ fn a_session_busy_past_max_active_hours_is_carded_while_in_progress() {
 }
 
 #[test]
+fn a_note_put_by_hand_with_a_live_source_survives_the_sweep() {
+    let env = Env::new();
+    env.omp_config();
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        "live:demo",
+        "keep this note",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    // and one named like a real session's live item, which its swap must not take either
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        &format!("live:{OMP_SID}"),
+        "keep this one too",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 2),
+        now_epoch() - 60.0,
+    );
+    env.sm(&["import", "sessions"]);
+    std::fs::remove_file(env.omp_log()).unwrap();
+    let (rc, _, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    let conn = common::open(&env.home);
+    let kept: Vec<String> = conn
+        .prepare("SELECT body FROM items WHERE source LIKE 'live:%' ORDER BY body")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(kept, ["keep this note", "keep this one too"]);
+}
+
+#[test]
 fn a_live_item_goes_when_its_transcript_does() {
     let env = Env::new();
     env.omp_config();
