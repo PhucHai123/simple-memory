@@ -107,6 +107,9 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src"
           export CFLAGS="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$PWD=/src"
           cargo build --release --locked --target "${{ matrix.rust_target }}"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
       - name: Validate binary and package archive
         run: |
           bin="rust/target/${{ matrix.rust_target }}/release/sm"
@@ -172,6 +175,9 @@ jobs:
             dist/SHA256SUMS \
             --title "$tag" \
             "${notes[@]}"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
       - name: Stage, verify, and publish npm packages
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

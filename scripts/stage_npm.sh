@@ -12,7 +12,7 @@ Usage: scripts/stage_npm.sh [options]
   --pack              Pack staged packages into <out>/tarballs/
   --verify-pack       Verify all tarballs in <out>/tarballs/
   --publish           Verify, preflight, and publish tarballs in <out>/tarballs/
-  --dry-run           With --publish, stop after whoami + npm publish --dry-run preflight
+  --dry-run           With --publish, stop after whoami + pnpm publish --dry-run preflight
   -h, --help          Show this help
 EOF
 }
@@ -218,6 +218,13 @@ PY
     fi
 }
 
+require_pnpm() {
+    if ! command -v pnpm >/dev/null 2>&1; then
+        echo "stage_npm.sh: pnpm must be on PATH for --pack and --publish" >&2
+        exit 1
+    fi
+}
+
 stage_packages() {
     local version
     version=$(python3 - "$repo" "${bin_targets[@]}" <<'PY'
@@ -295,6 +302,7 @@ PY
         "$repo/npm/simple-memory/bin/sm.js" \
         "$repo/npm/simple-memory/lib/platform.js" \
         "$repo/npm/simple-memory/lib/update.js" \
+        "$repo/npm/simple-memory/lib/install-method.js" \
         "$repo/npm/simple-memory/scripts/postinstall.js" \
         "$repo/npm/simple-memory/scripts/check-update.js"
     do
@@ -331,6 +339,7 @@ EOF
     chmod 0755 "$main_dir/bin/sm.js"
     cp "$repo/npm/simple-memory/lib/platform.js" "$main_dir/lib/platform.js"
     cp "$repo/npm/simple-memory/lib/update.js" "$main_dir/lib/update.js"
+    cp "$repo/npm/simple-memory/lib/install-method.js" "$main_dir/lib/install-method.js"
     cp "$repo/npm/simple-memory/scripts/postinstall.js" "$main_dir/scripts/postinstall.js"
     cp "$repo/npm/simple-memory/scripts/check-update.js" "$main_dir/scripts/check-update.js"
     cp "$repo/LICENSE" "$main_dir/LICENSE"
@@ -354,11 +363,12 @@ PY
     echo "staged simple-memory@$version (${bin_targets[*]}) into $out/packages"
 
     if [[ $do_pack -eq 1 ]]; then
+        require_pnpm
         for ((i = 0; i < ${#bin_targets[@]}; i++)); do
             local t="${bin_targets[$i]}"
-            npm pack --pack-destination "$out/tarballs" "$out/packages/simple-memory-$t"
+            pnpm pack --dir "$out/packages/simple-memory-$t" --pack-destination "$out/tarballs"
         done
-        npm pack --pack-destination "$out/tarballs" "$main_dir"
+        pnpm pack --dir "$main_dir" --pack-destination "$out/tarballs"
     fi
 }
 
@@ -399,6 +409,7 @@ MAIN_REQUIRED = {
     "package/bin/sm.js",
     "package/lib/platform.js",
     "package/lib/update.js",
+    "package/lib/install-method.js",
     "package/scripts/postinstall.js",
     "package/scripts/check-update.js",
     "package/LICENSE",
@@ -576,6 +587,7 @@ PY
 }
 
 publish_packs() {
+    require_pnpm
     verify_packs
 
     local token
@@ -623,13 +635,13 @@ print(main_tgz)
 PY
 )
 
-    echo "preflight: npm whoami"
-    npm whoami --userconfig "$npmrc"
+    echo "preflight: pnpm whoami"
+    pnpm whoami --userconfig "$npmrc"
 
     local tgz
     for tgz in "${ordered_tgz[@]}"; do
-        echo "preflight: npm publish --dry-run $(basename "$tgz")"
-        npm publish --dry-run --access public --userconfig "$npmrc" "$tgz"
+        echo "preflight: pnpm publish --dry-run $(basename "$tgz")"
+        pnpm publish --dry-run --no-git-checks --access public --userconfig "$npmrc" "$tgz"
     done
 
     if [[ $do_dry_run -eq 1 ]]; then
@@ -639,7 +651,7 @@ PY
 
     for tgz in "${ordered_tgz[@]}"; do
         echo "publishing: $(basename "$tgz")"
-        npm publish --access public --userconfig "$npmrc" "$tgz"
+        pnpm publish --no-git-checks --access public --userconfig "$npmrc" "$tgz"
     done
 }
 

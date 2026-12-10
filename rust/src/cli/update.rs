@@ -182,6 +182,21 @@ fn write_cache(home: &std::path::Path, latest: &str) -> Result<(), SmError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallMethod {
+    Npm,
+    Pnpm,
+    Source,
+}
+
+fn install_method_from(raw: Option<&str>) -> InstallMethod {
+    match raw.map(str::trim) {
+        Some("npm") => InstallMethod::Npm,
+        Some("pnpm") => InstallMethod::Pnpm,
+        _ => InstallMethod::Source,
+    }
+}
+
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let check_only = bool_arg(m, "check");
     let url = update_url();
@@ -208,34 +223,45 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         return Ok(0);
     }
 
-    let is_npm = std::env::var("SM_INSTALL_METHOD")
-        .ok()
-        .is_some_and(|v| v.trim() == "npm");
+    let method = install_method_from(std::env::var("SM_INSTALL_METHOD").ok().as_deref());
     out.print(&format!(
         "update available: simple-memory {CURRENT_VERSION} -> {latest_str}"
     ))?;
     if check_only {
-        if is_npm {
-            out.print("run: sm update  (or: npm install -g simple-memory@latest)")?;
-        } else {
-            out.print("run: git pull && ./scripts/install.sh")?;
+        match method {
+            InstallMethod::Npm => {
+                out.print("run: sm update  (or: npm install -g simple-memory@latest)")?
+            }
+            InstallMethod::Pnpm => {
+                out.print("run: sm update  (or: pnpm add -g simple-memory@latest)")?
+            }
+            InstallMethod::Source => out.print("run: git pull && ./scripts/install.sh")?,
         }
         return Ok(0);
     }
-    if !is_npm {
-        out.print("source install detected; update with:")?;
-        out.print("  git pull && ./scripts/install.sh")?;
-        return Ok(0);
-    }
+    let (tool, tool_args, shown) = match method {
+        InstallMethod::Npm => (
+            "npm",
+            ["install", "-g", "simple-memory@latest"],
+            "npm install -g simple-memory@latest",
+        ),
+        InstallMethod::Pnpm => (
+            "pnpm",
+            ["add", "-g", "simple-memory@latest"],
+            "pnpm add -g simple-memory@latest",
+        ),
+        InstallMethod::Source => {
+            out.print("source install detected; update with:")?;
+            out.print("  git pull && ./scripts/install.sh")?;
+            return Ok(0);
+        }
+    };
 
-    out.print("updating via npm install -g simple-memory@latest...")?;
-    let output = match Command::new("npm")
-        .args(["install", "-g", "simple-memory@latest"])
-        .output()
-    {
+    out.print(&format!("updating via {shown}..."))?;
+    let output = match Command::new(tool).args(tool_args).output() {
         Ok(o) => o,
         Err(e) => {
-            out.eprint(&format!("sm update: failed to run npm: {e}"))?;
+            out.eprint(&format!("sm update: failed to run {tool}: {e}"))?;
             return Ok(1);
         }
     };
@@ -247,8 +273,8 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     }
     if !output.status.success() {
         out.eprint(&format!(
-            "sm update: npm install failed (status {})",
-            output.status
+            "sm update: {tool} {} failed (status {})",
+            tool_args[0], output.status
         ))?;
         return Ok(1);
     }
@@ -285,6 +311,14 @@ mod tests {
         ] {
             assert_eq!(SemVer::parse(bad), None, "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn install_method_reads_wrapper_value() {
+        assert_eq!(install_method_from(Some("npm")), InstallMethod::Npm);
+        assert_eq!(install_method_from(Some(" pnpm ")), InstallMethod::Pnpm);
+        assert_eq!(install_method_from(Some("yarn")), InstallMethod::Source);
+        assert_eq!(install_method_from(None), InstallMethod::Source);
     }
 
     #[test]
